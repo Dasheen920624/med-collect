@@ -29,6 +29,15 @@ const materialQuery = ref('')
 const choicesTotal = ref(0)
 const content = ref(null)
 const reading = ref('split')
+const comparisonHeading = ref(null)
+async function showComparison() {
+  if (reading.value === 'source') {
+    reading.value = 'split'
+    await nextTick()
+  }
+  comparisonHeading.value?.scrollIntoView({ block:'start' })
+  comparisonHeading.value?.focus({ preventScroll:true })
+}
 const sourceText = ref('')
 const sourceError = ref('')
 const evidenceQuery=ref(''), evidenceMessage=ref(''), hit=ref(null), pdfReader=ref(null), marked=ref(null)
@@ -402,6 +411,10 @@ watch(() => props.detail, applyDetail)
     <div class="reader-bar"><div class="tab-buttons" aria-label="阅读方式">
       <button v-for="(label,key) in {split:'对照查看', knowledge:'只看知识', source:'只看原文'}" :key="key" :aria-pressed="reading === key"
         @click="reading = key">{{ label }}</button></div>
+      <button v-if="similar.length || review?.target || review?.candidates?.length || linkedRecord"
+        type="button" class="link" @click="showComparison"><Search :size="15" />
+        {{ similar.length ? '查看 4.23 相似资料（' + similar.length + '）' : '查看 4.23 业务对照' }}
+      </button>
       <div v-if="siblings?.total > 1" class="sibling-picker">
         <label class="filter-field">同一原文的知识<select :value="draft.id" aria-label="切换知识" :disabled="busy || changedFields" @change="openDraft($event.target.value)">
           <option v-if="!siblings.rows.some(k => k.id === draft.id)" :value="draft.id">{{ draft.title }}</option>
@@ -482,14 +495,14 @@ watch(() => props.detail, applyDetail)
     </form>
     <section v-if="canCompare || review || linkedRecord" class="form-section form-grid" aria-label="同步前查重与差异">
       <div class="toolbar">
-        <h3>同步前查重与差异</h3>
+        <h3 ref="comparisonHeading" tabindex="-1">同步前查重与差异</h3>
         <button v-if="canCompare" class="button secondary" :disabled="busy" @click="compare()">
           <Search :size="16" /> {{ review ? '重新查重' : '核对重复与相似资料' }}
         </button>
       </div>
       <p v-if="canCompare && !review" class="muted">审核前核对 4.23 现有知识。</p>
       <BusinessTargetPicker v-if="canCompare && !draft.updateTargetId && draft.knowledgeClass" :key="draft.id" :draft-id="draft.id" :busy="busy" @select="id => compare(id,true)" />
-      <BusinessReference v-if="linkedRecord" :key="linkedRecord.id" :draft-id="draft.id" :candidate="linkedRecord" />
+      <BusinessReference v-if="linkedRecord" :key="draft.id + '/' + linkedRecord.id" :draft-id="draft.id" :candidate="linkedRecord" />
       <template v-if="review">
         <p v-if="pending && review.operation === 'CREATE' && !review.similarityChecked" class="message">这份稿件已有查重记录，请重新查重以补查相似资料。</p>
         <p v-else-if="!archived && !declined && draft.syncPhase !== 'SKIPPED' && draft.status !== 'SYNCED' && !similar.length">{{ review.operation==='REFERENCE_ONLY' && !review.target?.knowledgeClass ? '4.23 目标缺少有效类别，已归入只读对照。' : reviewMessages[review.operation] }}</p>
@@ -498,15 +511,15 @@ watch(() => props.detail, applyDetail)
         </p>
         <p v-if="review.doi" class="muted">DOI {{ review.doi }}</p>
         <ul v-if="review.operation === 'CHOOSE'" class="business-references">
-          <li v-for="candidate in review.candidates" :key="candidate.id">
+          <li v-for="candidate in review.candidates" :key="review.id + '/' + candidate.id">
             <BusinessReference :draft-id="draft.id" :candidate="candidate" />
             <button v-if="canCompare && !declined" class="button secondary" :disabled="busy" @click="compare(candidate.id)">选择并对比</button>
           </li>
         </ul>
-        <BusinessReference v-if="review.target" :key="review.target.id" :draft-id="draft.id" :candidate="review.target" />
+        <BusinessReference v-if="review.target" :key="review.id + '/' + review.target.id" :draft-id="draft.id" :candidate="review.target" />
         <section v-if="similar.length" class="form-grid" aria-label="4.23 相似资料">
           <p class="message"><strong>发现 {{ similar.length }} 条 4.23 相似资料</strong><br>核对业务资料后选择是否按新知识同步。</p>
-          <ul class="business-references"><li v-for="candidate in similar" :key="candidate.id"><BusinessReference :draft-id="draft.id" :candidate="candidate" /></li></ul>
+          <ul class="business-references"><li v-for="candidate in similar" :key="review.id + '/' + candidate.id"><BusinessReference :draft-id="draft.id" :candidate="candidate" /></li></ul>
           <label v-if="pending" class="check"><input v-model="acceptSimilar" type="checkbox" :disabled="busy" /> 已核对相似资料，同意将本稿作为新知识同步</label>
         </section>
         <KnowledgeDifferences :differences="review.differences" />

@@ -1,12 +1,21 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ExternalLink } from '@lucide/vue'
 import { api } from '../api'
 import { date } from '../labels'
+import StateBadge from './StateBadge.vue'
 
 const props = defineProps({ draftId: String, candidate: Object })
 const detail = ref(null), error = ref(''), loading = ref(false)
+const card = ref(null)
+let observer
 const enabled = computed(() => ({'1':'启用','0':'停用'})[detail.value?.enabled] || '未返回')
+const status = computed(() => {
+  if (error.value) return 'ERROR'
+  if (loading.value || !detail.value) return 'CHECKING'
+  return ({'1':'ACTIVE','0':'OFF'})[detail.value.enabled] || 'UNKNOWN'
+})
+const statusLabels = { ACTIVE:'启用', OFF:'停用', CHECKING:'待回读', UNKNOWN:'状态未返回', ERROR:'状态读取失败' }
 const publication = computed(() => ({'1':'已发布','0':'未发布','2':'已撤回'})[detail.value?.publication] || '未返回')
 const modified = computed(() => {
   const value = detail.value?.updatedAt
@@ -22,15 +31,32 @@ async function load() {
   } catch (e) { error.value = e.message }
   finally { loading.value = false }
 }
+
+onMounted(() => {
+  if (!window.IntersectionObserver) {
+    load()
+    return
+  }
+  observer = new IntersectionObserver(entries => {
+    if (!entries.some(entry => entry.isIntersecting)) return
+    observer.disconnect()
+    if (!detail.value) load()
+  })
+  observer.observe(card.value)
+})
+onBeforeUnmount(() => observer?.disconnect())
 </script>
 
 <template>
-  <article class="business-reference">
-    <a v-if="candidate.url" :href="candidate.url" target="_blank" rel="noopener noreferrer">{{ candidate.title || '查看 4.23 业务记录' }} <ExternalLink :size="13" aria-hidden="true" /></a>
-    <strong v-else>{{ candidate.title || '4.23 业务记录' }}</strong>
+  <article ref="card" class="business-reference">
+    <div class="business-reference-heading">
+      <a v-if="candidate.url" :href="candidate.url" target="_blank" rel="noopener noreferrer">{{ candidate.title || '查看 4.23 业务记录' }} <ExternalLink :size="13" aria-hidden="true" /></a>
+      <strong v-else>{{ candidate.title || '4.23 业务记录' }}</strong>
+      <span class="business-reference-status" aria-label="4.23 启用状态"><StateBadge :state="status" :labels="statusLabels" /></span>
+    </div>
     <small v-if="candidate.basis" class="subline">{{ candidate.basis }} · {{ candidate.collectorCreated ? '采集系统新增' : '业务原有' }}</small>
     <small class="subline business-id">业务 ID {{ candidate.id }}</small>
-    <details class="raw-text" @toggle="e => { if (e.target.open && !detail) load() }">
+    <details class="raw-text" @toggle="e => { if (e.target.open) load() }">
       <summary>查看业务资料和停用位置</summary>
       <div class="form-grid inset">
         <p v-if="loading" class="muted" role="status">正在读取 4.23 资料</p>

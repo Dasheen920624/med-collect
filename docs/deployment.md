@@ -19,7 +19,9 @@
 
 服务器上的部署文档和交接记录为 `/zoesoft/med-collect/deployment.md` 与 `/zoesoft/med-collect/handoff.md`。
 
-现网运行 `med-collect:0.1.14-20261124-9a8acc35ecaf`，JAR SHA-256 为 `9a8acc35ecaf049682114408a2ab6a6ee9284e636abccd1ac5cb19085d84d7c0`。现网和上一发行标识分别记录在 `release.env` 与 `previous.env`。[3.27 医疗文献采集工作台](http://192.168.3.27:18085/)
+现网运行 `med-collect:0.1.15-20261124-d101a4766eb8`，JAR SHA-256 为 `d101a4766eb8884c37824d7e1eaafdbea6595cc738faf1d64eee76f4317dc482`。现网和上一发行标识分别记录在 `release.env` 与 `previous.env`。[3.27 医疗文献采集工作台](http://192.168.3.27:18085/)
+
+0.1.15 在审核详情的业务卡片标题旁回读并显示 4.23 启用状态，复用已保存的查重结果和 012 数据库结构。验收时打开带候选的待审稿，从工具栏进入业务对照，核对候选标题链接、启用状态及展开后的业务详情。批次清单及回读见交接节点 25。
 
 ## 0.1.14 原件移除与相似资料审核
 
@@ -193,7 +195,7 @@ if ($LASTEXITCODE -ne 0) { throw '前端构建失败' }
 mvn -f backend/pom.xml clean verify
 if ($LASTEXITCODE -ne 0) { throw '后端构建或测试失败' }
 
-$version = '0.1.14'
+$version = '0.1.15'
 $artifact = (Resolve-Path "backend/target/med-collect-$version.jar").Path
 $sha = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
 $release = '{0}-{1}-{2}' -f $version, (Get-Date -Format 'yyyyMMdd-HHmmss'), $sha.Substring(0, 12)
