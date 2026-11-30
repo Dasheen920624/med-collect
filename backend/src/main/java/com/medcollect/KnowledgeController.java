@@ -27,6 +27,7 @@ class KnowledgeController {
     record Change(@Positive int revision, @Size(max = 1000) String note) {}
     record Decline(@Positive int revision, @Size(max = 36) String reviewId, @Size(max = 1000) String note) {}
     record ReviewInput(@Positive int revision, @Size(max = 80) String targetId, boolean manual) {}
+    record RemoveDraft(@Positive int revision, @jakarta.validation.constraints.NotBlank @Size(max = 400) String reason) {}
 
     @GetMapping("/knowledge/{id}/business-records/{remoteId}")
     BusinessKnowledge.Reference businessRecord(@PathVariable String id, @PathVariable String remoteId) {
@@ -100,6 +101,12 @@ class KnowledgeController {
         return workflow.edit(id, input, actor.getName());
     }
 
+    @DeleteMapping("/knowledge/{id}")
+    @ResponseStatus(org.springframework.http.HttpStatus.NO_CONTENT)
+    void removeDraft(@PathVariable String id, @Valid @RequestBody RemoveDraft input, Principal actor) {
+        workflow.removeUnsubmittedDraft(id, input.revision(), input.reason(), actor.getName());
+    }
+
     @PostMapping("/knowledge/{id}/submit")
     KnowledgeWorkflow.Detail submit(@PathVariable String id, @Valid @RequestBody Change input, Principal actor) {
         return workflow.submit(id, input.revision(), actor.getName());
@@ -122,6 +129,12 @@ class KnowledgeController {
     @PostMapping("/knowledge/{id}/revisions")
     KnowledgeWorkflow.Detail revision(@PathVariable String id, @Valid @RequestBody Change input, Principal actor) {
         return reviews.revise(id, input.revision(), actor.getName());
+    }
+
+    @PostMapping("/knowledge/{id}/reparse")
+    KnowledgeWorkflow.Detail reparseRevision(@PathVariable String id, @Valid @RequestBody Change input, Principal actor) {
+        var draft = reviews.revise(id, input.revision(), actor.getName());
+        return workflow.reparseRevision(draft.id(), draft.revision(), actor.getName());
     }
 
     @GetMapping("/knowledge/{id}/sync-versions")

@@ -97,6 +97,7 @@ class ModelService {
     Analysis analyze(Records.Material material, KnowledgeTemplates.Schema schema, String original) {
         Saved active = saved();
         var allowed = json.createObjectNode();
+        boolean manualKnowledge = List.of("8-1", "8-2").contains(schema.category().code());
         if (!material.pdf()) {
             schema.fields().stream().filter(f -> !f.dictionary() && !java.util.Set.of("references","laiyuan","guideAuthor","organ","publishTime","guideType").contains(f.id()))
                     .forEach(f -> allowed.put(f.id(), f.label()));
@@ -123,7 +124,35 @@ class ModelService {
                 摘要和正文直接陈述医学内容。文献题录、发布机构、来源地址、DOI 及许可由系统在知识出处单独保存。
                 涉及特定实验室、方法或人群的临床适用条件务必保留。
                 """;
+        if ("8-1".equals(schema.category().code())) {
+            prompt += """
+
+                    本稿属于检验项目说明书。返回 {"sourceScope":"GENERAL","title":"中文题名","summary":"...","fields":{}}。先判定 sourceScope，取 GENERAL、LOCAL_ONLY 或 INSUFFICIENT。判定对象是拟写入的医学内容，不是来源机构名称：医院或检验机构页面可以支持跨院通用的检测用途和临床意义，前提是逐条有原文依据并剔除本机构参数；单家机构的项目服务、收费、内部流程、特定试剂/设备参数是主要有效内容时标为 LOCAL_ONLY；缺少临床依据、只有导航或简短宣传语标为 INSUFFICIENT。
+                    若 sourceScope 不是 GENERAL，不生成通用知识内容，summary 返回简短的范围说明，fields 置为空对象。禁止将单家机构的标本量、试剂、设备、收费代码或参考区间写成跨院标准。多机构来源未统一具体参数时，说明这些参数由各医疗机构依据已验证的方法和本地流程确定。
+                    摘要概括检测对象、检测用途和原文明确的关键条件，避免把机构、网页、电话或来源介绍写进医学正文。
+                    知识供多家医院通用，不能把单一机构的标本量、试剂、设备、收费代码或参考区间表述为通用标准。原文显示这些参数随实验室变化时，应说明由实施检测的实验室依据本地已验证的方法和报告范围确定。
+                    不要把同一句话重复填入摘要和临床意义。原文没有提供的项目留空，不用常识扩写，也不要将网页导航或宣传语当作医学结论。
+                    """;
+            prompt += material.pdf()
+                    ? "\n本原件为 PDF，按业务规则只在摘要写入基于原文的知识概述，fields 必须为空。不得把 PDF 全文或结构化字段写入业务正文。\n"
+                    : "\n将标本类型与采集要求写入 sampleGather，将临床意义写入 clinicalMean，其他适应症、参考范围、方法、影响因素和注意事项分别放入对应字段。\n";
+        } else if ("8-2".equals(schema.category().code())) {
+            prompt += """
+
+                    本稿属于临床检查说明书。返回 {"sourceScope":"GENERAL","title":"中文题名","summary":"...","fields":{}}。先判定 sourceScope，取 GENERAL、LOCAL_ONLY 或 INSUFFICIENT。判定对象是拟写入的医学内容，不是来源机构名称：医院网页可以支持跨院通用的检查用途、临床意义和风险，前提是逐条有原文依据并剔除本院流程；单家机构的预约、着装、陪护、检查时长等须知是主要有效内容时标为 LOCAL_ONLY；缺少临床依据、只有导航或简短宣传语标为 INSUFFICIENT。
+                    若 sourceScope 不是 GENERAL，不生成通用知识内容，summary 返回简短的范围说明，fields 置为空对象。禁止将单家机构的设备、检查流程或正常值表述为跨院标准。多机构来源未统一具体参数时，说明这些参数由各医疗机构依据已验证设备、流程和报告要求确定。
+                    摘要概括检查方式、检查部位或适用临床问题，以及原文明确的准备和风险条件。
+                    知识供多家医院通用，不能把单一机构的设备、检查流程或正常值表述为通用标准。原文显示这些参数随医院或设备变化时，应说明由实施检查的医疗机构依据本地已验证的流程、设备和报告要求确定。
+                    不要把机构、网页、电话或来源介绍写进医学正文，不要重复同一句话，也不要依据常识补出原文没有的医学结论。
+                    """;
+            prompt += material.pdf()
+                    ? "\n本原件为 PDF，按业务规则只在摘要写入基于原文的知识概述，fields 必须为空。不得把 PDF 全文或结构化字段写入业务正文。\n"
+                    : "\n将临床意义、检查方法、检查过程、检查前准备、正常值及注意事项分别放入对应字段。\n";
+        }
         JsonNode data = analysisResponse(active, prompt, input.toString());
+        if (manualKnowledge && !"GENERAL".equalsIgnoreCase(trim(data.path("sourceScope").asText()))) {
+            throw bad("原件仅支持机构专属操作或医学依据不足，未生成通用知识稿。请补充国家或行业规范、学会指南/共识等多机构依据后重试");
+        }
         String summary = data.path("summary").textValue().strip();
         var fields = new java.util.LinkedHashMap<String, String>();
         data.path("fields").fields().forEachRemaining(entry -> {

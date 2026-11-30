@@ -53,6 +53,7 @@ class BusinessKnowledge {
     }
 
     private static final Pattern DOI = Pattern.compile("(?i)\\b10\\.[0-9]{4,9}/[-._;()/:a-z0-9]+");
+    private static final Pattern HAN_PHRASE = Pattern.compile("\\p{IsHan}{8,}");
     private static final Pattern UPDATE_MARKER = Pattern.compile("\\s*\\[MC-UPDATE:[a-f0-9-]{36}\\]");
     private static final List<String> BUSINESS_FIELDS = List.of("id", "name", "type", "childType", "knowledgeClass",
             "version", "source", "remark", "modifyTime", "lockStatus", "validFlag", "isStart",
@@ -84,7 +85,7 @@ class BusinessKnowledge {
     Plan plan(Knowledge draft, Material material, String selectedId) {
         var schema = workflow.schema(draft);
         requireDestination(draft, schema.category());
-        String doi = firstDoi(material.externalRef(), material.sourceUrl(), material.fetchedUrl());
+        String doi = doiOf(draft, material);
         var candidates = candidates(draft, material, schema.category(), doi);
         var selected = candidates.stream().filter(item -> item.id().equals(selectedId)).findFirst().orElse(null);
         if (!trim(selectedId).isBlank() && selected == null) throw conflict("该业务记录已移出匹配范围，请重新查重");
@@ -109,7 +110,7 @@ class BusinessKnowledge {
         var before = snapshot(previous.id(), schema.category());
         if (!inScope(before, draft, schema.category())) throw conflict("原对照记录的业务类型或有效状态已变化");
         var target = candidate(before, previous.basis());
-        var doi = firstDoi(material.externalRef(), material.sourceUrl(), material.fetchedUrl());
+        var doi = doiOf(draft, material);
         var comparison = compare(draft, material, schema, doi, target, List.of(target), before);
         return new Plan(Operation.REFERENCE_ONLY, doi, target, List.of(target), comparison.differences(),
                 before, comparison.baseline(), Map.of(), false);
@@ -117,7 +118,7 @@ class BusinessKnowledge {
 
     void verifyCreate(Knowledge draft, Material material, Plan approved) {
         var category = workflow.schema(draft).category();
-        String doi = firstDoi(material.externalRef(), material.sourceUrl(), material.fetchedUrl());
+        String doi = doiOf(draft, material);
         if (!candidates(draft, material, category, doi).isEmpty()) {
             throw new ReviewChanged("4.23 出现了匹配知识，请重新查重并审核处理方式");
         }
@@ -161,8 +162,20 @@ class BusinessKnowledge {
     private boolean similarTitle(String left, String right) {
         String a = titleKey(left), b = titleKey(right);
         int shortest = Math.min(a.length(), b.length()), longest = Math.max(a.length(), b.length());
-        if (shortest < 6 || shortest * 10 < longest * 6) return false;
+        if (shortest < 6) return false;
         if (a.contains(b) || b.contains(a)) return true;
+        int commonPrefix = 0;
+        while (commonPrefix < shortest && a.charAt(commonPrefix) == b.charAt(commonPrefix)) commonPrefix++;
+        if (commonPrefix >= 6 && !a.isEmpty()
+                && Character.UnicodeScript.of(a.codePointAt(0)) == Character.UnicodeScript.HAN) return true;
+        var phrases = HAN_PHRASE.matcher(a);
+        while (phrases.find()) {
+            String phrase = phrases.group();
+            for (int start = 0; start + 8 <= phrase.length(); start++) {
+                if (b.contains(phrase.substring(start, start + 8))) return true;
+            }
+        }
+        if (shortest * 10 < longest * 6) return false;
         var pairs = new java.util.HashSet<String>();
         for (int i = 1; i < a.length(); i++) pairs.add(a.substring(i - 1, i + 1));
         var other = new java.util.HashSet<String>();
@@ -232,7 +245,7 @@ class BusinessKnowledge {
         }
         var before = snapshot(id,schema.category());
         if (!inScope(before,draft,schema.category())) throw conflict("所选知识与稿件的业务类型或子类不符");
-        String doi = firstDoi(material.externalRef(),material.sourceUrl(),material.fetchedUrl());
+        String doi = doiOf(draft, material);
         String nativeDoi = remoteDoi(before);
         if (isLiterature(schema.category().type()) && !doi.isBlank() && !nativeDoi.isBlank() && !doi.equals(nativeDoi)) {
             throw conflict("两篇文献的 DOI 不同，请核对业务目标");
@@ -364,6 +377,22 @@ class BusinessKnowledge {
         }
         var values = merged.withObjectProperty("content");
         JsonNode oldValues = oldLayout == null ? json.createObjectNode() : oldLayout.path("content");
+        if (material.pdf()) {
+            var retained = new LinkedHashSet<String>();
+            incoming.path("content").fieldNames().forEachRemaining(retained::add);
+            retained.add(REFERENCES);
+            var removed = new ArrayList<String>();
+            oldValues.fieldNames().forEachRemaining(key -> {
+                if (!retained.contains(key)) removed.add(key);
+            });
+            for (String key : removed) {
+                JsonNode old = oldValues.path(key);
+                values.remove(key);
+                String label = schema.fields().stream().filter(field -> field.id().equals(key))
+                        .map(KnowledgeTemplates.Field::label).findFirst().orElse(key);
+                changes.add(new Difference(label, differenceText(old), ""));
+            }
+        }
         incoming.path("content").fields().forEachRemaining(entry -> {
             String key = entry.getKey();
             JsonNode old = oldValues.path(key);
@@ -404,6 +433,7 @@ class BusinessKnowledge {
         form.put("name", savedTitle);
         form.put("type", schema.category().type());
         form.put("content", merged.toString());
+        form.put("source", KnowledgeText.sourceLabel(material));
         form.put("remark", updateRemark(original.path("remark").asText(""), draft.id(), doi));
         putRelations(form, relationChanges);
         return new Plan(changes.isEmpty() ? Operation.SKIP : Operation.UPDATE, doi, target, candidates,
@@ -443,6 +473,7 @@ class BusinessKnowledge {
     boolean matchesUpdate(Plan plan, ObjectNode current, String draftId, boolean ignoreReferences) {
         if (!plan.form().get("name").equals(current.path("name").asText())
                 || !current.path("remark").asText().contains(updateMarker(draftId))) return false;
+        if (!plan.form().getOrDefault("source", current.path("source").asText("")).equals(current.path("source").asText(""))) return false;
         for (String key : List.of("type", "childType", "knowledgeClass", "version", "validFlag", "lockStatus")) {
             if (!plan.before().path(key).asText("").equals(current.path(key).asText(""))) return false;
         }
@@ -552,6 +583,91 @@ class BusinessKnowledge {
         return actual.toString();
     }
 
+    String readableAttachmentContent(ObjectNode current, String fallbackPath, String fallbackName) {
+        ObjectNode document = layout(current);
+        if (document == null) throw new CdssClient.RemoteFailure("4.23 知识正文格式不可识别，无法设置原件显示名称");
+        ObjectNode content = document.withObjectProperty("content");
+        JsonNode oldReferences = content.path(REFERENCES);
+        var body = Jsoup.parseBodyFragment(valueText(oldReferences)).body();
+        var files = new LinkedHashMap<String, String>();
+        for (JsonNode attachment : current.path("attachments")) {
+            String path = attachmentKey(attachment.path("path").asText(""));
+            String name = trim(attachment.path("name").asText(""));
+            if (isPdfAttachment(path, name)) files.put(path, readableFileName(name));
+        }
+        String fallbackKey = attachmentKey(fallbackPath);
+        if (!fallbackKey.isBlank() && isPdfAttachment(fallbackKey, fallbackName)) {
+            files.put(fallbackKey, readableFileName(fallbackName));
+        }
+        boolean changed = false;
+        for (var file : files.entrySet()) {
+            String path = file.getKey();
+            String name = file.getValue();
+            if (name.isBlank()) continue;
+            var links = body.select("a[href]").stream()
+                    .filter(link -> attachmentKey(link.attr("href")).contains(path)).toList();
+            if (links.isEmpty()) {
+                body.appendElement("p").appendElement("a")
+                        .attr("href", "/api/upload/view/" + path + "?preview=1").text(name);
+                changed = true;
+            } else {
+                for (var link : links) {
+                    if (!name.equals(link.text())) {
+                        link.text(name);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if (!changed) return null;
+        if (oldReferences instanceof ObjectNode wrapped && wrapped.path("content").isTextual()) {
+            wrapped.put("content", body.html());
+        } else {
+            content.put(REFERENCES, body.html());
+        }
+        var catalog = document.withArray("catalog");
+        if (catalog.findValuesAsText("id").stream().noneMatch(REFERENCES::equals)) {
+            catalog.addObject().put("id", REFERENCES).put("label", "参考文献与原件");
+        }
+        return document.toString();
+    }
+
+    Map<String, String> attachmentReferenceForm(ObjectNode current, KnowledgeTemplates.Category category, String content) {
+        var form = new LinkedHashMap<String, String>();
+        form.put("name", current.path("name").asText());
+        form.put("type", category.type());
+        if (category.childType() != null) form.put("childType", category.childType());
+        String knowledgeClass = current.path("knowledgeClass").asText("");
+        if (!knowledgeClass.isBlank()) form.put("knowledgeClass", knowledgeClass);
+        form.put("source", current.path("source").asText(""));
+        form.put("remark", current.path("remark").asText(""));
+        form.put("validFlag", current.path("validFlag").asText("1"));
+        form.put("content", content);
+        for (String key : category.relations()) putRelations(form, Map.of(key, relation(current.path(key))));
+        return form;
+    }
+
+    private String attachmentKey(String value) {
+        String path = trim(value).replace('\\', '/');
+        int view = path.indexOf("/api/upload/view/");
+        if (view >= 0) path = path.substring(view + "/api/upload/view/".length());
+        int query = path.indexOf('?');
+        if (query >= 0) path = path.substring(0, query);
+        return path.replaceFirst("^/+", "");
+    }
+
+    private boolean isPdfAttachment(String path, String name) {
+        return path.toLowerCase(Locale.ROOT).endsWith(".pdf") || trim(name).toLowerCase(Locale.ROOT).endsWith(".pdf");
+    }
+
+    private String readableFileName(String name) {
+        String value = KnowledgeText.withoutWebAddresses(name).replace('\\', '/');
+        int slash = value.lastIndexOf('/');
+        if (slash >= 0) value = value.substring(slash + 1);
+        if (value.matches("(?i)mc-[0-9a-f-]{36}-[0-9a-f]{64}\\.pdf")) return "";
+        return value;
+    }
+
     private String mergeReferences(String existing, String incoming) {
         List<String> entries = referenceEntries(existing);
         List<String> missing = referenceEntries(incoming).stream()
@@ -567,8 +683,8 @@ class BusinessKnowledge {
         form.put("type", category.type());
         if (category.childType() != null) form.put("childType", category.childType());
         if (!trim(draft.knowledgeClass()).isBlank()) form.put("knowledgeClass", draft.knowledgeClass());
-        form.put("source", limit(DocumentReader.withDefault(material.sourceName(), "医疗文献采集"), 60));
-        String doi = firstDoi(material.externalRef(), material.sourceUrl(), material.fetchedUrl());
+        form.put("source", KnowledgeText.sourceLabel(material));
+        String doi = doiOf(draft, material);
         form.put("remark", "来源于知识自动采集 " + marker(draft.id()) + (doi.isBlank() ? "" : " DOI:" + doi));
         form.put("validFlag", "1");
         form.put("content", templates.cdssContent(schema, material, draft.summary(), workflow.fields(draft)).toString());
@@ -651,6 +767,11 @@ class BusinessKnowledge {
         return firstDoi(row.path("doi").asText(""), valueText(fields.path("doi")), valueText(fields.path("DOI")),
                 valueText(fields.path("laiyuan")), valueText(fields.path("source")), row.path("source").asText(""),
                 row.path("remark").asText(""));
+    }
+
+    private String doiOf(Knowledge draft, Material material) {
+        return firstDoi(material.externalRef(), material.sourceUrl(), material.fetchedUrl(),
+                workflow.fields(draft).get(KnowledgeText.SOURCE));
     }
 
     static String firstDoi(String... inputs) {

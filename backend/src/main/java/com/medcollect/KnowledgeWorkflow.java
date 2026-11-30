@@ -157,6 +157,40 @@ class KnowledgeWorkflow {
         }
     }
 
+    Detail reparseRevision(String id, int revision, String actor) {
+        Knowledge knowledge = store.knowledge(id);
+        if (knowledge.status() != KnowledgeStatus.DRAFT || knowledge.updateTargetId() == null) {
+            throw conflict("仅采集系统原业务 ID 的待编辑修订稿可重新解析");
+        }
+        Material material = store.requireActive(store.material(knowledge.materialId()));
+        if (material.status() != MaterialStatus.APPROVED) throw conflict("请先完成原文审核");
+        String original = material.pdf() ? reader.pdfForAnalysis(store.bytes(material)) : store.extractedText(material);
+        if (trim(original).isBlank() && trim(material.sourceAbstract()).isBlank()) {
+            throw bad("未取得可读文字，请先核验原件内容");
+        }
+        var schema = schema(knowledge);
+        var analysis = model.analyze(material, schema, trim(original));
+        Map<String, String> parsedFields = validateFields(material, schema, analysis.fields());
+        var separated = KnowledgeText.separate(analysis.summary(), parsedFields, material);
+        return transactions.execute(tx -> {
+            store.lockActiveMaterial(material.id());
+            Knowledge current = store.knowledge(id);
+            if (current.status() != KnowledgeStatus.DRAFT || current.revision() != revision
+                    || !knowledge.updateTargetId().equals(current.updateTargetId())) {
+                throw conflict("修订稿已发生变化，请重新打开后再解析");
+            }
+            changed(store.db().sql("""
+                    UPDATE mc_knowledge SET title=:title, summary=:summary, fields_json=:fields,
+                      model_name=:model, revision=revision+1, updated_at=:now
+                    WHERE id=:id AND revision=:revision AND status='DRAFT'
+                    """).param("title", limit(analysis.title(),100)).param("summary",separated.summary(),Types.CLOB)
+                    .param("fields",model.write(separated.fields()),Types.CLOB).param("model",analysis.model())
+                    .param("now",store.now()).param("id",id).param("revision",revision).update());
+            store.event("KNOWLEDGE",id,"REVISION_REPARSED",actor,analysis.model());
+            return detail(id);
+        });
+    }
+
     private String claimParse(String materialId, KnowledgeTemplates.Schema schema, String attempt, boolean reuseExisting) {
         return transactions.execute(tx -> {
             store.lockActiveMaterial(materialId);
@@ -283,11 +317,38 @@ class KnowledgeWorkflow {
     }
 
     @Transactional
+    void removeUnsubmittedDraft(String id, int revision, String reason, String actor) {
+        String note = requireText(reason, "请填写移除原因");
+        Knowledge observed = store.knowledge(id);
+        store.lockActiveMaterial(observed.materialId());
+        store.db().sql("SELECT id FROM mc_knowledge WHERE id=:id FOR UPDATE").param("id", id)
+                .query(String.class).optional().orElseThrow(() -> missing("知识稿件不存在"));
+        Knowledge current = store.knowledge(id);
+        if (current.revision() != revision) throw conflict("知识稿件已变更，请刷新后核对");
+        if (current.status() != KnowledgeStatus.DRAFT || current.remoteId() != null || current.syncPhase() != null
+                || current.updateTargetId() != null) {
+            throw conflict("仅可移除尚未提交审核、没有业务主键和同步记录的新草稿");
+        }
+        long versions = store.db().sql("SELECT COUNT(*) FROM mc_sync_version WHERE knowledge_id=:id")
+                .param("id", id).query(Long.class).single();
+        if (versions > 0) throw conflict("此稿件已有业务版本记录，不能移除");
+        store.db().sql("DELETE FROM mc_sync_review WHERE knowledge_id=:id AND approved_at IS NULL")
+                .param("id", id).update();
+        changed(store.db().sql("""
+                DELETE FROM mc_knowledge WHERE id=:id AND revision=:revision AND status='DRAFT'
+                  AND remote_id IS NULL AND sync_phase IS NULL AND update_target_id IS NULL
+                """).param("id", id).param("revision", revision).update());
+        store.event("MATERIAL", current.materialId(), "KNOWLEDGE_DRAFT_REMOVED", actor,
+                current.title() + " · " + note);
+    }
+
+    @Transactional
     Detail submit(String id, int revision, String actor) {
         Knowledge existing = store.knowledge(id);
         Material material = store.lockActiveMaterial(existing.materialId());
         requireText(existing.summary(), "请填写摘要后再提交审核");
         var schema = schema(existing);
+        validateManualQuality(existing, material);
         validateBusinessValues(existing,false);
         if (!material.pdf() && !schema.rules().isEmpty()) {
             var values = fields(existing);
@@ -398,6 +459,46 @@ class KnowledgeWorkflow {
             if (!value.isBlank()) accepted.put(field.id(), value);
         }
         return accepted;
+    }
+
+    private void validateManualQuality(Knowledge knowledge, Material material) {
+        if (!List.of("8-1", "8-2").contains(knowledge.typeCode())) return;
+        int summaryLength = substantiveLength(knowledge.summary());
+        if (summaryLength < 80) {
+            throw bad("医学摘要少于 80 个有效字符，请根据原件补充检查目的、适用范围和关键限制后再送审");
+        }
+        if (material.pdf()) return;
+        Map<String, String> values = fields(knowledge);
+        if (values.entrySet().stream().filter(entry -> !KnowledgeText.SOURCE.equals(entry.getKey()))
+                .anyMatch(entry -> sameMedicalText(knowledge.summary(), entry.getValue()))) {
+            throw bad("摘要与模板字段内容重复，请分别概括总体用途和字段对应信息后再送审");
+        }
+        if ("8-1".equals(knowledge.typeCode())) {
+            if (substantiveLength(values.get("sampleGather")) == 0) {
+                throw bad("检验说明书缺少原件支持的标本采集要求，暂不能送审");
+            }
+            if (substantiveLength(values.get("clinicalMean")) < 30) {
+                throw bad("检验说明书的临床意义信息不足，请依据原件补充后再送审");
+            }
+            return;
+        }
+        boolean hasClinicalContext = substantiveLength(values.get("clinicalMean")) >= 30
+                || substantiveLength(values.get("indications")) >= 30;
+        boolean hasProcedure = List.of("examMethod", "examProcess", "examPrepare", "mattersNeedAttention", "examPart")
+                .stream().anyMatch(field -> substantiveLength(values.get(field)) >= 15);
+        if (!hasClinicalContext || !hasProcedure) {
+            throw bad("检查说明书需要有原件支持的临床意义或适应症，以及检查方法、过程或准备信息后再送审");
+        }
+    }
+
+    private int substantiveLength(String value) {
+        String text = KnowledgeText.withoutWebAddresses(value).replaceAll("\\s+", "");
+        return text.codePointCount(0, text.length());
+    }
+
+    private boolean sameMedicalText(String first, String second) {
+        return KnowledgeText.withoutWebAddresses(first).replaceAll("[\\p{P}\\p{Z}\\s]+", "")
+                .equals(KnowledgeText.withoutWebAddresses(second).replaceAll("[\\p{P}\\p{Z}\\s]+", ""));
     }
 
     private Map<String, List<String>> validateRelations(KnowledgeTemplates.Category category, Map<String, List<String>> relations) {

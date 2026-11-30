@@ -1,9 +1,11 @@
 package com.medcollect;
 
+import static com.medcollect.Support.limit;
 import static com.medcollect.Support.trim;
 
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Pattern;
 
@@ -15,7 +17,49 @@ final class KnowledgeText {
             "^(?:据\\h*)?([^《》\\s。，：]{0,65})《([^》]{1,240})》\\h*(?:记载|指出|介绍|说明)?\\h*[，,。:：]\\s*");
     private static final Pattern FIELD_PREFIX = Pattern.compile(
             "^(?:据\\h*)?([^\\s。，：]{2,65}?)(?:项目说明|说明)(?:\\h*\\n\\s*|[，,:：]\\h*)");
+    private static final Pattern WEB_ADDRESS = Pattern.compile(
+            "(?i)(?:https?|ftp)://[^\\s<>\\\"'，。；、]+|www\\.[^\\s<>\\\"'，。；、]+|"
+                    + "(?<![\\p{L}\\p{N}@])(?:[a-z0-9-]+\\.)+(?:com|org|cn|net|gov|edu)(?:\\.[a-z]{2,})?(?:/[^\\s<>\\\"'，。；、]*)?");
+    private static final Pattern DOI_TOKEN = Pattern.compile(
+            "(?i)(?<![\\p{L}\\p{N}])10\\.[0-9]{4,9}/[-._;()/:a-z0-9]+");
     private KnowledgeText() {}
+
+    static String withoutWebAddresses(String value) {
+        var identifiers = new java.util.ArrayList<String>();
+        var matcher = DOI_TOKEN.matcher(trim(value));
+        var protectedValue = new StringBuffer();
+        while (matcher.find()) {
+            String token = "MEDCOLLECTDOI" + identifiers.size() + "TOKEN";
+            identifiers.add(matcher.group());
+            matcher.appendReplacement(protectedValue, java.util.regex.Matcher.quoteReplacement(token));
+        }
+        matcher.appendTail(protectedValue);
+        String clean = WEB_ADDRESS.matcher(protectedValue).replaceAll("");
+        for (int i = 0; i < identifiers.size(); i++) clean = clean.replace("MEDCOLLECTDOI" + i + "TOKEN", identifiers.get(i));
+        return clean.replaceAll("[ \\t]{2,}", " ")
+                .replaceAll("\\s+([，。；：])", "$1").strip();
+    }
+
+    static String sourceLabel(Records.Material material) {
+        String publisher = withoutWebAddresses(material.publisher());
+        if (!publisher.isBlank()) return limit(publisher, 60);
+
+        String source = trim(material.sourceName());
+        String host = source.toLowerCase(Locale.ROOT)
+                .replaceFirst("^https?://", "")
+                .split("[/:?#]", 2)[0]
+                .replaceFirst("^www\\.", "");
+        String knownPublisher = switch (host) {
+            case "adicon.com.cn" -> "艾迪康医学检验中心";
+            case "greatmaster.cn" -> "大家检验集团股份有限公司";
+            case "jyk.eraweb.cn" -> "肇庆市第一人民医院检验科";
+            default -> "";
+        };
+        if (!knownPublisher.isBlank()) return knownPublisher;
+
+        String label = withoutWebAddresses(material.sourceName());
+        return label.isBlank() ? "医疗文献采集" : limit(label, 60);
+    }
 
     static Separated separate(String summary, Map<String,String> fields, Records.Material material) {
         var notes = new LinkedHashSet<String>();
@@ -62,11 +106,33 @@ final class KnowledgeText {
     static String citation(Records.Material m) {
         var parts = new LinkedHashSet<String>();
         for (String s : new String[]{m.authors(), "《" + m.title() + "》", m.publisher(), m.published(), m.externalRef()}) {
-            if (!trim(s).isEmpty() && !"作者".equals(s)) parts.add(s.strip());
+            String clean = withoutWebAddresses(s);
+            if (!clean.isEmpty() && !"作者".equals(clean) && !"CNKI".equalsIgnoreCase(clean)) parts.add(clean);
         }
-        if (trim(m.publisher()).isEmpty() && !trim(m.sourceName()).isEmpty()) parts.add(m.sourceName());
+        if (trim(m.publisher()).isEmpty() && !withoutWebAddresses(m.sourceName()).isEmpty()) {
+            parts.add(withoutWebAddresses(m.sourceName()));
+        }
         String doi = BusinessKnowledge.firstDoi(m.externalRef(), m.sourceUrl(), m.fetchedUrl());
         if (!doi.isEmpty() && BusinessKnowledge.firstDoi(m.externalRef()).isEmpty()) parts.add("DOI " + doi);
         return String.join(" · ", parts);
+    }
+
+    static String contentCitation(Records.Material material, String note) {
+        String citation = citation(material);
+        var entries = new LinkedHashSet<String>();
+        if (!citation.isBlank()) entries.add(citation);
+        for (String line : trim(note).lines().toList()) {
+            String clean = withoutWebAddresses(line).replaceFirst("^(?:补充出处|资料来源|来源|出处)[：:]\\s*", "");
+            if (clean.isBlank()) continue;
+            boolean sameTitle = !trim(material.title()).isBlank() && clean.contains(material.title());
+            if (sameTitle && !citation.isBlank()) {
+                String remaining = clean.replace(material.title(), "").replaceAll("[《》<>]", " ")
+                        .replaceAll("^[\\p{P}\\p{Z}\\s]+|[\\p{P}\\p{Z}\\s]+$", "").strip();
+                if (!remaining.isBlank() && !citation.contains(remaining)) entries.add(remaining);
+                continue;
+            }
+            entries.add(clean);
+        }
+        return String.join(" · ", entries);
     }
 }

@@ -296,28 +296,23 @@ class KnowledgeTemplates {
             ensureSection((ArrayNode) layout.path("catalog"), schema.fields(), summaryKey, "摘要");
         }
         var content = layout.putObject("content");
+        String pdfSummaryKey = material.pdf() ? summaryKey : null;
         for (Field field : fields(layout)) {
             if (KnowledgeText.SOURCE.equals(field.id())) {
-                String citation = KnowledgeText.citation(material);
-                String note = trim(fields.get(KnowledgeText.SOURCE));
-                String html = "<p>" + HtmlUtils.htmlEscape(citation) + "</p>";
-                if (!note.isBlank() && !note.equals(material.sourceUrl())) html += "<p>" + HtmlUtils.htmlEscape(note).replace("\n","<br>") + "</p>";
-                if (!trim(material.sourceUrl()).isBlank()) {
-                    String url = HtmlUtils.htmlEscape(httpUri(material.sourceUrl()).toString());
-                    html += "<p><a href=\"" + url + "\" target=\"_blank\" rel=\"noopener\">" + url + "</a></p>";
-                }
-                content.put(field.id(),html);
+                String citation = KnowledgeText.contentCitation(material, fields.get(KnowledgeText.SOURCE));
+                if (!citation.isBlank()) content.put(field.id(), "<p>" + HtmlUtils.htmlEscape(citation) + "</p>");
                 continue;
             }
             String value = switch (field.id()) {
-                case "guideType" -> schema.category().name();
-                case "guideAuthor" -> material.authors();
-                case "publishTime" -> material.published();
-                case "organ" -> material.publisher();
+                case "guideType" -> material.pdf() ? null : schema.category().name();
+                case "guideAuthor" -> material.pdf() ? null : material.authors();
+                case "publishTime" -> material.pdf() ? null : material.published();
+                case "organ" -> material.pdf() ? null : material.publisher();
                 default -> null;
             };
             if (!material.pdf() && !trim(fields.get(field.id())).isBlank()) value = fields.get(field.id());
-            if (field.id().equals(summaryKey)) value = summary;
+            if (field.id().equals(pdfSummaryKey) || field.id().equals(summaryKey)) value = summary;
+            value = KnowledgeText.withoutWebAddresses(value);
             if (trim(value).isBlank()) continue;
             content.put(field.id(), field.property() ? value : "<p>" + HtmlUtils.htmlEscape(value)
                     .replace("\r\n", "\n").replace("\n", "<br>") + "</p>");

@@ -1,6 +1,6 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { ExternalLink, FileText, Search, Send, Sparkles } from '@lucide/vue'
+import { ExternalLink, FileText, Search, Send, Sparkles, Trash2 } from '@lucide/vue'
 import { api, list, send } from '../api'
 import { date, knowledgeStates, relations } from '../labels'
 import Drawer from '../components/Drawer.vue'
@@ -111,6 +111,7 @@ const scopedList = computed(() => {
 })
 const form = ref(null)
 const note = ref('')
+const removeReason = ref('')
 const acceptSimilar = ref(false)
 const issue = ref('')
 const panelIssue = ref('')
@@ -126,6 +127,8 @@ const review = computed(() => content.value?.syncReview)
 const archived = computed(() => !!content.value?.material.archivedAt)
 const pending = computed(() => !archived.value && draft.value?.status === 'PENDING')
 const editable = computed(() => !archived.value && ['DRAFT', 'RETURNED'].includes(draft.value?.status))
+const removableDraft = computed(() => props.session.admin && !archived.value && draft.value?.status === 'DRAFT'
+  && !draft.value.remoteId && !draft.value.syncPhase && !draft.value.updateTargetId)
 const changedFields = computed(() => editable.value && form.value && (form.value.title !== draft.value.title
   || form.value.knowledgeClass !== (draft.value.knowledgeClass || '') || form.value.summary !== (draft.value.summary || '') || JSON.stringify(form.value.fields) !== JSON.stringify(draft.value.fields)
   || Object.entries(form.value.relations).some(([k,v]) => JSON.stringify(v) !== JSON.stringify(draft.value.relations[k] || []))))
@@ -240,6 +243,18 @@ async function revise() {
   finally { busy.value = false }
 }
 
+async function reparseRevision() {
+  busy.value = true
+  panelIssue.value = ''
+  try {
+    const result = await send('/knowledge/' + draft.value.id + '/reparse', { revision: draft.value.revision })
+    await openDraft(result.id)
+    await load(table.value.page)
+    emit('notice', '已从原件生成待审核修订稿')
+  } catch (e) { panelIssue.value = e.message }
+  finally { busy.value = false }
+}
+
 async function loadVersions(page = 1) {
   busy.value = true
   panelIssue.value = ''
@@ -295,6 +310,22 @@ async function save(submit) {
       content.value = current
     } catch { /* Keep the existing form available. */ }
   } finally { busy.value = false }
+}
+
+async function removeDraft() {
+  const reason = removeReason.value.trim()
+  if (!removableDraft.value || !reason) return
+  if (!window.confirm('移除这条未提交草稿？原文和同一原文的其他知识稿会保留。')) return
+  busy.value = true
+  panelIssue.value = ''
+  try {
+    await send('/knowledge/' + draft.value.id, { revision: draft.value.revision, reason }, 'DELETE')
+    emit('notice', '未提交草稿已移除，原件已保留')
+    content.value = null
+    await load(table.value.page)
+    emit('navigate', 'knowledge')
+  } catch (e) { panelIssue.value = e.message }
+  finally { busy.value = false }
 }
 
 async function act(action, approved) {
@@ -391,6 +422,10 @@ watch(() => props.detail, applyDetail)
         <option v-for="(name,key) in syncLabels" :key="key" :value="key">{{ name }}</option></select>
       </div></details>
     </form>
+    <section v-if="removableDraft" class="form-section form-grid">
+      <h3>移除未提交草稿</h3>
+      <label>移除原因<textarea v-model.trim="removeReason" rows="2" maxlength="400" /></label>
+    </section>
     <div v-if="table.rows.length" class="table-wrap">
       <table class="knowledge-list"><thead><tr><th>序号</th><th>知识名称 / 类别</th><th>来源原文</th><th>AI预审核</th><th>提交状态</th><th>审核状态</th><th>发布状态</th><th>同步状态</th><th class="actions-cell">操作</th></tr></thead>
         <tbody><tr v-for="(row,i) in table.rows" :key="row.id">
@@ -531,6 +566,7 @@ watch(() => props.detail, applyDetail)
         <div class="actions">
           <button class="button secondary" :disabled="busy" @click="loadVersions()">查看版本记录</button>
           <button v-if="content.canRevise" class="button secondary" :disabled="busy" @click="revise">发起新版本</button>
+          <button v-if="content.canRevise" class="button secondary" :disabled="busy" @click="reparseRevision"><Sparkles :size="16" />AI 重新解析</button>
         </div>
       </div>
       <template v-if="versions">
@@ -570,10 +606,11 @@ watch(() => props.detail, applyDetail)
     <details class="raw-text"><summary>操作记录</summary><Events :events="content.events" /></details>
       </section>
     </div>
-    <template v-if="editable || pending || canSync || canDecline" #footer>
+    <template v-if="editable || pending || canSync || canDecline || removableDraft" #footer>
       <template v-if="editable">
         <button class="button secondary" form="knowledge-form" :disabled="busy">保存草稿</button>
         <button class="button primary" :disabled="busy || !form.title.trim() || !form.summary.trim()" @click="save(true)"><Send :size="16" /> 保存并提交审核</button>
+        <button v-if="removableDraft" class="button secondary" :disabled="busy || !removeReason.trim()" @click="removeDraft"><Trash2 :size="16" /> 移除未提交草稿</button>
       </template>
       <template v-else-if="pending || canDecline">
         <button v-if="pending" class="button secondary" :disabled="busy" @click="act('decision', false)">退回修改</button>

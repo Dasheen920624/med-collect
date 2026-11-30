@@ -89,7 +89,10 @@ class SyncService {
             String remoteId = knowledge.remoteId();
             if (remoteId == null) remoteId = saveRecord(knowledge, material, schema, approval, token, actor);
             else if (!business.targetCategory(business.snapshot(remoteId,schema.category()), knowledge, schema.category())) categoryChanged(knowledge);
-            if (material.pdf()) syncPdf(owned(id, token), material, remoteId, token, actor);
+            if (material.pdf()) {
+                syncPdf(owned(id, token), material, remoteId, token, actor);
+                ensureReadablePdfReferences(id, material, remoteId, schema.category(), token);
+            }
             ObjectNode actual = business.snapshot(remoteId, schema.category());
             business.verifyCreated(knowledge, material, actual, true);
             complete(id, token, actor, remoteId, approval, actual, false);
@@ -222,6 +225,7 @@ class SyncService {
                 }
             }
         }
+        current = ensureReadablePdfReferences(id, material, remoteId, schema.category(), token);
         if (!business.receipt(knowledge,material,current,plan).verified()) {
             throw new CdssClient.RemoteFailure("4.23 回读的标题、类别、摘要或 PDF 与已审核更新不一致");
         }
@@ -247,6 +251,20 @@ class SyncService {
             throw new CdssClient.RemoteFailure("4.23 已响应附件绑定，复查时尚未找到附件");
         }
         checkpoint(knowledge.id(), token, actor, "ATTACHED", remoteId, attachment);
+    }
+
+    private ObjectNode ensureReadablePdfReferences(String id, Material material, String remoteId,
+                                                   KnowledgeTemplates.Category category, String token) {
+        Knowledge draft = owned(id, token);
+        ObjectNode current = business.snapshot(remoteId, category);
+        String content = business.readableAttachmentContent(current, draft.attachmentUrl(), store.displayFileName(material));
+        if (content == null) return current;
+        cdss.update(remoteId, business.attachmentReferenceForm(current, category, content));
+        ObjectNode saved = business.snapshot(remoteId, category);
+        if (business.readableAttachmentContent(saved, draft.attachmentUrl(), store.displayFileName(material)) != null) {
+            throw new CdssClient.RemoteFailure("4.23 未保留中文 PDF 显示名称和原件链接");
+        }
+        return saved;
     }
 
     BusinessKnowledge.Receipt receipt(String id) {

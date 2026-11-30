@@ -63,6 +63,7 @@ class WorkflowIntegrationTest {
     private static final AtomicReference<Map<String, String>> SAVED_FORM = new AtomicReference<>();
     private static final Map<String,byte[]> REMOTE_FILES = new ConcurrentHashMap<>();
     private static final AtomicReference<String> MODEL_REQUEST = new AtomicReference<>();
+    private static final AtomicReference<String> MODEL_MANUAL_SCOPE = new AtomicReference<>("GENERAL");
     private static final AtomicInteger EMPTY_ANALYSIS = new AtomicInteger();
     private static final AtomicInteger SOURCE_ATTEMPTS = new AtomicInteger();
     private static final Map<String, String> AFFIXES = new ConcurrentHashMap<>();
@@ -75,6 +76,41 @@ class WorkflowIntegrationTest {
     private static final String LIBRARY_ARTICLE = "fixture-literature-paper";
     private static final String TARGET_ID = "target-knowledge-id";
     private static final HttpServer REMOTE = remote();
+
+    @Test
+    void resolvesVerifiedMainlandSourceHostsToInstitutionNames() {
+        var adicon = materialWithSource("www.adicon.com.cn");
+        var greatmaster = materialWithSource("https://www.greatmaster.cn/project/show/1193.html");
+        var zhaoqing = materialWithSource("jyk.eraweb.cn");
+        var unknown = materialWithSource("https://unknown.example.org/page");
+
+        assertThat(KnowledgeText.sourceLabel(adicon)).isEqualTo("艾迪康医学检验中心");
+        assertThat(KnowledgeText.sourceLabel(greatmaster)).isEqualTo("大家检验集团股份有限公司");
+        assertThat(KnowledgeText.sourceLabel(zhaoqing)).isEqualTo("肇庆市第一人民医院检验科");
+        assertThat(KnowledgeText.sourceLabel(unknown)).isEqualTo("医疗文献采集");
+    }
+
+    @Test
+    void omitsGenericIndexerLabelFromPdfCitation() {
+        var material = new Records.Material("source-test", "fingerprint", "sha256", "示例指南", "PDF", "示例指南.pdf",
+                "application/pdf", 1, "https://example.org/source", null, "中华医学会核医学分会", "CNKI",
+                null, null, null, null, Records.MaterialStatus.APPROVED, 0, 1, null, null, null);
+
+        assertThat(KnowledgeText.citation(material)).isEqualTo("《示例指南》 · 中华医学会核医学分会");
+        String citation = KnowledgeText.contentCitation(material,
+                "《示例指南》；中国医学影像技术，2023，39(6)，DOI: 10.13929/j.issn.1003-3289.2023.06.001");
+        assertThat(citation).doesNotContain("CNKI", "https://").contains("中国医学影像技术", "10.13929/j.issn.1003-3289.2023.06.001");
+        assertThat(KnowledgeText.withoutWebAddresses("DOI: 10.19401/j.cnki.1007-3639.2022.05.011"))
+                .isEqualTo("DOI: 10.19401/j.cnki.1007-3639.2022.05.011");
+        assertThat(KnowledgeText.withoutWebAddresses("DOI: 10.3760/cma.j.cn311282-20221023-00589"))
+                .isEqualTo("DOI: 10.3760/cma.j.cn311282-20221023-00589");
+    }
+
+    private Records.Material materialWithSource(String sourceName) {
+        return new Records.Material("source-test", "fingerprint", "sha256", "检验项目", "HTML", "项目.html",
+                "text/html", 1, "https://example.org/source", null, sourceName, null, null, null, null, null,
+                Records.MaterialStatus.APPROVED, 0, 1, null, null, null);
+    }
 
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
@@ -104,6 +140,42 @@ class WorkflowIntegrationTest {
         mvc.perform(get("/api/knowledge/"+k.path("id").asText()).with(user("reviewer"))).andExpect(status().isNotFound());
         assertThat(path).doesNotExist();
         mvc.perform(upload).andExpect(status().isConflict());
+    }
+
+    @Test
+    void removesOnlyUnsubmittedKnowledgeDraftsAndPreservesTheirOriginalMaterial() throws Exception {
+        var uploaded = body(mvc.perform(multipart("/api/materials/upload")
+                .file(new MockMultipartFile("file", "draft-to-remove.txt", "text/plain", "Draft source".getBytes(StandardCharsets.UTF_8)))
+                .param("title", "误分类的测试文献").with(user("collector").roles("ADMIN")).with(csrf())));
+        String material = uploaded.path("materialId").asText();
+        postBody("/api/materials/" + material + "/decision", Map.of("revision", 1, "approved", true,
+                "sourceAbstract", "用于验证未提交知识稿移除操作的摘要"));
+        var draft = postBody("/api/materials/" + material + "/drafts",
+                Map.of("typeCode", "31", "knowledgeClass", "17", "useAi", false));
+        String endpoint = "/api/knowledge/" + draft.path("id").asText();
+        var payload = json.writeValueAsBytes(Map.of("revision", draft.path("revision").asInt(), "reason", "资料类型错误，重建为临床指南知识"));
+        mvc.perform(delete(endpoint).contentType(MediaType.APPLICATION_JSON).content(payload)
+                .with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isNoContent());
+        mvc.perform(get(endpoint).with(user("reviewer").roles("REVIEWER"))).andExpect(status().isNotFound());
+        var materialDetail = getBody("/api/materials/" + material);
+        assertThat(materialDetail.path("knowledge").path("total").asInt()).isZero();
+        assertThat(materialDetail.path("events").findValuesAsText("action")).contains("KNOWLEDGE_DRAFT_REMOVED");
+        assertThat(mvc.perform(get("/api/materials/{id}/original", material).with(user("reviewer").roles("REVIEWER")))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).isEqualTo("Draft source");
+
+        var retainedUpload = body(mvc.perform(multipart("/api/materials/upload")
+                .file(new MockMultipartFile("file", "draft-pending.txt", "text/plain", "Pending source".getBytes(StandardCharsets.UTF_8)))
+                .param("title", "已提交的文献").with(user("collector").roles("ADMIN")).with(csrf())));
+        String retainedMaterial = retainedUpload.path("materialId").asText();
+        postBody("/api/materials/" + retainedMaterial + "/decision", Map.of("revision", 1, "approved", true,
+                "sourceAbstract", "用于验证待审稿不能被删除的摘要"));
+        var pendingDraft = postBody("/api/materials/" + retainedMaterial + "/drafts",
+                Map.of("typeCode", "31", "knowledgeClass", "17", "useAi", false));
+        var pending = postBody("/api/knowledge/" + pendingDraft.path("id").asText() + "/submit",
+                Map.of("revision", pendingDraft.path("revision").asInt()));
+        var pendingPayload = json.writeValueAsBytes(Map.of("revision", pending.path("revision").asInt(), "reason", "不得删除待审核知识稿"));
+        mvc.perform(delete("/api/knowledge/" + pendingDraft.path("id").asText()).contentType(MediaType.APPLICATION_JSON)
+                .content(pendingPayload).with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isConflict());
     }
 
     @DynamicPropertySource
@@ -198,7 +270,9 @@ class WorkflowIntegrationTest {
         assertThat(SAVED_FORM.get()).containsEntry("type", "31").containsEntry("knowledgeClass", "17");
         JsonNode syncedContent = json.readTree(SAVED_FORM.get().get("content"));
         assertThat(syncedContent.path("content").path("abstract").asText()).contains("Synthetic reviewed abstract");
-        assertThat(syncedContent.toString()).contains("https://example.org/literature/synthetic")
+        assertThat(syncedContent.path("content").fieldNames()).toIterable()
+                .containsExactlyInAnyOrder("abstract", "laiyuan", "references");
+        assertThat(syncedContent.toString()).doesNotContain("https://example.org/literature/synthetic", "example.org")
                 .doesNotContain("PDF raw test sentence", "unapprovedMainBody");
     }
 
@@ -296,6 +370,96 @@ class WorkflowIntegrationTest {
     }
 
     @Test
+    void matchesPdfGuidelineByDoiFromItsSeparatedCitationField() throws Exception {
+        String title = "原发性醛固酮增多症临床应用共识";
+        String doi = "10.8765/adrenal.consensus-2025";
+        String target = "guideline-doi-target";
+        var original = businessRecord(target, title, "https://example.org/old-source");
+        original.put("type", "17");
+        original.put("knowledgeClass", "170506");
+        original.put("content", WIRE.writeValueAsString(Map.of("catalog", List.of(Map.of("id", "abstract", "label", "摘要"),
+                        Map.of("id", "laiyuan", "label", "资料来源")), "properties", List.of(),
+                "content", Map.of("abstract", "<p>Existing clinical summary</p>",
+                        "laiyuan", "<p>协和医学杂志，2025，16(1)，DOI: " + doi + "</p>"))));
+        BUSINESS_RECORDS.put(target, original);
+
+        var uploaded = body(mvc.perform(multipart("/api/materials/upload")
+                .file(new MockMultipartFile("file", "adrenal-consensus.pdf", "application/pdf", pdf()))
+                .param("title", title).param("sourceUrl", "https://chinanm.cma.org.cn/art/2025/1/1/guide.html")
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String material = "/api/materials/" + uploaded.path("materialId").asText();
+        postBody(material + "/decision", Map.of("revision", 1, "approved", true));
+        var draft = postBody(material + "/drafts", Map.of("typeCode", "17", "knowledgeClass", "170506", "useAi", false));
+        String endpoint = "/api/knowledge/" + draft.path("id").asText();
+        var edited = putBody(endpoint, Map.of("revision", draft.path("revision").asInt(), "title", title,
+                "summary", "本共识概述原发性醛固酮增多症的临床评估与诊疗要点，应用时应结合原文推荐和患者具体情况。",
+                "fields", Map.of("laiyuan", "《" + title + "》；协和医学杂志，2025，16(1)，DOI: " + doi),
+                "relations", Map.of(), "knowledgeClass", "170506"));
+        var pending = postBody(endpoint + "/submit", Map.of("revision", edited.path("revision").asInt()));
+        var review = postBody(endpoint + "/sync-review", Map.of("revision", pending.path("revision").asInt()));
+
+        assertThat(review.path("operation").asText()).isEqualTo("REFERENCE_ONLY");
+        assertThat(review.path("target").path("id").asText()).isEqualTo(target);
+        assertThat(review.path("target").path("basis").asText()).isEqualTo("DOI 一致");
+        assertThat(review.path("target").path("collectorCreated").asBoolean()).isFalse();
+    }
+
+    @Test
+    void listsGuidelinesSharingAChineseDiseaseTitlePrefixAsRelated() throws Exception {
+        String target = "related-adrenal-guideline";
+        String targetTitle = "2013+SIIA实践建议：原发性醛固酮增多症的临床管理";
+        var original = businessRecord(target, targetTitle, "https://example.org/adrenal-guideline");
+        original.put("type", "17");
+        original.put("knowledgeClass", "170506");
+        BUSINESS_RECORDS.put(target, original);
+
+        var uploaded = body(mvc.perform(multipart("/api/materials/upload")
+                .file(new MockMultipartFile("file", "cxcr4-consensus.pdf", "application/pdf", pdf()))
+                .param("title", "原发性醛固酮增多症诊断中CXCR4受体显像的临床应用专家共识（2022）")
+                .param("sourceUrl", "https://chinanm.cma.org.cn/art/2024/12/31/art_1367_59550.html")
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String material = "/api/materials/" + uploaded.path("materialId").asText();
+        postBody(material + "/decision", Map.of("revision", 1, "approved", true));
+        var draft = postBody(material + "/drafts", Map.of("typeCode", "17", "knowledgeClass", "170506", "useAi", false));
+        String endpoint = "/api/knowledge/" + draft.path("id").asText();
+        var edited = putBody(endpoint, Map.of("revision", draft.path("revision").asInt(), "title",
+                "原发性醛固酮增多症诊断中CXCR4受体显像的临床应用专家共识（2022）",
+                "summary", "本共识讨论CXCR4受体显像辅助原发性醛固酮增多症分型诊断的适用情形、结果判读及临床价值。",
+                "fields", Map.of(), "relations", Map.of(), "knowledgeClass", "170506"));
+        var pending = postBody(endpoint + "/submit", Map.of("revision", edited.path("revision").asInt()));
+        var review = postBody(endpoint + "/sync-review", Map.of("revision", pending.path("revision").asInt()));
+
+        assertThat(review.path("operation").asText()).isEqualTo("CREATE");
+        assertThat(review.path("related").findValuesAsText("id")).contains(target);
+        assertThat(review.path("related").findValuesAsText("title")).contains(targetTitle);
+    }
+
+    @Test
+    void reparsesCollectorOwnedRevisionFromOriginalAndPreservesBusinessTargetAndRelations() throws Exception {
+        String target = "reparse-owned-target";
+        try {
+            String originalId = createThroughCollector(target, "8-1", "08");
+            store.db().sql("UPDATE mc_knowledge SET relations_json=:relations WHERE id=:id")
+                    .param("relations", "{\"itemIds\":[\"dictionary-item-keep\"]}", java.sql.Types.CLOB)
+                    .param("id", originalId).update();
+            var original = getBody("/api/knowledge/" + originalId).path("knowledge");
+
+            var reparsed = postBody("/api/knowledge/" + originalId + "/reparse",
+                    Map.of("revision", original.path("revision").asInt()));
+
+            assertThat(reparsed.path("status").asText()).isEqualTo("DRAFT");
+            assertThat(reparsed.path("updateTargetId").asText()).isEqualTo(target);
+            assertThat(reparsed.path("modelName").asText()).isEqualTo("deepseek-flash");
+            assertThat(reparsed.path("summary").asText()).isNotEqualTo(original.path("summary").asText());
+            assertThat(reparsed.path("relations").path("itemIds").get(0).asText()).isEqualTo("dictionary-item-keep");
+            assertThat(MODEL_REQUEST.get()).contains("sourceScope", "collector-seed-" + target);
+        } finally {
+            BUSINESS_RECORDS.remove(target);
+            BUSINESS_AFFIXES.remove(target);
+        }
+    }
+
+    @Test
     void keepsEarlierPdfAndRestoresReferencesAfterAttachingNewOriginal() throws Exception {
         String source = "https://doi.org/10.1234/collection.pdf-version";
         String target = "existing-pdf-target";
@@ -308,7 +472,7 @@ class WorkflowIntegrationTest {
         BUSINESS_AFFIXES.put(target, List.of(OLD_VERSION_FILE));
 
         byte[] originalBytes = pdf();
-        byte[] previousBytes = pdf();
+        byte[] previousBytes = pdf("Earlier PDF version");
         REMOTE_FILES.put(OLD_VERSION_FILE, previousBytes);
         JsonNode uploaded = body(mvc.perform(multipart("/api/materials/upload").file(new MockMultipartFile("file",
                         "synthetic.pdf", "application/pdf", originalBytes))
@@ -331,7 +495,7 @@ class WorkflowIntegrationTest {
         assertThat(BUSINESS_AFFIXES.get(target)).containsExactly(OLD_VERSION_FILE, versionFile);
         assertThat(REMOTE_FILES.get(OLD_VERSION_FILE)).isEqualTo(previousBytes);
         assertThat(original.get("content")).contains("Keep existing reference citation", versionFile,
-                "Revised PDF abstract only").doesNotContain("PDF raw test sentence");
+                "Revised PDF abstract only", "synthetic.pdf").doesNotContain("PDF raw test sentence");
 
         var next = postBody(endpoint + "/revisions", Map.of("revision", synced.path("revision").asInt()));
         String nextEndpoint = "/api/knowledge/" + next.path("id").asText();
@@ -384,6 +548,7 @@ class WorkflowIntegrationTest {
         original.put("itemIds","lab-keep");
         var layout = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(original.get("content"));
         layout.withObjectProperty("content").put("references","<p>Original lab citation</p>");
+        layout.withObjectProperty("content").put("clinicalMean", "<p>Legacy PDF field</p>");
         original.put("content",layout.toString());
         BUSINESS_RECORDS.put(id,original);
         BUSINESS_AFFIXES.put(id,List.of());
@@ -394,11 +559,17 @@ class WorkflowIntegrationTest {
         postBody("/api/materials/"+material+"/decision",Map.of("revision",1,"approved",true,"sourceAbstract","Reviewed lab abstract"));
         var draft = postBody("/api/materials/"+material+"/drafts",Map.of("typeCode","8-1","useAi",false));
         String endpoint = "/api/knowledge/"+draft.path("id").asText();
+        draft = putBody(endpoint, Map.of("revision", draft.path("revision").asInt(), "title", draft.path("title").asText(),
+                "summary", "本示例检验用于说明待测对象及其临床评估用途，结果需要结合患者表现和其他检查综合解释。标本采集、检测方法、报告参考范围和注意事项应以本次审核的实验室原件为依据。原件未提供的参考区间不作外推，应以本机构有效报告范围为准。",
+                "fields", Map.of("sampleGather", "血清标本1 mL，按原件要求采集并保存",
+                        "clinicalMean", "本示例检验结果用于辅助临床评估，应结合患者表现与其他检查结果解释。"),
+                "relations", Map.of(), "knowledgeClass", draft.path("knowledgeClass").asText()));
         postBody(endpoint+"/submit",Map.of("revision",draft.path("revision").asInt()));
         var targets = getBody(endpoint+"/sync-targets?query=terminology");
         assertThat(targets.path("rows").get(0).path("id").asText()).isEqualTo(id);
         var review = postBody(endpoint+"/sync-review",Map.of("revision",currentRevision(endpoint),"manual",true,"targetId",id));
         assertThat(review.path("operation").asText()).isEqualTo("UPDATE");
+        assertThat(review.path("differences").toString()).contains("临床意义", "Legacy PDF field");
         mvc.perform(post(endpoint+"/sync").contentType(MediaType.APPLICATION_JSON)
                 .content(json.writeValueAsBytes(Map.of("revision",currentRevision(endpoint))))
                 .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isConflict());
@@ -408,7 +579,8 @@ class WorkflowIntegrationTest {
         assertThat(synced.path("remoteId").asText()).isEqualTo(id);
         assertThat(original).containsEntry("childType","8-1").containsEntry("itemIds","lab-keep")
                 .containsEntry("name","Existing lab terminology");
-        assertThat(original.get("content")).contains("Original lab citation","Reviewed lab abstract");
+        assertThat(original.get("content")).contains("Original lab citation", "本示例检验", "External lab evidence.pdf")
+                .doesNotContain("血清标本1 mL", "本示例检验结果用于辅助临床评估", "Legacy PDF field", "clinicalMean");
         var receipt = getBody(endpoint+"/sync-receipt");
         assertThat(receipt.path("titleMatches").asBoolean() && receipt.path("pdfMatches").asBoolean()).isTrue();
         var versions = getBody(endpoint+"/sync-versions");
@@ -521,6 +693,13 @@ class WorkflowIntegrationTest {
         postBody(material + "/decision", Map.of("revision", 1, "approved", true, "sourceAbstract", "Initial abstract"));
         var draft = postBody(material + "/drafts", Map.of("typeCode", type, "knowledgeClass", knowledgeClass, "useAi", false));
         String endpoint = "/api/knowledge/" + draft.path("id").asText();
+        if ("8-1".equals(type)) {
+            draft = putBody(endpoint, Map.of("revision", draft.path("revision").asInt(), "title", draft.path("title").asText(),
+                    "summary", "本示例检验用于说明待测对象及其临床评估用途，结果需要结合患者表现和其他检查综合解释。标本采集、检测方法、报告参考范围和注意事项应以本次审核的实验室原件为依据。原件未提供的参考区间不作外推，应以本机构有效报告范围为准。",
+                    "fields", Map.of("sampleGather", "血清标本，按原件要求采集并保存",
+                            "clinicalMean", "本示例检验结果用于辅助临床评估，应结合患者表现与其他检查结果解释。"),
+                    "relations", Map.of(), "knowledgeClass", knowledgeClass));
+        }
         var pending = postBody(endpoint + "/submit", Map.of("revision", draft.path("revision").asInt()));
         var approved = compareAndApprove(endpoint, pending.path("revision").asInt(), "CREATE");
         postBody(endpoint + "/sync", Map.of("revision", approved.path("revision").asInt()));
@@ -748,8 +927,8 @@ class WorkflowIntegrationTest {
         mvc.perform(post("/api/business-catalog/refresh").with(user("reader").roles("REVIEWER")).with(csrf()))
                 .andExpect(status().isForbidden());
         var state=adminPost("/api/business-catalog/refresh",Map.of());
-        assertThat(state.path("specialties").asInt()).isOne();
-        assertThat(state.path("diseases").asInt()).isOne();
+        assertThat(state.path("specialties").asInt()).isEqualTo(2);
+        assertThat(state.path("diseases").asInt()).isEqualTo(2);
         var nodes=getBody("/api/classifications");
         assertThat(nodes.findValuesAsText("remoteKey")).contains("SUBJECT:1701","SUBJECT:170103","DOMAIN:31");
         assertThat(getBody("/api/categories/1/classes").findValuesAsText("code")).contains("01").doesNotContain("17");
@@ -762,7 +941,7 @@ class WorkflowIntegrationTest {
         try {
             mvc.perform(post("/api/business-catalog/refresh").with(user("collector").roles("ADMIN")).with(csrf()))
                     .andExpect(status().isBadGateway());
-            assertThat(getBody("/api/business-catalog").path("diseases").asInt()).isOne();
+            assertThat(getBody("/api/business-catalog").path("diseases").asInt()).isEqualTo(2);
         } finally {referenceFailure=false;}
         var options=getBody("/api/business-catalog/relations/1/icd10Ids?query=Test");
         assertThat(options.path("rows").get(0).path("value").asText()).isEqualTo("fixture-icd");
@@ -830,6 +1009,11 @@ class WorkflowIntegrationTest {
                 .with(user("reviewer").roles("REVIEWER")).with(csrf())));
     }
 
+    private JsonNode putBody(String endpoint, Object payload) throws Exception {
+        return body(mvc.perform(put(endpoint).contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(payload))
+                .with(user("reviewer").roles("REVIEWER")).with(csrf())));
+    }
+
     private JsonNode getBody(String endpoint) throws Exception {
         return body(mvc.perform(get(endpoint).with(user("reviewer").roles("REVIEWER"))));
     }
@@ -839,6 +1023,10 @@ class WorkflowIntegrationTest {
     }
 
     private byte[] pdf() throws IOException {
+        return pdf("PDF raw test sentence");
+    }
+
+    private byte[] pdf(String sentence) throws IOException {
         try (var document = new PDDocument(); var output = new ByteArrayOutputStream()) {
             PDPage page = new PDPage();
             document.addPage(page);
@@ -846,7 +1034,7 @@ class WorkflowIntegrationTest {
                 text.beginText();
                 text.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 12);
                 text.newLineAtOffset(35, 730);
-                text.showText("PDF raw test sentence");
+                text.showText(sentence);
                 text.endText();
             }
             document.save(output);
@@ -867,10 +1055,19 @@ class WorkflowIntegrationTest {
         assertThat(draft.path("summary").asText()).isEqualTo("限指定方法。");
         assertThat(draft.path("fields").path("laiyuan").asText()).contains("《示例项目》",citation);
         String endpoint = "/api/knowledge/"+draft.path("id").asText();
+        var editFields = new LinkedHashMap<String, String>();
+        editFields.put("sampleGather", "血清标本，按原件规定采集、保存和送检");
+        editFields.put("clinicalMean", "结果用于辅助临床评估，应结合症状、病史及其他检查综合解释，不单独作为诊断依据。");
+        editFields.put("laiyuan", draft.path("fields").path("laiyuan").asText());
+        String medicalSummary = "本检验用于评估指定检测对象，结果应结合临床表现和其他检查综合判断。标本类型、采集要求、检测方法及适用限制应以经审核的实验室资料为准，不能仅凭单项结果作出诊断，具体报告解释应遵循对应实验室的规范。";
+        draft = putBody(endpoint, Map.of("revision", draft.path("revision").asInt(), "title", draft.path("title").asText(),
+                "summary", medicalSummary, "fields", editFields, "relations", Map.of(), "knowledgeClass", "08"));
         var k = store.knowledge(draft.path("id").asText());
         var cdssContent = json.readTree(business.createForm(k,store.material(k.materialId()),workflow.schema(k)).get("content")).path("content");
-        assertThat(cdssContent.path("laiyuan").asText()).contains(sourceUrl,"医院乙");
-        assertThat(cdssContent.path("summary").asText()).doesNotContain("医院","https://");
+        String businessCitation = cdssContent.path("laiyuan").asText();
+        assertThat(businessCitation).contains("《示例项目》", "医院乙").doesNotContain(sourceUrl, "example.org");
+        assertThat(businessCitation.split("示例项目", -1)).hasSize(2);
+        assertThat(cdssContent.path("summary").asText()).contains("本检验").doesNotContain("医院","https://","example.org");
         assertThat(getBody("/api/materials?query=示例项目&parseState=COMPLETED").path("rows").get(0).path("generatedTypes").toString()).contains("8-1");
         var pending=postBody(endpoint+"/submit",Map.of("revision",k.revision()));
         var plan=postBody(endpoint+"/sync-review",Map.of("revision",pending.path("revision").asInt()));
@@ -878,7 +1075,71 @@ class WorkflowIntegrationTest {
         referenceFailure=true;
         try {
             expectConflict(endpoint+"/decision",Map.of("revision",currentRevision(endpoint),"approved",true,"reviewId",plan.path("id").asText()));
-        } finally { referenceFailure=false; }
+        } finally {
+            referenceFailure=false;
+            body(mvc.perform(post("/api/settings/cdss-test")
+                    .with(user("collector").roles("ADMIN")).with(csrf())));
+        }
+    }
+
+    @Test
+    void blocksIncompleteInspectionManualBeforeSubmission() throws Exception {
+        var upload = body(mvc.perform(multipart("/api/materials/upload").file(new MockMultipartFile("file", "inspection.txt",
+                "text/plain", "检查原件内容".getBytes(StandardCharsets.UTF_8))).param("title", "示例影像检查")
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String material = "/api/materials/" + upload.path("materialId").asText();
+        postBody(material + "/decision", Map.of("revision", 1, "approved", true, "sourceAbstract", "原件说明待补充"));
+        var draft = postBody(material + "/drafts", Map.of("typeCode", "8-2", "knowledgeClass", "08", "useAi", false));
+        String endpoint = "/api/knowledge/" + draft.path("id").asText();
+        mvc.perform(post(endpoint + "/submit").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("revision", draft.path("revision").asInt())))
+                .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isBadRequest());
+        String completeSummary = "本示例检查用于说明所评估的身体部位及其辅助临床诊断用途，结果需结合病史、症状和其他检查综合判断。检查前准备、影像采集方法和风险提示以本次审核的原始说明书为依据，不能仅凭影像结果独立作出诊断。";
+        draft = putBody(endpoint, Map.of("revision", draft.path("revision").asInt(), "title", draft.path("title").asText(),
+                "summary", completeSummary,
+                "fields", Map.of("clinicalMean", completeSummary,
+                        "examMethod", "按照原件规定使用影像设备采集检查部位影像并按规范出具报告。"),
+                "relations", Map.of(), "knowledgeClass", "08"));
+        mvc.perform(post(endpoint + "/submit").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("revision", draft.path("revision").asInt())))
+                .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isBadRequest());
+        draft = putBody(endpoint, Map.of("revision", draft.path("revision").asInt(), "title", draft.path("title").asText(),
+                "summary", completeSummary,
+                "fields", Map.of("clinicalMean", "本示例检查结果可为相关疾病的临床评估提供影像学参考，须结合患者病史和其他检查综合解释。",
+                        "examMethod", "按照原件规定使用影像设备采集检查部位影像并按规范出具报告。"),
+                "relations", Map.of(), "knowledgeClass", "08"));
+        assertThat(postBody(endpoint + "/submit", Map.of("revision", draft.path("revision").asInt()))
+                .path("status").asText()).isEqualTo("PENDING");
+    }
+
+    @Test
+    void promptsManualAnalysisForHospitalWideContent() throws Exception {
+        var upload = body(mvc.perform(multipart("/api/materials/upload").file(new MockMultipartFile("file", "manual.txt",
+                "text/plain", "检验项目原件正文".getBytes(StandardCharsets.UTF_8))).param("title", "示例检验项目")
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String material = "/api/materials/" + upload.path("materialId").asText();
+        postBody(material + "/decision", Map.of("revision", 1, "approved", true, "sourceAbstract", "待模型分析的原件资料"));
+        postBody(material + "/drafts", Map.of("typeCode", "8-1", "knowledgeClass", "08", "useAi", true));
+        assertThat(MODEL_REQUEST.get()).contains("多家医院通用", "不能把单一机构的标本量", "sourceScope")
+                .doesNotContain("按本院已验证");
+    }
+
+    @Test
+    void doesNotCreateGenericDraftFromHospitalSpecificManual() throws Exception {
+        MODEL_MANUAL_SCOPE.set("LOCAL_ONLY");
+        try {
+            var upload = body(mvc.perform(multipart("/api/materials/upload").file(new MockMultipartFile("file", "local-manual.txt",
+                    "text/plain", "医院内部检查准备要求".getBytes(StandardCharsets.UTF_8))).param("title", "机构专属检查须知")
+                    .with(user("collector").roles("ADMIN")).with(csrf())));
+            String material = "/api/materials/" + upload.path("materialId").asText();
+            postBody(material + "/decision", Map.of("revision", 1, "approved", true, "sourceAbstract", "机构内部操作要求"));
+            mvc.perform(post(material + "/drafts").contentType(MediaType.APPLICATION_JSON)
+                    .content(json.writeValueAsBytes(Map.of("typeCode", "8-1", "knowledgeClass", "08", "useAi", true)))
+                    .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isBadRequest());
+            assertThat(getBody(material).path("knowledge").path("total").asInt()).isZero();
+        } finally {
+            MODEL_MANUAL_SCOPE.set("GENERAL");
+        }
     }
 
     @Test
@@ -1007,6 +1268,14 @@ class WorkflowIntegrationTest {
         postBody("/api/materials/"+material+"/decision",Map.of("revision",1,"approved",true,"sourceAbstract","项目摘要"));
         var draft = postBody("/api/materials/"+material+"/drafts",Map.of("typeCode","8-1","knowledgeClass","08","useAi",false));
         String endpoint = "/api/knowledge/"+draft.path("id").asText();
+        mvc.perform(post(endpoint+"/submit").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("revision",draft.path("revision").asInt())))
+                .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isBadRequest());
+        draft = putBody(endpoint, Map.of("revision",draft.path("revision").asInt(), "title", draft.path("title").asText(),
+                "summary", "本检验用于测定血清谷草转氨酶相关指标并辅助临床评估。结果应结合患者症状、病史及其他检查综合判断，具体标本类型、检测方法和参考范围以原件与实验室报告为准，不能脱离临床背景单独解释。",
+                "fields", Map.of("sampleGather", "血清标本，按实验室要求采集和保存",
+                        "clinicalMean", "检测结果用于辅助临床评估，应与症状、病史及其他检查结果综合解释，不单独作为诊断依据。"),
+                "relations", Map.of(), "knowledgeClass", "08"));
         for (String id : List.of("alias-legacy","alias-wrong-subtype","alias-plasma")) {
             String name = (id.equals("alias-plasma") ? "血浆" : "血清")+"天冬氨酸氨基转移酶检测";
             var original = businessRecord(id, name, "https://example.org/earlier-lab");
@@ -1088,13 +1357,16 @@ class WorkflowIntegrationTest {
                         }
                         case "/api/knowledge/get-statistics-by-status" -> ok(List.of(Map.of("itemClass","1","itemName","疾病知识"),
                                 Map.of("itemClass","8","childType","8-1","itemName","检验知识"),
+                                Map.of("itemClass","8","childType","8-2","itemName","检查知识"),
                                 Map.of("itemClass","6","itemName","药品说明书"),Map.of("itemClass","17","itemName","临床指南")));
                         case "/api/knowledge/get-class-tree" -> ok(referenceFailure?List.of():List.of(
                                 Map.of("knowledgeClass","01","knowledgeClassName","疾病","upperClass","00"),
                                 Map.of("knowledgeClass","08","knowledgeClassName","检验检查","upperClass","00"),
                                 Map.of("knowledgeClass","17","knowledgeClassName","临床指南知识","upperClass","00"),
                                 Map.of("knowledgeClass","1701","knowledgeClassName","心血管内科","upperClass","17"),
-                                Map.of("knowledgeClass","170103","knowledgeClassName","高血压","upperClass","1701")));
+                                Map.of("knowledgeClass","170103","knowledgeClassName","高血压","upperClass","1701"),
+                                Map.of("knowledgeClass","1705","knowledgeClassName","内分泌科","upperClass","17"),
+                                Map.of("knowledgeClass","170506","knowledgeClassName","肾上腺疾病","upperClass","1705")));
                         case "/api/dict/findMapPage" -> ok(List.of(Map.of("code","1","name","是","id","fixture-one","validFlag",1)));
                         case "/api/knowledge-dict/icd10/query" -> Map.of("code",0,"success",true,"total",1,"data",
                                 List.of(Map.of("id","fixture-icd","name","Test condition","code","T01","source","国家临床版2.0","validFlag",1)));
@@ -1109,6 +1381,12 @@ class WorkflowIntegrationTest {
                                 yield Map.of("choices", List.of(Map.of("finish_reason", "stop", "message",
                                         Map.of("content", "{\"findings\":[\"核对原文所述研究对象和限定条件\"]}"))));
                             }
+                            if (MODEL_REQUEST.get().contains("sourceScope")) {
+                                String content = "{\"title\":\"Synthetic manual\",\"sourceScope\":\"" + MODEL_MANUAL_SCOPE.get()
+                                        + "\",\"summary\":\"本示例检验用于临床评估，结果应结合原件所述适用对象、方法和限制综合解释。具体参数应按多机构依据及本院验证流程判读。\","
+                                        + "\"fields\":{\"sampleGather\":\"血清标本\",\"clinicalMean\":\"结果用于辅助临床评估，不能脱离病史和其他检查单独解释。\"}}";
+                                yield Map.of("choices", List.of(Map.of("finish_reason", "stop", "message", Map.of("content", content))));
+                            }
                             yield Map.of("choices", java.util.List.of(Map.of("finish_reason", "stop", "message",
                                     Map.of("content", "{\"title\":\"Synthetic PDF\",\"summary\":\"Synthetic reviewed abstract\","
                                             + "\"fields\":{\"mainBody\":\"unapprovedMainBody\"}}"))));
@@ -1117,7 +1395,7 @@ class WorkflowIntegrationTest {
                             var fields = form(request);
                             String id = fields.get("id");
                             if (id != null) {
-                                var target = BUSINESS_RECORDS.get(id);
+                                var target = TARGET_ID.equals(id) ? SAVED_FORM.get() : BUSINESS_RECORDS.get(id);
                                 if ("8".equals(target.get("type"))) {
                                     if (!target.get("childType").equals(fields.get("childType"))) yield Map.of("code",1,"success",false,"message","缺少匹配的检验检查子类");
                                     target.put("itemIds",fields.getOrDefault("itemIds[0]",""));
