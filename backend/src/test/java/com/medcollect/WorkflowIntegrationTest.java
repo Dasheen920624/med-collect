@@ -623,11 +623,35 @@ class WorkflowIntegrationTest {
                 .doesNotContain("血清标本1 mL", "本示例检验结果用于辅助临床评估", "Legacy PDF field", "clinicalMean");
         var receipt = getBody(endpoint+"/sync-receipt");
         assertThat(receipt.path("titleMatches").asBoolean() && receipt.path("pdfMatches").asBoolean()).isTrue();
+        assertThat(receipt.path("baseline").asText()).isEqualTo("VERSION");
+        assertThat(receipt.path("versionNo").asInt()).isEqualTo(2);
+        assertThat(receipt.path("sourceMatches").asBoolean()).isTrue();
+        assertThat(receipt.path("fieldsMatch").asBoolean()).isTrue();
+        assertThat(receipt.path("relationsMatch").asBoolean()).isTrue();
+        assertThat(receipt.path("originalMatches").asBoolean()).isTrue();
         var versions = getBody(endpoint+"/sync-versions");
         var version = getBody(endpoint+"/sync-versions/"+versions.path("rows").get(0).path("id").asText());
         assertThat(version.path("after").path("itemIds")).isEqualTo(version.path("before").path("itemIds"));
         var next = postBody(endpoint+"/revisions",Map.of("revision",synced.path("revision").asInt()));
         assertThat(next.path("title").asText()).isEqualTo("Existing lab terminology");
+
+        var saved = Map.copyOf(original);
+        try {
+            original.put("source", "www.example.org");
+            original.put("itemIds", "different-lab");
+            var alteredLayout = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(original.get("content"));
+            alteredLayout.withObjectProperty("content").put("clinicalMean", "<p>Unreviewed business content</p>");
+            original.put("content", alteredLayout.toString());
+            var altered = getBody(endpoint + "/sync-receipt");
+            assertThat(altered.path("summaryMatches").asBoolean()).isTrue();
+            assertThat(altered.path("sourceMatches").asBoolean()).isFalse();
+            assertThat(altered.path("fieldsMatch").asBoolean()).isFalse();
+            assertThat(altered.path("relationsMatch").asBoolean()).isFalse();
+            assertThat(altered.path("differences").findValuesAsText("field")).contains("来源机构", "临床意义", "检验检查关联");
+            assertThat(altered.path("qualityIssues").toString()).contains("业务来源机构含网址", "PDF 业务正文含结构化栏目");
+        } finally {
+            original.putAll(saved);
+        }
     }
 
     private int currentRevision(String endpoint) throws Exception {
@@ -1148,8 +1172,18 @@ class WorkflowIntegrationTest {
                 "fields", Map.of("clinicalMean", "本示例检查结果可为相关疾病的临床评估提供影像学参考，须结合患者病史和其他检查综合解释。",
                         "examMethod", "按照原件规定使用影像设备采集检查部位影像并按规范出具报告。"),
                 "relations", Map.of(), "knowledgeClass", "08"));
-        assertThat(postBody(endpoint + "/submit", Map.of("revision", draft.path("revision").asInt()))
-                .path("status").asText()).isEqualTo("PENDING");
+        var pending = postBody(endpoint + "/submit", Map.of("revision", draft.path("revision").asInt()));
+        assertThat(pending.path("status").asText()).isEqualTo("PENDING");
+
+        // A pending draft saved before the quality checks may still contain an incomplete summary.
+        store.db().sql("UPDATE mc_knowledge SET summary=:summary WHERE id=:id")
+                .param("summary", "历史短摘要").param("id", draft.path("id").asText()).update();
+        var review = postBody(endpoint + "/sync-review", Map.of("revision", pending.path("revision").asInt()));
+        mvc.perform(post(endpoint + "/decision").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("revision", currentRevision(endpoint), "approved", true,
+                        "reviewId", review.path("id").asText(), "acceptSimilar", true)))
+                .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isBadRequest());
+        assertThat(getBody(endpoint).path("knowledge").path("status").asText()).isEqualTo("PENDING");
     }
 
     @Test

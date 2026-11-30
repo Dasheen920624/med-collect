@@ -32,6 +32,7 @@ class SyncReviews {
                    String reviewer, long approvedAt, long syncedAt) {}
     private record Recorded(String beforeJson, String afterJson, String changesJson) {}
     record VersionDetail(JsonNode before, JsonNode after, List<BusinessKnowledge.Difference> differences) {}
+    record SavedVersion(int versionNo, String afterJson) {}
 
     private final Store store;
     private final CdssClient cdss;
@@ -254,6 +255,14 @@ class SyncReviews {
         if (remoteId == null) return new Page<>(List.of(), 0, page, size);
         return store.page(COLUMNS, "FROM mc_sync_version WHERE remote_id = :remote", "version_no DESC",
                 Map.of("remote", remoteId), page, size, Version.class);
+    }
+
+    Optional<SavedVersion> savedVersion(Knowledge draft) {
+        return store.db().sql("""
+                SELECT version_no, after_json FROM mc_sync_version
+                WHERE knowledge_id=:draft AND remote_id=:remote
+                ORDER BY version_no DESC FETCH FIRST 1 ROW ONLY
+                """).param("draft", draft.id()).param("remote", draft.remoteId()).query(SavedVersion.class).optional();
     }
 
     VersionDetail version(String knowledgeId, String versionId) {

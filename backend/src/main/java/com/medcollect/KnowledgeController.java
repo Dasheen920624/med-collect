@@ -144,7 +144,7 @@ class KnowledgeController {
     }
 
     @GetMapping("/knowledge/{id}/sync-receipt")
-    BusinessKnowledge.Receipt receipt(@PathVariable String id) { return sync.receipt(id); }
+    BusinessKnowledge.Readback receipt(@PathVariable String id) { return sync.receipt(id); }
 
     @GetMapping("/knowledge/{id}/sync-versions/{versionId}")
     SyncReviews.VersionDetail version(@PathVariable String id, @PathVariable String versionId) {

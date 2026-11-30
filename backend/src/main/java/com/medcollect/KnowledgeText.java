@@ -3,6 +3,7 @@ package com.medcollect;
 import static com.medcollect.Support.limit;
 import static com.medcollect.Support.trim;
 
+import java.text.Normalizer;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Locale;
@@ -23,6 +24,10 @@ final class KnowledgeText {
     private static final Pattern DOI_TOKEN = Pattern.compile(
             "(?i)(?<![\\p{L}\\p{N}])10\\.[0-9]{4,9}/[-._;()/:a-z0-9]+");
     private KnowledgeText() {}
+
+    static boolean hasWebAddress(String value) {
+        return WEB_ADDRESS.matcher(DOI_TOKEN.matcher(trim(value)).replaceAll("")).find();
+    }
 
     static String withoutWebAddresses(String value) {
         var identifiers = new java.util.ArrayList<String>();
@@ -97,7 +102,13 @@ final class KnowledgeText {
     }
 
     private static boolean relatedTitle(String title, Records.Material m) {
-        return !title.isBlank() && trim(m.title()).contains(title);
+        String normalized = titleKey(title);
+        return !normalized.isBlank() && titleKey(m.title()).contains(normalized);
+    }
+
+    private static String titleKey(String title) {
+        return Normalizer.normalize(trim(title), Normalizer.Form.NFKC).toLowerCase(Locale.ROOT)
+                .replaceAll("[^\\p{L}\\p{N}]", "");
     }
     private static boolean publisher(String name, Records.Material m) {
         return !name.isBlank() && (name.equals(m.publisher()) || name.equals(m.sourceName()) || trim(m.title()).contains(name));

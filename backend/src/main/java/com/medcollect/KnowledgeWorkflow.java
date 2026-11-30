@@ -4,6 +4,7 @@ import static com.medcollect.Records.*;
 import static com.medcollect.Support.*;
 
 import java.sql.Types;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -348,7 +349,7 @@ class KnowledgeWorkflow {
         Material material = store.lockActiveMaterial(existing.materialId());
         requireText(existing.summary(), "请填写摘要后再提交审核");
         var schema = schema(existing);
-        validateManualQuality(existing, material);
+        requireManualQuality(existing, material);
         validateBusinessValues(existing,false);
         if (!material.pdf() && !schema.rules().isEmpty()) {
             var values = fields(existing);
@@ -366,7 +367,9 @@ class KnowledgeWorkflow {
     Detail decision(String id, Decision input, String actor) {
         if (input.approved()) {
             Knowledge knowledge = store.knowledge(id);
-            requireSource(store.material(knowledge.materialId()),knowledge.typeCode());
+            Material material = store.material(knowledge.materialId());
+            requireSource(material, knowledge.typeCode());
+            requireManualQuality(knowledge, material);
         }
         String note = input.approved() ? trim(input.note()) : requireText(input.note(), "退回时请填写原因");
         return transition(id, input.revision(), "('PENDING')",
@@ -461,34 +464,41 @@ class KnowledgeWorkflow {
         return accepted;
     }
 
-    private void validateManualQuality(Knowledge knowledge, Material material) {
-        if (!List.of("8-1", "8-2").contains(knowledge.typeCode())) return;
-        int summaryLength = substantiveLength(knowledge.summary());
-        if (summaryLength < 80) {
-            throw bad("医学摘要少于 80 个有效字符，请根据原件补充检查目的、适用范围和关键限制后再送审");
+    void requireManualQuality(Knowledge knowledge, Material material) {
+        var issues = manualQualityIssues(knowledge.typeCode(), material, knowledge.summary(), fields(knowledge));
+        if (!issues.isEmpty()) throw bad(issues.getFirst());
+    }
+
+    List<String> manualQualityIssues(String type, Material material, String summary, Map<String, String> fields) {
+        if (!List.of("8-1", "8-2").contains(type)) return List.of();
+        var issues = new ArrayList<String>();
+        var text = KnowledgeText.separate(summary, fields, material);
+        if (substantiveLength(text.summary()) < 80) {
+            issues.add("医学摘要少于 80 个有效字符，请根据原件补充检查目的、适用范围和关键限制");
         }
-        if (material.pdf()) return;
-        Map<String, String> values = fields(knowledge);
+        if (material.pdf()) return List.copyOf(issues);
+        Map<String, String> values = text.fields();
         if (values.entrySet().stream().filter(entry -> !KnowledgeText.SOURCE.equals(entry.getKey()))
-                .anyMatch(entry -> sameMedicalText(knowledge.summary(), entry.getValue()))) {
-            throw bad("摘要与模板字段内容重复，请分别概括总体用途和字段对应信息后再送审");
+                .anyMatch(entry -> !trim(text.summary()).isBlank() && sameMedicalText(text.summary(), entry.getValue()))) {
+            issues.add("摘要与模板字段内容重复，请分别概括总体用途和字段对应信息");
         }
-        if ("8-1".equals(knowledge.typeCode())) {
+        if ("8-1".equals(type)) {
             if (substantiveLength(values.get("sampleGather")) == 0) {
-                throw bad("检验说明书缺少原件支持的标本采集要求，暂不能送审");
+                issues.add("检验说明书缺少原件支持的标本采集要求");
             }
             if (substantiveLength(values.get("clinicalMean")) < 30) {
-                throw bad("检验说明书的临床意义信息不足，请依据原件补充后再送审");
+                issues.add("检验说明书的临床意义信息不足，请依据原件补充");
             }
-            return;
+            return List.copyOf(issues);
         }
         boolean hasClinicalContext = substantiveLength(values.get("clinicalMean")) >= 30
                 || substantiveLength(values.get("indications")) >= 30;
         boolean hasProcedure = List.of("examMethod", "examProcess", "examPrepare", "mattersNeedAttention", "examPart")
                 .stream().anyMatch(field -> substantiveLength(values.get(field)) >= 15);
         if (!hasClinicalContext || !hasProcedure) {
-            throw bad("检查说明书需要有原件支持的临床意义或适应症，以及检查方法、过程或准备信息后再送审");
+            issues.add("检查说明书需要有原件支持的临床意义或适应症，以及检查方法、过程或准备信息");
         }
+        return List.copyOf(issues);
     }
 
     private int substantiveLength(String value) {

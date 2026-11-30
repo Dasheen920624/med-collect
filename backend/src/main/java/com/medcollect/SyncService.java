@@ -47,8 +47,13 @@ class SyncService {
     KnowledgeWorkflow.Detail start(String id, int revision, String actor) {
         if (!cdss.writeEnabled()) throw conflict("服务端尚未启用 4.23 同步");
         Knowledge current = store.knowledge(id);
-        workflow.requireSource(store.material(current.materialId()),current.typeCode());
-        requireWriteAuthority(current, reviews.approved(id).orElse(null));
+        Material material = store.material(current.materialId());
+        var approval = reviews.approved(id).orElse(null);
+        workflow.requireSource(material, current.typeCode());
+        requireWriteAuthority(current, approval);
+        if (current.syncPhase() == null && approval != null && approval.plan().operation() != BusinessKnowledge.Operation.SKIP) {
+            workflow.requireManualQuality(current, material);
+        }
         String token = id();
         transactions.executeWithoutResult(tx -> {
             store.lockActiveMaterial(store.knowledge(id).materialId());
@@ -267,13 +272,29 @@ class SyncService {
         return saved;
     }
 
-    BusinessKnowledge.Receipt receipt(String id) {
+    BusinessKnowledge.Readback receipt(String id) {
         Knowledge draft = store.knowledge(id);
         if (draft.remoteId() == null || draft.status() != KnowledgeStatus.SYNCED) throw conflict("该稿件尚无已完成的业务同步回执");
+        Material material = store.material(draft.materialId());
         var current = business.snapshot(draft.remoteId(),workflow.schema(draft).category());
-        store.db().sql("UPDATE mc_knowledge SET business_release = :state WHERE remote_id = :remote AND status = 'SYNCED'")
-                .param("state", current.path("releaseStatus").asText(null), Types.VARCHAR).param("remote",draft.remoteId()).update();
-        return business.receipt(draft,store.material(draft.materialId()),current,reviews.approved(id).map(SyncReviews.Approved::plan).orElse(null));
+        String release = current.path("releaseStatus").asText(null);
+        store.db().sql("""
+                UPDATE mc_knowledge SET business_release = :state WHERE remote_id = :remote AND status = 'SYNCED'
+                  AND (business_release <> :state OR (business_release IS NULL AND :state IS NOT NULL)
+                    OR (business_release IS NOT NULL AND :state IS NULL))
+                """).param("state", release, Types.VARCHAR).param("remote", draft.remoteId()).update();
+        return business.readback(draft, material, current, reviews.approved(id).map(SyncReviews.Approved::plan).orElse(null),
+                reviews.savedVersion(draft).orElse(null), originalMatches(material));
+    }
+
+    private Boolean originalMatches(Material material) {
+        if ("METADATA".equals(material.formatCode())) return null;
+        try {
+            store.bytes(material);
+            return true;
+        } catch (ResponseStatusException e) {
+            return false;
+        }
     }
 
     KnowledgeWorkflow.Detail resetUncertain(String id, int revision, String note, String actor) {

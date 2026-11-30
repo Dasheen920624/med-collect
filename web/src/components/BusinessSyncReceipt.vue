@@ -1,11 +1,35 @@
 <script setup>
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { ExternalLink } from '@lucide/vue'
 import { api } from '../api'
+import KnowledgeDifferences from './KnowledgeDifferences.vue'
+
 const props = defineProps({ draft: Object })
 const result = ref(null)
 const busy = ref(false)
 const error = ref('')
+const baseline = computed(() => {
+  if (result.value?.baseline === 'VERSION') return '同步第 ' + result.value.versionNo + ' 版'
+  if (result.value?.baseline === 'REVIEW') return '已审核的查重记录'
+  return '已审核的采集稿'
+})
+const checks = computed(() => {
+  if (!result.value) return []
+  const r = result.value
+  return [
+    ['业务类别 ' + [r.type, r.childType, r.knowledgeClass].filter(Boolean).join(' / '), r.categoryMatches],
+    ['标题', r.titleMatches],
+    ['已审摘要', r.summaryMatches],
+    ['业务来源机构', r.sourceMatches],
+    ['业务正文栏目', r.fieldsMatch],
+    ['业务字典关联', r.relationsMatch],
+    ['采集端原件 SHA-256', r.originalMatches],
+    ['4.23 PDF 原件 SHA-256', r.pdfMatches]
+  ].filter(([, matches]) => typeof matches === 'boolean')
+})
+const enabled = computed(() => ({ '1': '启用', '0': '停用' })[result.value?.enabled] || '未返回')
+const publication = computed(() => ({ '1': '已发布', '0': '未发布', '2': '已撤回' })[result.value?.publication] || '未返回')
+
 async function verify() {
   busy.value = true; error.value = ''; result.value = null
   try { result.value = await api('/knowledge/' + props.draft.id + '/sync-receipt') }
@@ -20,11 +44,20 @@ async function verify() {
     <p class="hash">业务 ID {{ draft.remoteId }}</p>
     <button class="button secondary" :disabled="busy" @click="verify">{{ busy ? '正在回读业务记录…' : '核验 4.23 当前内容' }}</button>
     <p v-if="error" class="message error" role="alert">{{ error }}</p>
-    <dl v-if="result" class="metadata">
-      <div><dt>业务类别 {{ result.type }}{{ result.childType ? ' / '+result.childType : '' }}{{ result.knowledgeClass ? ' › '+result.knowledgeClass : '' }}</dt><dd>{{ result.categoryMatches ? '一致' : '有差异' }}</dd></div>
-      <div><dt>标题</dt><dd>{{ result.titleMatches ? '一致' : '有差异' }}</dd></div>
-      <div><dt>已审摘要</dt><dd>{{ result.summaryMatches ? '一致' : '有差异' }}</dd></div>
-      <div v-if="result.pdfMatches !== null"><dt>PDF 原件 SHA-256</dt><dd>{{ result.pdfMatches ? '一致' : '有差异或缺少附件' }}</dd></div>
-    </dl>
+    <template v-if="result">
+      <dl class="metadata">
+        <div><dt>核验依据</dt><dd>{{ baseline }}</dd></div>
+        <div><dt>业务来源</dt><dd>{{ result.source || '未填写' }}</dd></div>
+        <div><dt>业务状态</dt><dd>{{ enabled }} · {{ publication }}<span v-if="result.validFlag === '9'"> · 已作废</span></dd></div>
+        <div v-for="[label, matches] in checks" :key="label">
+          <dt>{{ label }}</dt><dd>{{ matches ? '一致' : '有差异或缺失' }}</dd>
+        </div>
+      </dl>
+      <KnowledgeDifferences :differences="result.differences ?? []" :expected-label="baseline" />
+      <div v-if="result.qualityIssues?.length" class="message">
+        <strong>待复核事项</strong>
+        <ul><li v-for="issue in result.qualityIssues" :key="issue">{{ issue }}</li></ul>
+      </div>
+    </template>
   </section>
 </template>

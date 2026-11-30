@@ -35,6 +35,10 @@ class BusinessKnowledge {
                    boolean categoryMatches, boolean titleMatches, boolean summaryMatches, Boolean pdfMatches) {
         boolean verified() { return categoryMatches && titleMatches && summaryMatches && !Boolean.FALSE.equals(pdfMatches); }
     }
+    record Readback(@com.fasterxml.jackson.annotation.JsonUnwrapped Receipt receipt, Integer versionNo, String baseline,
+                    String source, boolean sourceMatches, boolean fieldsMatch, boolean relationsMatch,
+                    Boolean originalMatches, String enabled, String publication, String validFlag, boolean collectorCreated,
+                    List<Difference> differences, List<String> qualityIssues) {}
     record Plan(Operation operation, String doi, Candidate target, List<Candidate> candidates,
                 List<Difference> differences, ObjectNode before, String baseline,
                 Map<String, String> form, boolean uploadPdf, List<Candidate> related, boolean similarityChecked) {
@@ -536,6 +540,10 @@ class BusinessKnowledge {
     }
 
     Receipt receipt(Knowledge draft, Material material, ObjectNode actual, Plan plan) {
+        return receipt(draft, material, actual, plan, material.pdf() ? hasOriginal(actual, material) : null);
+    }
+
+    private Receipt receipt(Knowledge draft, Material material, ObjectNode actual, Plan plan, Boolean pdfMatches) {
         var schema = workflow.schema(draft);
         var desired = templates.cdssContent(schema,material,draft.summary(),workflow.fields(draft)).path("content");
         String key = templates.summaryKey(schema, material);
@@ -547,7 +555,101 @@ class BusinessKnowledge {
                         && templates.liveDestination(schema.category(),draft.knowledgeClass()),
                 (plan != null ? plan.form().getOrDefault("name",draft.title()) : draft.title()).equals(actual.path("name").asText()), body != null && desired.hasNonNull(key)
                         && sameValue(key, desired.path(key), body.path("content").path(key)),
-                material.pdf() ? hasOriginal(actual, material) : null);
+                pdfMatches);
+    }
+
+    Readback readback(Knowledge draft, Material material, ObjectNode actual, Plan plan, SyncReviews.SavedVersion version,
+                      Boolean originalMatches) {
+        JsonNode baseline = version != null ? savedSnapshot(version) : plan != null && plan.operation() == Operation.SKIP ? plan.before() : null;
+        var schema = workflow.schema(draft);
+        var expectedContent = baseline == null
+                ? templates.cdssContent(schema, material, draft.summary(), workflow.fields(draft))
+                : layout(baseline);
+        JsonNode expected = expectedContent == null ? json.getNodeFactory().missingNode() : expectedContent.path("content");
+        var actualLayout = layout(actual);
+        JsonNode current = actualLayout == null ? json.getNodeFactory().missingNode() : actualLayout.path("content");
+        String source = actual.path("source").asText("");
+        String expectedSource = baseline == null ? KnowledgeText.sourceLabel(material) : baseline.path("source").asText("");
+        var differences = new ArrayList<Difference>();
+        add(differences, "来源机构", source, expectedSource);
+        int beforeFields = differences.size();
+        if (actualLayout == null && !actual.path("content").asText("").isBlank()) {
+            differences.add(new Difference("业务正文格式", "旧版正文", "业务模板"));
+        }
+
+        var keys = new LinkedHashSet<String>();
+        expected.fieldNames().forEachRemaining(keys::add);
+        if (baseline != null) current.fieldNames().forEachRemaining(keys::add);
+        for (String key : keys) {
+            if (sameValue(key, current.path(key), expected.path(key))) continue;
+            differences.add(new Difference(fieldLabel(schema, key), differenceText(current.path(key)), differenceText(expected.path(key))));
+        }
+        boolean fieldsMatch = differences.size() == beforeFields;
+        int beforeRelations = differences.size();
+        var draftRelations = workflow.relations(draft);
+        for (String key : schema.category().relations()) {
+            var expectedIds = baseline == null
+                    ? draftRelations.getOrDefault(key, List.of()).stream().distinct().sorted().toList()
+                    : relation(baseline.path(key));
+            add(differences, relationLabel(key), String.join("、", relation(actual.path(key))), String.join("、", expectedIds));
+        }
+
+        var issues = new ArrayList<>(qualityIssues(draft, material, schema, current, source, actual));
+        Boolean pdfMatches = null;
+        if (material.pdf()) {
+            try { pdfMatches = hasOriginal(actual, material); }
+            catch (CdssClient.RemoteFailure e) { issues.add(e.getMessage()); }
+        }
+        return new Readback(receipt(draft, material, actual, plan, pdfMatches), version == null ? null : version.versionNo(),
+                baseline == null ? "DRAFT" : version == null ? "REVIEW" : "VERSION", source, source.equals(expectedSource),
+                fieldsMatch, differences.size() == beforeRelations, originalMatches, actual.path("isStart").asText(null),
+                actual.path("releaseStatus").asText(null), actual.path("validFlag").asText(null),
+                origins.owns(draft.remoteId()), List.copyOf(differences), List.copyOf(issues));
+    }
+
+    private JsonNode savedSnapshot(SyncReviews.SavedVersion version) {
+        try { return json.readTree(version.afterJson()); }
+        catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new IllegalStateException("Invalid saved business version", e);
+        }
+    }
+
+    private List<String> qualityIssues(Knowledge draft, Material material, KnowledgeTemplates.Schema schema, JsonNode values,
+                                       String source, JsonNode actual) {
+        String summaryKey = templates.summaryKey(schema, material);
+        String summary = display(values.path(summaryKey));
+        var fields = new LinkedHashMap<String, String>();
+        values.fields().forEachRemaining(entry -> {
+            if (!summaryKey.equals(entry.getKey()) && !REFERENCES.equals(entry.getKey())) {
+                fields.put(entry.getKey(), display(entry.getValue()));
+            }
+        });
+        var issues = new ArrayList<>(workflow.manualQualityIssues(draft.typeCode(), material, summary, fields));
+        if (source.isBlank()) issues.add("业务来源机构为空");
+        if (KnowledgeText.hasWebAddress(source)) issues.add("业务来源机构含网址");
+        var urlFields = new ArrayList<String>();
+        values.fields().forEachRemaining(entry -> {
+            var value = entry.getValue();
+            if (KnowledgeText.hasWebAddress(display(value)) || links(value).stream().anyMatch(KnowledgeText::hasWebAddress)) {
+                urlFields.add(fieldLabel(schema, entry.getKey()));
+            }
+        });
+        if (!urlFields.isEmpty()) issues.add("业务正文含网址（" + String.join("、", urlFields) + "）");
+        if (!summary.equals(KnowledgeText.separate(summary, Map.of(), material).summary())) {
+            issues.add("业务摘要含独立题录，需核对出处栏");
+        }
+        if (material.pdf() && fields.entrySet().stream().anyMatch(e -> !KnowledgeText.SOURCE.equals(e.getKey()) && !e.getValue().isBlank())) {
+            issues.add("PDF 业务正文含结构化栏目");
+        }
+        if (List.of("8-1", "8-2").contains(draft.typeCode()) && relation(actual.path("itemIds")).isEmpty()) {
+            issues.add("业务说明书缺少检验检查字典关联");
+        }
+        return issues;
+    }
+
+    private String fieldLabel(KnowledgeTemplates.Schema schema, String key) {
+        return schema.fields().stream().filter(field -> field.id().equals(key)).map(KnowledgeTemplates.Field::label)
+                .findFirst().orElse(REFERENCES.equals(key) ? "参考文献与原件" : "abstract".equals(key) ? "摘要" : key);
     }
 
     void verifyCreated(Knowledge draft, Material material, ObjectNode actual, boolean checkAttachment) {
