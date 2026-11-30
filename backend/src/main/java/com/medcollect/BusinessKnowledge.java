@@ -369,6 +369,8 @@ class BusinessKnowledge {
         ObjectNode oldLayout = layout(original);
         ObjectNode merged = oldLayout == null ? incoming.deepCopy() : oldLayout.deepCopy();
         var changes = new ArrayList<Difference>();
+        String sourceLabel = KnowledgeText.sourceLabel(material);
+        add(changes, "来源机构", original.path("source").asText(""), sourceLabel);
         String savedTitle = MANUAL_TARGET.equals(target.basis()) || ALIAS_TARGET.equals(target.basis())
                 ? original.path("name").asText() : draft.title();
         add(changes, "标题", original.path("name").asText(), savedTitle);
@@ -433,7 +435,7 @@ class BusinessKnowledge {
         form.put("name", savedTitle);
         form.put("type", schema.category().type());
         form.put("content", merged.toString());
-        form.put("source", KnowledgeText.sourceLabel(material));
+        form.put("source", sourceLabel);
         form.put("remark", updateRemark(original.path("remark").asText(""), draft.id(), doi));
         putRelations(form, relationChanges);
         return new Plan(changes.isEmpty() ? Operation.SKIP : Operation.UPDATE, doi, target, candidates,

@@ -91,6 +91,46 @@ class WorkflowIntegrationTest {
     }
 
     @Test
+    void showsAndRepairsLegacyPublisherHostOnCollectorOwnedBusinessKnowledge() throws Exception {
+        String remoteId = "legacy-publisher-host-target";
+        String originalDraftId = createThroughCollector(remoteId, "8-1", "08");
+        String title = store.knowledge(originalDraftId).title();
+        BUSINESS_RECORDS.get(remoteId).put("source", "www.adicon.com.cn");
+
+        String source = adminPost("/api/sources", Map.of("name", "www.adicon.com.cn", "url", base() + "/source",
+                "enabled", true, "accessState", "AUTHORIZED")).path("id").asText();
+        JsonNode task = adminPost("/api/tasks", Map.of("name", "Adicon source repair", "mode", "UPLOAD", "sourceId", source,
+                "captureMode", "SINGLE", "resultLimit", 1,
+                "intervalMinutes", 0, "enabled", true));
+        var uploaded = body(mvc.perform(multipart("/api/materials/upload")
+                .file(new MockMultipartFile("file", "adicon-repair.txt", "text/plain",
+                        "Published laboratory test information".getBytes(StandardCharsets.UTF_8)))
+                .param("title", title).param("sourceUrl", base() + "/source").param("taskId", task.path("id").asText())
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String material = "/api/materials/" + uploaded.path("materialId").asText();
+        postBody(material + "/decision", Map.of("revision", 1, "approved", true, "sourceAbstract", "原文简介"));
+        var draft = postBody(material + "/drafts", Map.of("typeCode", "8-1", "knowledgeClass", "08", "useAi", false));
+        String endpoint = "/api/knowledge/" + draft.path("id").asText();
+        var edited = putBody(endpoint, Map.of("revision", draft.path("revision").asInt(), "title", title,
+                "summary", "本检测用于评估血液系统疾病相关遗传改变，为疾病分型和临床风险评估提供实验室检测信息。检测结果应结合患者临床表现、形态学及其他检查综合分析，不作为单独诊断或治疗依据。",
+                "fields", Map.of("sampleGather", "肝素抗凝骨髓标本，按采集机构验证的采集和运输流程送检",
+                        "clinicalMean", "本检测用于辅助评估血液系统疾病相关的遗传改变。不同异常与疾病分型及风险评估的关系，应结合临床表现、形态学和其他检查综合判断。"),
+                "relations", Map.of(), "knowledgeClass", "08"));
+        var pending = postBody(endpoint + "/submit", Map.of("revision", edited.path("revision").asInt()));
+        var review = postBody(endpoint + "/sync-review", Map.of("revision", pending.path("revision").asInt()));
+
+        assertThat(review.path("operation").asText()).isEqualTo("UPDATE");
+        assertThat(review.path("target").path("id").asText()).isEqualTo(remoteId);
+        assertThat(review.path("target").path("collectorCreated").asBoolean()).isTrue();
+        assertThat(review.path("differences").toString()).contains("来源机构", "www.adicon.com.cn", "艾迪康医学检验中心");
+
+        var approved = approve(endpoint, review);
+        postBody(endpoint + "/sync", Map.of("revision", approved.path("revision").asInt()));
+        await(endpoint, "knowledge", "SYNCED");
+        assertThat(BUSINESS_RECORDS.get(remoteId)).containsEntry("id", remoteId).containsEntry("source", "艾迪康医学检验中心");
+    }
+
+    @Test
     void omitsGenericIndexerLabelFromPdfCitation() {
         var material = new Records.Material("source-test", "fingerprint", "sha256", "示例指南", "PDF", "示例指南.pdf",
                 "application/pdf", 1, "https://example.org/source", null, "中华医学会核医学分会", "CNKI",
