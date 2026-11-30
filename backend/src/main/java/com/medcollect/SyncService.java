@@ -182,7 +182,9 @@ class SyncService {
             throw new CdssClient.RemoteFailure("该业务记录有未完成的同步，请先核对并恢复该操作");
         }
         ObjectNode current = business.snapshot(remoteId, schema.category());
-        if (!business.targetCategory(current, knowledge, schema.category())) categoryChanged(knowledge);
+        boolean reclassifying = plan.guideReclassification();
+        boolean targetCategory = business.targetCategory(current, knowledge, schema.category());
+        if (!targetCategory && !(reclassifying && business.eligibleGuideOrigin(current))) categoryChanged(knowledge);
         if (knowledge.syncPhase() == null && !plan.baseline().equals(BusinessKnowledge.fingerprint(current))) {
             throw new BusinessKnowledge.ReviewChanged("4.23 原业务记录在审核后发生变化，请重新对比并审核");
         }
@@ -203,6 +205,12 @@ class SyncService {
                     throw new CdssClient.RemoteFailure("4.23 已记录本次更新标识，当前内容与审核稿不一致，请核对业务详情");
                 }
                 if (current.path("lockStatus").asInt() != 0) throw new CdssClient.RemoteFailure("4.23 业务知识处于锁定状态");
+                if (reclassifying) {
+                    if (!business.eligibleGuideOrigin(current)) categoryChanged(knowledge);
+                    business.verifyGuideReclassification(knowledge, material, plan);
+                } else if (plan.similarityChecked()) {
+                    business.verifyContentRevision(knowledge, material, plan);
+                }
                 templates.validateClass(schema.category(), knowledge.knowledgeClass(), true);
                 workflow.validateBusinessValues(knowledge,true);
                 cdss.prepareWrite();
@@ -262,11 +270,14 @@ class SyncService {
                                                    KnowledgeTemplates.Category category, String token) {
         Knowledge draft = owned(id, token);
         ObjectNode current = business.snapshot(remoteId, category);
-        String content = business.readableAttachmentContent(current, draft.attachmentUrl(), store.displayFileName(material));
+        String originalPath = draft.attachmentUrl();
+        if (originalPath == null && material.pdf()) originalPath = business.matchingOriginalPath(current, material);
+        String displayName = store.displayFileName(material);
+        String content = business.readableAttachmentContent(current, originalPath, displayName);
         if (content == null) return current;
         cdss.update(remoteId, business.attachmentReferenceForm(current, category, content));
         ObjectNode saved = business.snapshot(remoteId, category);
-        if (business.readableAttachmentContent(saved, draft.attachmentUrl(), store.displayFileName(material)) != null) {
+        if (business.readableAttachmentContent(saved, originalPath, displayName) != null) {
             throw new CdssClient.RemoteFailure("4.23 未保留中文 PDF 显示名称和原件链接");
         }
         return saved;

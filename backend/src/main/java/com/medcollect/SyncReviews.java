@@ -21,6 +21,8 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 class SyncReviews {
     private static final String COLUMNS = "id, knowledge_id, remote_id, version_no, operation, reviewer, approved_at, synced_at";
+    private static final String GUIDE_REVISION = "GUIDE_REVISION_CREATED";
+    private static final String CONTENT_REVISION = "CONTENT_REVISION_CREATED";
 
     private record Row(String reviewId, int draftRevision, String planJson, String reviewer, Long approvedAt) {}
     record Approved(String id, String reviewer, long approvedAt, BusinessKnowledge.Plan plan) {}
@@ -87,7 +89,12 @@ class SyncReviews {
             var previous = review(id).map(row -> readPlan(row.planJson())).orElse(null);
             boolean referenceOnly = draft.status() == KnowledgeStatus.REFERENCE_ONLY
                     || (draft.status() == KnowledgeStatus.SYNC_DECLINED && previous != null && previous.operation() == REFERENCE_ONLY);
-            if (referenceOnly && trim(draft.knowledgeClass()).isBlank()) {
+            if (isRevision(draft, GUIDE_REVISION) || isRevision(draft, CONTENT_REVISION)) {
+                if (manual || (!trim(targetId).isBlank() && !draft.updateTargetId().equals(targetId))) {
+                    throw conflict("原文复核修订须沿用已绑定的业务主键");
+                }
+                plan = "17".equals(draft.typeCode()) ? business.guidePlan(proposed, material) : business.contentPlan(proposed, material);
+            } else if (referenceOnly && trim(draft.knowledgeClass()).isBlank()) {
                 if (previous == null) throw conflict("原业务对照记录缺失");
                 if (previous.operation() != REFERENCE_ONLY || previous.target() == null ||
                         (!trim(targetId).isBlank() && !previous.target().id().equals(targetId))) {
@@ -148,8 +155,12 @@ class SyncReviews {
             Knowledge current = store.knowledge(id);
             var category = workflow.schema(current).category();
             business.requireDestination(current,category);
-            if (plan.target() != null && !business.targetCategory(cdss.knowledge(plan.target().id()),current,category))
-                throw conflict("4.23 目标的类别已变更，请重新查重");
+            if (plan.target() != null) {
+                var target = cdss.knowledge(plan.target().id());
+                boolean same = plan.guideReclassification() ? business.eligibleGuideOrigin(target)
+                        : business.targetCategory(target, current, category);
+                if (!same) throw conflict("4.23 目标的类别或状态已变更，请重新查重");
+            }
             if (!review.reviewId().equals(input.reviewId()) || review.draftRevision() != input.revision()
                     || review.approvedAt() != null || plan.operation() == CHOOSE) {
                 throw conflict("请核对当前查重结果并明确选择业务记录后再审批");
@@ -158,7 +169,8 @@ class SyncReviews {
             if (!plan.related().isEmpty()) {
                 if (!input.acceptSimilar()) throw conflict("请核对相似资料后明确选择是否继续同步");
                 store.event("KNOWLEDGE", id, "SIMILAR_ACCEPTED", actor,
-                        "确认按新知识同步 · " + String.join("、", plan.related().stream().map(BusinessKnowledge.Candidate::id).toList()));
+                        (plan.operation() == UPDATE ? "确认更新采集系统首建记录" : "确认按新知识同步")
+                        + " · " + String.join("、", plan.related().stream().map(BusinessKnowledge.Candidate::id).toList()));
             }
             changed(store.db().sql("""
                     UPDATE mc_sync_review SET reviewer = :actor, approved_at = :now
@@ -211,6 +223,20 @@ class SyncReviews {
 
     @Transactional
     KnowledgeWorkflow.Detail revise(String originalId, int revision, String actor) {
+        return revise(originalId, revision, actor, null, "REVISION_CREATED");
+    }
+
+    @Transactional
+    KnowledgeWorkflow.Detail reviseAsGuide(String originalId, int revision, String guideClass, String actor) {
+        return revise(originalId, revision, actor, requireText(guideClass, "请选择临床指南类别"), GUIDE_REVISION);
+    }
+
+    @Transactional
+    KnowledgeWorkflow.Detail reviseContent(String originalId, int revision, String actor) {
+        return revise(originalId, revision, actor, null, CONTENT_REVISION);
+    }
+
+    private KnowledgeWorkflow.Detail revise(String originalId, int revision, String actor, String guideClass, String action) {
         store.lockActiveMaterial(store.knowledge(originalId).materialId());
         lockDraft(originalId);
         Knowledge original = store.knowledge(originalId);
@@ -230,24 +256,51 @@ class SyncReviews {
                 ORDER BY k.created_at DESC, k.id DESC FETCH FIRST 1 ROWS ONLY
                 """).param("target", original.remoteId())
                 .query(String.class).optional();
-        if (existing.isPresent()) return workflow.detail(existing.get());
+        if (existing.isPresent()) {
+            var detail = workflow.detail(existing.get());
+            if ((!"REVISION_CREATED".equals(action) && !isRevision(store.knowledge(detail.id()), action))
+                    || (guideClass != null && !guideClass.equals(detail.knowledgeClass()))) {
+                throw conflict("该业务知识已有其他修订稿，请先处理");
+            }
+            return detail;
+        }
         Knowledge previous = store.knowledge(latest);
         var category = workflow.schema(previous).category();
         business.requireDestination(previous,category);
-        if (!business.targetCategory(cdss.knowledge(original.remoteId()), previous, category))
+        var current = cdss.knowledge(original.remoteId());
+        if (!business.targetCategory(current, previous, category))
             throw conflict("4.23 目标的类别已变更，请先核对业务知识");
-        var text = KnowledgeText.separate(previous.summary(),workflow.fields(previous),store.material(previous.materialId()));
+        var material = store.material(previous.materialId());
+        if (guideClass != null && (!material.pdf() || !"8-2".equals(previous.typeCode()) || !business.eligibleGuideOrigin(current))) {
+            throw conflict("仅可将停用、未发布且无检查字典关联的采集 PDF 修订为临床指南");
+        }
+        if (CONTENT_REVISION.equals(action) && (material.pdf() || !"8".equals(category.type()))) {
+            throw conflict("仅采集系统首建的非 PDF 检验检查说明书支持正文复核替换");
+        }
+        var destination = guideClass == null ? workflow.schema(previous) : workflow.guideSchema(guideClass);
+        var text = KnowledgeText.separate(previous.summary(),workflow.fields(previous),material);
         String draft = id();
-        String nextTitle = approved(latest).map(a -> a.plan().form().get("name")).orElse(store.knowledge(latest).title());
+        String nextTitle = approved(latest).map(a -> a.plan().form().get("name")).orElse(previous.title());
+        var fields = guideClass == null ? text.fields() : Map.of(KnowledgeText.SOURCE, trim(text.fields().get(KnowledgeText.SOURCE)));
         changed(store.db().sql("""
                 INSERT INTO mc_knowledge (id, material_id, title, type_code, knowledge_class, summary, template_json,
                     fields_json, relations_json, status, revision, model_name, created_at, updated_at, update_target_id)
-                SELECT :draft, material_id, :title, type_code, knowledge_class, :summary, template_json, :fields,
-                    relations_json, 'DRAFT', 1, model_name, :now, :now, remote_id FROM mc_knowledge WHERE id = :id
+                SELECT :draft, material_id, :title, :type, :classCode, :summary, :schema, :fields,
+                    :relations, 'DRAFT', 1, model_name, :now, :now, remote_id FROM mc_knowledge WHERE id = :id
                 """).param("draft", draft).param("title",nextTitle).param("summary",text.summary(),Types.CLOB)
-                .param("fields",write(text.fields()),Types.CLOB).param("id", latest).param("now", store.now()).update());
-        store.event("KNOWLEDGE", draft, "REVISION_CREATED", actor, original.remoteId());
+                .param("type", guideClass == null ? previous.typeCode() : destination.category().code())
+                .param("classCode", guideClass == null ? previous.knowledgeClass() : destination.knowledgeClass(), Types.VARCHAR)
+                .param("schema", guideClass == null ? previous.templateJson() : write(destination), Types.CLOB)
+                .param("fields",write(fields),Types.CLOB).param("relations", guideClass == null ? previous.relationsJson() : "{}", Types.CLOB)
+                .param("id", latest).param("now", store.now()).update());
+        store.event("KNOWLEDGE", draft, action, actor, original.remoteId());
         return workflow.detail(draft);
+    }
+
+    private boolean isRevision(Knowledge draft, String action) {
+        return draft.updateTargetId() != null && store.db().sql("""
+                SELECT COUNT(*) FROM mc_event WHERE entity_type='KNOWLEDGE' AND entity_id=:id AND action=:action
+                """).param("id", draft.id()).param("action", action).query(Long.class).single() > 0;
     }
 
     Page<Version> versions(String knowledgeId, int page, int size) {

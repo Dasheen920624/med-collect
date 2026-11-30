@@ -146,6 +146,111 @@ class WorkflowIntegrationTest {
                 .isEqualTo("DOI: 10.3760/cma.j.cn311282-20221023-00589");
     }
 
+    @Test
+    void reclassifiesOnlyAnOwnedUnlinkedPdfAndResumesAfterItsGuideTypeIsSaved() throws Exception {
+        String remote = "recategorized-guide";
+        String title = "collector-seed-" + remote;
+        var registered = body(mvc.perform(multipart("/api/materials/upload")
+                .file(new MockMultipartFile("file", "评估指南.pdf", "application/pdf", pdf("Guide to quality assessment")))
+                .param("title", title).param("sourceUrl", "https://example.org/guide-transport")
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String material = "/api/materials/" + registered.path("materialId").asText();
+        String summary = "本指南描述示例检查的适用范围、患者准备、影像判读和报告要求，并说明检查质量受设备和执行流程影响。受检者特征、既往检查和相关临床资料需要结合原件所述限定条件综合核对。实际操作应依据适用的制度和设备验证流程。";
+        postBody(material + "/decision", Map.of("revision", 1, "approved", true, "sourceAbstract", summary));
+        var draft = postBody(material + "/drafts", Map.of("typeCode", "8-2", "knowledgeClass", "08", "useAi", false));
+        String initial = "/api/knowledge/" + draft.path("id").asText();
+        var pending = postBody(initial + "/submit", Map.of("revision", draft.path("revision").asInt()));
+        var approved = compareAndApprove(initial, pending.path("revision").asInt(), "CREATE");
+        postBody(initial + "/sync", Map.of("revision", approved.path("revision").asInt()));
+        var synced = await(initial, "knowledge", "SYNCED");
+        assertThat(synced.path("remoteId").asText()).isEqualTo(remote);
+        var row = BUSINESS_RECORDS.get(remote);
+        row.put("isStart", "0");
+        row.put("releaseStatus", "0");
+        row.put("lockStatus", "0");
+        row.put("content", row.get("content").replace("评估指南.pdf", "CMA-83.pdf"));
+
+        int revision = synced.path("revision").asInt();
+        var revisionInput = Map.of("revision", revision, "knowledgeClass", "170506");
+        mvc.perform(post(initial + "/guide-revision").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(revisionInput)).with(user("reviewer").roles("REVIEWER")).with(csrf()))
+                .andExpect(status().isForbidden());
+        var guide = adminPost(initial + "/guide-revision", revisionInput);
+        assertThat(guide.path("typeCode").asText()).isEqualTo("17");
+        assertThat(guide.path("updateTargetId").asText()).isEqualTo(remote);
+        String endpoint = "/api/knowledge/" + guide.path("id").asText();
+        var edited = putBody(endpoint, Map.of("revision", guide.path("revision").asInt(), "title", title,
+                "summary", summary, "knowledgeClass", "170506", "fields", Map.of(),
+                "relations", Map.of("icd10Ids", List.of("fixture-icd"))));
+        pending = postBody(endpoint + "/submit", Map.of("revision", edited.path("revision").asInt()));
+        var nativeGuide = new ConcurrentHashMap<>(Map.of("id","guide-duplicate","type","17","validFlag","1",
+                "knowledgeClass","170506","name",title,"content",row.get("content")));
+        BUSINESS_RECORDS.put("guide-duplicate", nativeGuide);
+        expectConflict(endpoint + "/sync-review", Map.of("revision", pending.path("revision").asInt()));
+        assertThat(nativeGuide.get("type")).isEqualTo("17");
+        BUSINESS_RECORDS.remove("guide-duplicate");
+
+        var review = postBody(endpoint + "/sync-review", Map.of("revision", pending.path("revision").asInt()));
+        assertThat(review.path("operation").asText()).isEqualTo("UPDATE");
+        assertThat(review.path("differences").findValuesAsText("field")).contains("业务类别", "ICD-10 关联", "PDF 显示名称");
+        approved = approve(endpoint, review);
+        INTERRUPT_UPDATE.set(remote);
+        postBody(endpoint + "/sync", Map.of("revision", approved.path("revision").asInt()));
+        var failed = await(endpoint,"knowledge","SYNC_FAILED");
+        assertThat(failed.path("syncPhase").asText()).isEqualTo("UPDATE_POSTING");
+        assertThat(row).containsEntry("id", remote).containsEntry("type", "17").containsEntry("childType", "");
+        postBody(endpoint + "/sync", Map.of("revision", failed.path("revision").asInt()));
+        await(endpoint, "knowledge", "SYNCED");
+        var receipt = getBody(endpoint + "/sync-receipt");
+        assertThat(receipt.path("remoteId").asText()).isEqualTo(remote);
+        assertThat(receipt.path("versionNo").asInt()).isEqualTo(2);
+        assertThat(receipt.path("categoryMatches").asBoolean()).isTrue();
+        assertThat(receipt.path("relationsMatch").asBoolean()).isTrue();
+        assertThat(receipt.path("pdfMatches").asBoolean()).isTrue();
+        assertThat(WIRE.readTree(row.get("content")).path("content").path("references").asText())
+                .contains("评估指南.pdf").doesNotContain("CMA-83.pdf");
+    }
+
+    @Test
+    void sourceReviewDisclosesRemovedFieldsAndProtectsAnExistingNativeMatch() throws Exception {
+        String remote = "source-review-replacement";
+        String initial = "/api/knowledge/" + createThroughCollector(remote, "8-1", "08");
+        var collectorRow = BUSINESS_RECORDS.get(remote);
+        var oldContent = WIRE.readTree(collectorRow.get("content")).deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode) oldContent.path("content"))
+                .put("referenceScope", "<p>Unsupported range from the old draft</p>");
+        collectorRow.put("content", oldContent.toString());
+        String previousNativeContent = collectorRow.get("content");
+        var nativeRow = new ConcurrentHashMap<>(collectorRow);
+        nativeRow.put("id", "source-review-native-match");
+        nativeRow.put("remark", "Original native knowledge");
+        BUSINESS_RECORDS.put(nativeRow.get("id"), nativeRow);
+
+        var input = Map.of("revision", currentRevision(initial));
+        mvc.perform(post(initial + "/content-revision").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(input)).with(user("reviewer").roles("REVIEWER")).with(csrf()))
+                .andExpect(status().isForbidden());
+        var draft = adminPost(initial + "/content-revision", input);
+        String endpoint = "/api/knowledge/" + draft.path("id").asText();
+        var pending = postBody(endpoint + "/submit", Map.of("revision", draft.path("revision").asInt()));
+        var review = postBody(endpoint + "/sync-review", Map.of("revision", pending.path("revision").asInt()));
+        assertThat(review.path("target").path("id").asText()).isEqualTo(remote);
+        assertThat(review.path("differences").findValuesAsText("field")).contains("参考范围");
+        assertThat(review.path("related").get(0).path("id").asText()).isEqualTo(nativeRow.get("id"));
+        expectConflict(endpoint + "/decision", Map.of("revision", currentRevision(endpoint), "approved", true,
+                "reviewId", review.path("id").asText()));
+        var reviewed = postBody(endpoint + "/decision", Map.of("revision", currentRevision(endpoint), "approved", true,
+                "reviewId", review.path("id").asText(), "acceptSimilar", true));
+        postBody(endpoint + "/sync", Map.of("revision", reviewed.path("revision").asInt()));
+        await(endpoint, "knowledge", "SYNCED");
+        assertThat(WIRE.readTree(collectorRow.get("content")).path("content").has("referenceScope")).isFalse();
+        assertThat(nativeRow.get("content")).isEqualTo(previousNativeContent);
+        var receipt = getBody(endpoint + "/sync-receipt");
+        assertThat(receipt.path("versionNo").asInt()).isEqualTo(2);
+        assertThat(receipt.path("fieldsMatch").asBoolean()).isTrue();
+        BUSINESS_RECORDS.remove(nativeRow.get("id"));
+    }
+
     private Records.Material materialWithSource(String sourceName) {
         return new Records.Material("source-test", "fingerprint", "sha256", "检验项目", "HTML", "项目.html",
                 "text/html", 1, "https://example.org/source", null, sourceName, null, null, null, null, null,
@@ -1470,7 +1575,7 @@ class WorkflowIntegrationTest {
                             String id = fields.get("id");
                             if (id != null) {
                                 var target = TARGET_ID.equals(id) ? SAVED_FORM.get() : BUSINESS_RECORDS.get(id);
-                                if ("8".equals(target.get("type"))) {
+                                if ("8".equals(fields.get("type"))) {
                                     if (!target.get("childType").equals(fields.get("childType"))) yield Map.of("code",1,"success",false,"message","缺少匹配的检验检查子类");
                                     target.put("itemIds",fields.getOrDefault("itemIds[0]",""));
                                 }
@@ -1507,6 +1612,11 @@ class WorkflowIntegrationTest {
                                 nativeItem.put("itemIds",item.isBlank() ? List.of() : List.of(item));
                                 yield ok(nativeItem);
                             }
+                            if (found != null && found.containsKey("icd10Ids[0]")) {
+                                var nativeItem = new LinkedHashMap<String,Object>(found);
+                                nativeItem.put("icd10Ids", List.of(found.get("icd10Ids[0]")));
+                                yield ok(nativeItem);
+                            }
                             yield ok(found);
                         }
                         case "/api/upload" -> {
@@ -1530,7 +1640,7 @@ class WorkflowIntegrationTest {
                             var fields = form(request);
                             String id = fields.get("knowledgeId");
                             if (BUSINESS_RECORDS.containsKey(id)) {
-                                var urls = new ArrayList<>(BUSINESS_AFFIXES.get(id));
+                                var urls = new ArrayList<>(BUSINESS_AFFIXES.getOrDefault(id, List.of()));
                                 urls.add(fields.get("knowledgeAffix"));
                                 BUSINESS_AFFIXES.put(id, urls);
                                 var record = BUSINESS_RECORDS.get(id);

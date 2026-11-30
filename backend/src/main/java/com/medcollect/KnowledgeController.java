@@ -25,6 +25,7 @@ class KnowledgeController {
     private final ModelService model;
 
     record Change(@Positive int revision, @Size(max = 1000) String note) {}
+    record GuideRevision(@Positive int revision, @jakarta.validation.constraints.NotBlank @Size(max = 60) String knowledgeClass) {}
     record Decline(@Positive int revision, @Size(max = 36) String reviewId, @Size(max = 1000) String note) {}
     record ReviewInput(@Positive int revision, @Size(max = 80) String targetId, boolean manual) {}
     record RemoveDraft(@Positive int revision, @jakarta.validation.constraints.NotBlank @Size(max = 400) String reason) {}
@@ -129,6 +130,16 @@ class KnowledgeController {
     @PostMapping("/knowledge/{id}/revisions")
     KnowledgeWorkflow.Detail revision(@PathVariable String id, @Valid @RequestBody Change input, Principal actor) {
         return reviews.revise(id, input.revision(), actor.getName());
+    }
+
+    @PostMapping("/knowledge/{id}/guide-revision")
+    KnowledgeWorkflow.Detail guideRevision(@PathVariable String id, @Valid @RequestBody GuideRevision input, Principal actor) {
+        return reviews.reviseAsGuide(id, input.revision(), input.knowledgeClass(), actor.getName());
+    }
+
+    @PostMapping("/knowledge/{id}/content-revision")
+    KnowledgeWorkflow.Detail contentRevision(@PathVariable String id, @Valid @RequestBody Change input, Principal actor) {
+        return reviews.reviseContent(id, input.revision(), actor.getName());
     }
 
     @PostMapping("/knowledge/{id}/reparse")

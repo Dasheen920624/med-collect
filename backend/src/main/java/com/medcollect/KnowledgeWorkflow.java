@@ -436,6 +436,10 @@ class KnowledgeWorkflow {
         return model.read(knowledge.templateJson(), KnowledgeTemplates.Schema.class);
     }
 
+    KnowledgeTemplates.Schema guideSchema(String knowledgeClass) {
+        return templates.schema("17", knowledgeClass);
+    }
+
     Map<String, String> fields(Knowledge knowledge) {
         return read(knowledge.fieldsJson(), new TypeReference<>() {});
     }
