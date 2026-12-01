@@ -7,6 +7,7 @@ import Pagination from '../components/Pagination.vue'
 import Drawer from '../components/Drawer.vue'
 import EmptyState from '../components/EmptyState.vue'
 import StateBadge from '../components/StateBadge.vue'
+import PageHeader from '../components/PageHeader.vue'
 
 const props = defineProps({ session: Object, detail: String })
 const emit = defineEmits(['notice', 'navigate', 'directory-changed', 'scope'])
@@ -16,7 +17,7 @@ const reference=ref(null)
 const refreshing=ref(false)
 async function refreshReference() {
   refreshing.value=true; error.value=''
-  try {reference.value=await send('/business-catalog/refresh',{}); await load(); emit('directory-changed');emit('notice','已更新 4.23 业务资料')}
+  try {reference.value=await send('/business-catalog/refresh',{}); await load(); emit('notice','已更新 4.23 业务资料')}
   catch(e){error.value=e.message}finally{refreshing.value=false}
 }
 const group = ref('SUBJECT')
@@ -55,12 +56,12 @@ async function move(node,offset) {
   const peer = adjacent(node,offset)
   if (!peer) return
   busy.value = true
-  try { await send('/classifications/'+node.id+'/position',{ peerId:peer.id, up:offset<0, revision:node.revision },'PUT'); await load(); emit('directory-changed') }
+  try { await send('/classifications/'+node.id+'/position',{ peerId:peer.id, up:offset<0, revision:node.revision },'PUT'); await load() }
   catch(e) { error.value=e.message } finally { busy.value=false }
 }
 async function toggle(node) {
   busy.value=true
-  try { await send('/classifications/'+node.id,{...node,enabled:!node.enabled},'PUT'); await load(); emit('directory-changed') }
+  try { await send('/classifications/'+node.id,{...node,enabled:!node.enabled},'PUT'); await load() }
   catch(e) { error.value=e.message } finally { busy.value=false }
 }
 const parents = computed(() => nodes.value.filter(node => node.groupCode === form.value?.groupCode
@@ -85,6 +86,7 @@ function active(node) { return node.enabled && (!node.parentId || nodes.value.fi
 async function load() {
   try {
     const [items,state]=await Promise.all([api('/classifications'),api('/business-catalog')]); nodes.value=items; reference.value=state
+    emit('directory-changed',items)
     error.value = ''
   } catch (e) { error.value = e.message }
 }
@@ -104,7 +106,6 @@ async function save() {
       { groupCode, name, parentId, businessCode, displayOrder, enabled, revision }, id ? 'PUT' : 'POST')
     form.value = null
     emit('notice', '分类已保存')
-    emit('directory-changed')
     await load()
   } catch (e) { formError.value = e.message }
   finally { busy.value = false }
@@ -114,11 +115,10 @@ onMounted(load)
 </script>
 
 <template>
-  <section class="page-head">
-    <h1>知识分类配置</h1>
+  <PageHeader title="知识分类配置">
     <button v-if="detail==='from-originals'" class="link" @click="emit('navigate','materials')">返回原文列表</button>
     <div class="tab-buttons"><button v-for="(name,k) in groups" :key="k" :aria-pressed="group===k" @click="group=k">{{ name }}</button></div>
-  </section>
+  </PageHeader>
   <p v-if="error" class="message error" role="alert">{{ error }}</p>
   <section v-if="reference" class="reference-strip"><div><strong>4.23 业务目录</strong><small>{{ reference.syncedAt ? '更新于 '+new Date(reference.syncedAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}) : '尚无同步记录' }} · {{ reference.specialties }} 个专科 · {{ reference.diseases }} 个病种</small></div>
     <button v-if="session.admin && reference.configured" class="button secondary" :disabled="refreshing" @click="refreshReference"><RefreshCw :size="15"/>{{ refreshing?'正在同步…':'同步业务资料' }}</button></section>

@@ -75,14 +75,22 @@ final class Records {
                      String summary, String templateJson, String fieldsJson, String relationsJson,
                      KnowledgeStatus status, int revision, String modelName, long createdAt, long updatedAt,
                      String remoteId, String attachmentUrl, String syncPhase, Long syncLease,
-                     String syncToken, String syncError, String updateTargetId) {
+                     String syncToken, String syncError, String updateTargetId, String parseTargetKey) {
         Knowledge withText(String body, String values) {
             return new Knowledge(id,materialId,title,typeCode,knowledgeClass,body,templateJson,values,relationsJson,status,
-                    revision,modelName,createdAt,updatedAt,remoteId,attachmentUrl,syncPhase,syncLease,syncToken,syncError,updateTargetId);
+                    revision,modelName,createdAt,updatedAt,remoteId,attachmentUrl,syncPhase,syncLease,syncToken,syncError,updateTargetId,parseTargetKey);
+        }
+    }
+    record DraftTarget(@NotBlank @Size(max=40) String relation, @NotBlank @Size(max=80) String value) {
+        String key() { return relation + ":" + value; }
+        static DraftTarget fromKey(String key) {
+            if (key == null) return null;
+            int split = key.indexOf(':');
+            return new DraftTarget(key.substring(0,split), key.substring(split+1));
         }
     }
     record DraftInput(@NotBlank @Size(max = 20) String typeCode, @Size(max = 60) String knowledgeClass,
-                      boolean useAi, java.util.UUID requestId, boolean reuseExisting) {}
+                      boolean useAi, java.util.UUID requestId, boolean reuseExisting, @jakarta.validation.Valid DraftTarget target) {}
     record DraftEdit(@Positive int revision, @NotBlank @Size(max = 100) String title,
                      @Size(max = 12000) String summary, Map<String, String> fields,
                      Map<String, List<String>> relations, @Size(max=60) String knowledgeClass) {}

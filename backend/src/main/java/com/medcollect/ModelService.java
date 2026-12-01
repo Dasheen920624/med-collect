@@ -51,7 +51,7 @@ class ModelService {
     record View(String baseUrl, String model, double temperature, int timeoutSeconds, boolean keyConfigured,
                 boolean keyEditable, boolean savedKey, boolean webSearchEnabled,
                 boolean cdssConfigured, boolean cdssSyncEnabled) {}
-    record Analysis(String title, String summary, Map<String, String> fields, String model) {}
+    record Analysis(String title, String summary, Map<String, String> fields, String model, String evidence) {}
     record Plan(@NotBlank @Size(max = 3000) String instruction) {}
     record Suggestion(String name, Records.Mode mode, String queryText) {}
 
@@ -94,7 +94,7 @@ class ModelService {
         return Map.of("model", active.model(), "message", "模型调用成功");
     }
 
-    Analysis analyze(Records.Material material, KnowledgeTemplates.Schema schema, String original) {
+    Analysis analyze(Records.Material material, KnowledgeTemplates.Schema schema, String original, String targetName) {
         Saved active = saved();
         var allowed = json.createObjectNode();
         boolean manualKnowledge = List.of("8-1", "8-2").contains(schema.category().code());
@@ -102,10 +102,15 @@ class ModelService {
             schema.fields().stream().filter(f -> !f.dictionary() && !java.util.Set.of("references","laiyuan","guideAuthor","organ","publishTime","guideType").contains(f.id()))
                     .forEach(f -> allowed.put(f.id(), f.label()));
         }
+        String excerpt = original;
+        if (targetName != null && !material.pdf() && original.length()>42_000) {
+            int at = original.toLowerCase(java.util.Locale.ROOT).indexOf(targetName.toLowerCase(java.util.Locale.ROOT), 0);
+            if (at>30_000) excerpt = original.substring(0,1600)+"\n"+original.substring(Math.max(1600,at-3500));
+        }
         var input = json.createObjectNode()
                 .put("knowledgeType", schema.category().name()).put("sourceTitle", material.title())
                 .put("sourceUrl", material.sourceUrl()).put("sourceAbstract", material.sourceAbstract())
-                .put("sourceExcerpt", limit(original, 42_000));
+                .put("sourceExcerpt", limit(excerpt, 42_000));
         input.set("allowedFields", allowed);
         var rules = input.putObject("extractionRules");
         schema.rules().forEach((field, rule) -> {
@@ -122,6 +127,8 @@ class ModelService {
                 此时只把 fields 设为 {}。摘要写成一段简明中文，概括用途、适用对象及原件明确的限制。
                 只摘取与当前项目有关的信息，避免导航、推荐文章和无关列表。不要输出代码围栏或 HTML。
                 摘要和正文直接陈述医学内容。文献题录、发布机构、来源地址、DOI 及许可由系统在知识出处单独保存。
+                使用可跨医院理解的专业术语。标题、摘要、正文和参考文献栏不写入公司、品牌名或采集处理说明。
+                若医学结论依赖某个厂商方法或产品，保留必要的方法限定，避免把厂商参数改写成通用标准，也不要猜测发布机构或出处。
                 涉及特定实验室、方法或人群的临床适用条件务必保留。
                 """;
         if ("8-1".equals(schema.category().code())) {
@@ -149,7 +156,33 @@ class ModelService {
                     ? "\n本原件为 PDF，按业务规则只在摘要写入基于原文的知识概述，fields 必须为空。不得把 PDF 全文或结构化字段写入业务正文。\n"
                     : "\n将临床意义、检查方法、检查过程、检查前准备、正常值及注意事项分别放入对应字段。\n";
         }
+        List<String> passages = List.of();
+        if (targetName != null) {
+            input.put("targetName",targetName);
+            passages = evidencePassages(input.remove("sourceExcerpt").asText());
+            if (passages.isEmpty()) throw bad("原件缺少可核对的文字片段，请先核验原件");
+            var candidates=input.putArray("sourcePassages");
+            for (int i=0;i<passages.size();i++) candidates.addObject().put("id",i+1).put("text",passages.get(i));
+            prompt += """
+
+                    targetName 是唯一的本稿对象。sourcePassages 按原文顺序列出编号与逐字原文。
+                    除上述字段外，返回布尔值 targetSupported 和整数 evidenceId。仅当具体段落能支持这个项目的医学内容时，
+                    设置 targetSupported 为 true，并从 sourcePassages 选择最直接支持摘要的一个段落 id（整数）。
+                    若原文仅列名称、与该项目无关或依据不足，返回 targetSupported 为 false，evidenceId 为 0。
+                    请保留原件的对象和限制，勿拼接其他项目。系统从所选段落取出原文，模型无需转抄引文。
+                    """;
+        }
         JsonNode data = analysisResponse(active, prompt, input.toString());
+        String evidence = null;
+        if (targetName != null) {
+            var chosen=data.path("evidenceId");
+            int index=chosen.asInt(0);
+            if (!data.path("targetSupported").isBoolean() || !data.path("targetSupported").asBoolean()
+                    || !chosen.isIntegralNumber() || !chosen.canConvertToInt() || index<1 || index>passages.size()) {
+                throw bad("模型未找到支持所选对象的原文段落，请核对项目与原件后重试");
+            }
+            evidence=passages.get(index-1);
+        }
         if (manualKnowledge && !"GENERAL".equalsIgnoreCase(trim(data.path("sourceScope").asText()))) {
             throw bad("原件仅支持机构专属操作或医学依据不足，未生成通用知识稿。请补充国家或行业规范、学会指南/共识等多机构依据后重试");
         }
@@ -161,7 +194,26 @@ class ModelService {
             }
         });
         return new Analysis(limit(DocumentReader.withDefault(data.path("title").asText(), material.title()), 100),
-                limit(summary, 12000), fields, active.model());
+                limit(summary, 12000), fields, active.model(), evidence);
+    }
+
+    private static List<String> evidencePassages(String text) {
+        var passages=new java.util.ArrayList<String>();
+        for (int start=0;start<text.length();) {
+            int end=Math.min(start+280,text.length());
+            int pageBreak=text.indexOf('\f',start);
+            if (pageBreak>=start && pageBreak<end) end=pageBreak+1;
+            else if (end<text.length()) {
+                if (Character.isHighSurrogate(text.charAt(end-1))) end--;
+                for (int i=end-1;i>start+90;i--) {
+                    if ("。！？\n".indexOf(text.charAt(i))>=0) { end=i+1; break; }
+                }
+            }
+            String passage=text.substring(start,end).strip();
+            if (DocumentReader.compactText(passage).length()>=8) passages.add(passage);
+            start=end;
+        }
+        return passages;
     }
 
     private JsonNode analysisResponse(Saved active, String prompt, String source) {

@@ -60,6 +60,19 @@ class KnowledgeWorkflow {
         return list(null, null, materialId, null, null, null, null, null, null, null, null, 1, 20, archived);
     }
 
+    record Sibling(String id, String title, KnowledgeStatus status, int revision) {}
+    private record DraftPosition(String materialId, long createdAt) {}
+    Page<Sibling> siblings(String id, Integer requestedPage) {
+        var draft = store.db().sql("SELECT material_id,created_at FROM mc_knowledge WHERE id=:id").param("id",id)
+                .query(DraftPosition.class).optional().orElseThrow(()->missing("知识稿件不存在"));
+        String from = "FROM mc_knowledge WHERE material_id=:material";
+        var params = Map.of("material",draft.materialId());
+        int page = requestedPage == null ? 1 + store.db().sql("SELECT COUNT(*) "+from+
+                " AND (created_at>:created OR (created_at=:created AND id<:id))")
+                .params(params).param("created",draft.createdAt()).param("id",id).query(Integer.class).single()/20 : requestedPage;
+        return store.page("id,title,status,revision",from,"created_at DESC,id",params,page,20,Sibling.class);
+    }
+
     private Page<KnowledgeList> list(String query, KnowledgeStatus status, String materialId, String human, String sync,
                                      String subjectId, String submission, String publication, String classificationId,
                                      String typeCode, String knowledgeClass, int page, int size, boolean archived) {
@@ -140,22 +153,33 @@ class KnowledgeWorkflow {
         if (material.status() != MaterialStatus.APPROVED) throw conflict("请先完成原文审核");
         templates.availableForCollection(request.typeCode());
         var schema = templates.draftSchema(request.typeCode(), request.knowledgeClass());
+        var target = request.target();
+        String targetKey = target == null ? null : target.key();
         String id = request.requestId() == null ? id() : request.requestId().toString();
         if (request.requestId() != null) {
-            Detail existing = existingDraft(id, materialId, schema, request.useAi());
+            Detail existing = existingDraft(id, materialId, schema, request.useAi(), targetKey);
             if (existing != null) return existing;
         }
         String attempt = id();
-        String reusable = claimParse(materialId, schema, attempt, request.reuseExisting());
+        String targetName = resolveParseTarget(schema, target);
+        String reusable = claimParse(materialId, schema, attempt, request.reuseExisting(), targetKey);
         if (reusable != null) return detail(reusable);
         try {
-            Detail result = generate(material,request,schema,id,actor);
+            Detail result = generate(material,request,schema,id,actor,targetName);
             finishParse(attempt,"COMPLETED");
             return result;
         } catch (RuntimeException e) {
             finishParse(attempt,"FAILED");
             throw e;
         }
+    }
+
+    private String resolveParseTarget(KnowledgeTemplates.Schema schema, DraftTarget target) {
+        if (target == null) return null;
+        if (!schema.category().relations().contains(target.relation())) throw bad("该知识模板不支持所选字典");
+        var options = dictionaries.resolve(schema.category().code(),target.relation(),List.of(target.value()),true);
+        if (options.size() != 1) throw bad("所选解析对象在业务字典中不存在或已停用");
+        return options.getFirst().name();
     }
 
     Detail reparseRevision(String id, int revision, String actor) {
@@ -165,12 +189,13 @@ class KnowledgeWorkflow {
         }
         Material material = store.requireActive(store.material(knowledge.materialId()));
         if (material.status() != MaterialStatus.APPROVED) throw conflict("请先完成原文审核");
-        String original = material.pdf() ? reader.pdfForAnalysis(store.bytes(material)) : store.extractedText(material);
+        var schema = schema(knowledge);
+        String targetName = resolveParseTarget(schema,DraftTarget.fromKey(knowledge.parseTargetKey()));
+        String original = material.pdf() ? reader.pdfForAnalysis(store.bytes(material),targetName) : store.extractedText(material);
         if (trim(original).isBlank() && trim(material.sourceAbstract()).isBlank()) {
             throw bad("未取得可读文字，请先核验原件内容");
         }
-        var schema = schema(knowledge);
-        var analysis = model.analyze(material, schema, trim(original));
+        var analysis = model.analyze(material, schema, trim(original),targetName);
         Map<String, String> parsedFields = validateFields(material, schema, analysis.fields());
         var separated = KnowledgeText.separate(analysis.summary(), parsedFields, material);
         return transactions.execute(tx -> {
@@ -188,31 +213,35 @@ class KnowledgeWorkflow {
                     .param("fields",model.write(separated.fields()),Types.CLOB).param("model",analysis.model())
                     .param("now",store.now()).param("id",id).param("revision",revision).update());
             store.event("KNOWLEDGE",id,"REVISION_REPARSED",actor,analysis.model());
+            if (analysis.evidence() != null) store.event("KNOWLEDGE",id,"PARSE_EVIDENCE",actor,analysis.evidence());
             return detail(id);
         });
     }
 
-    private String claimParse(String materialId, KnowledgeTemplates.Schema schema, String attempt, boolean reuseExisting) {
+    private String claimParse(String materialId, KnowledgeTemplates.Schema schema, String attempt, boolean reuseExisting, String targetKey) {
         return transactions.execute(tx -> {
             store.lockActiveMaterial(materialId);
             var params = new MapSqlParameterSource().addValue("material",materialId)
-                    .addValue("type",schema.category().code()).addValue("category",schema.knowledgeClass(),Types.VARCHAR);
+                    .addValue("type",schema.category().code()).addValue("category",schema.knowledgeClass(),Types.VARCHAR)
+                    .addValue("target",targetKey,Types.VARCHAR);
             if (reuseExisting) {
                 var result = store.db().sql("""
                         SELECT id FROM mc_knowledge WHERE material_id=:material AND type_code=:type
                         AND (knowledge_class=:category OR (knowledge_class IS NULL AND :category IS NULL))
+                        AND (parse_target_key=:target OR (parse_target_key IS NULL AND :target IS NULL))
                         ORDER BY created_at DESC, id DESC FETCH FIRST 1 ROW ONLY
                         """).paramSource(params).query(String.class).optional();
                 if (result.isPresent()) return result.get();
-                long active = store.db().sql("""
-                        SELECT COUNT(*) FROM mc_parse_attempt WHERE material_id=:material AND state='RUNNING' AND started_at>:since
-                        AND (type_code IS NULL OR (type_code=:type AND (class_code=:category OR (class_code IS NULL AND :category IS NULL))))
-                        """).paramSource(params.addValue("since",store.now() - MaterialService.PARSE_TIMEOUT)).query(Long.class).single();
-                if (active > 0) throw conflict("该模板正在解析，请稍后查看解析结果");
             }
+            long active = store.db().sql("""
+                        SELECT COUNT(*) FROM mc_parse_attempt WHERE material_id=:material AND state='RUNNING' AND started_at>:since
+                        AND (type_code IS NULL OR (type_code=:type AND (class_code=:category OR (class_code IS NULL AND :category IS NULL))
+                        AND (parse_target_key=:target OR (parse_target_key IS NULL AND :target IS NULL))))
+                        """).paramSource(params.addValue("since",store.now() - MaterialService.PARSE_TIMEOUT)).query(Long.class).single();
+            if (active > 0) throw conflict("该解析对象正在处理，请稍后查看结果");
             store.db().sql("""
-                    INSERT INTO mc_parse_attempt (id, material_id, type_code, class_code, state, started_at)
-                    VALUES (:id, :material, :type, :category, 'RUNNING', :now)
+                    INSERT INTO mc_parse_attempt (id, material_id, type_code, class_code, parse_target_key, state, started_at)
+                    VALUES (:id, :material, :type, :category, :target, 'RUNNING', :now)
                     """).paramSource(params.addValue("id",attempt).addValue("now",store.now())).update();
             return null;
         });
@@ -223,58 +252,67 @@ class KnowledgeWorkflow {
                 .param("state",state).param("now",store.now()).param("id",attempt).update();
     }
 
-    private Detail generate(Material material,DraftInput request,KnowledgeTemplates.Schema schema,String id,String actor) {
+    private Detail generate(Material material,DraftInput request,KnowledgeTemplates.Schema schema,String id,String actor,String targetName) {
         String materialId = material.id();
-        String title = limit(material.title(), 100);
-        String summary = material.sourceAbstract();
+        String title = limit(targetName == null ? material.title() : targetName, 100);
+        String summary = targetName == null ? material.sourceAbstract() : "";
         String modelName = null;
+        String evidence = null;
         Map<String, String> fields = Map.of();
         if (request.useAi()) {
-            String text = material.pdf() ? reader.pdfForAnalysis(store.bytes(material)) : store.extractedText(material);
+            String text = material.pdf() ? reader.pdfForAnalysis(store.bytes(material),targetName) : store.extractedText(material);
             if (trim(text).isBlank() && trim(summary).isBlank()) {
                 throw bad("未取得可读文字，请手工录入摘要");
             }
-            var result = model.analyze(material, schema, trim(text));
+            var result = model.analyze(material, schema, trim(text),targetName);
             title = result.title();
             summary = result.summary();
             modelName = result.model();
+            evidence = result.evidence();
             fields = result.fields();
         }
         var text = KnowledgeText.separate(summary, fields, material);
         long now = store.now();
+        var links = new LinkedHashMap<String,List<String>>();
+        if ("15_11".equals(request.typeCode())) links.put("nurseIds",List.of("11"));
+        if (request.target() != null) links.put(request.target().relation(),List.of(request.target().value()));
+        String targetKey = request.target() == null ? null : request.target().key();
         var params = new MapSqlParameterSource().addValue("id", id).addValue("material", materialId)
                 .addValue("title", title).addValue("type", schema.category().code())
                 .addValue("class", schema.knowledgeClass(), Types.VARCHAR).addValue("summary", text.summary(), Types.CLOB)
                 .addValue("schema", model.write(schema), Types.CLOB).addValue("fields", model.write(text.fields()), Types.CLOB)
-                .addValue("relations", "15_11".equals(request.typeCode()) ? "{\"nurseIds\":[\"11\"]}" : "{}", Types.CLOB)
+                .addValue("relations",model.write(links),Types.CLOB).addValue("target",targetKey,Types.VARCHAR)
                 .addValue("model", modelName, Types.VARCHAR).addValue("now", now);
         String usedModel = modelName;
+        String sourceQuote = evidence;
         try {
             return transactions.execute(tx -> {
                 store.lockActiveMaterial(materialId);
                 store.db().sql("""
                     INSERT INTO mc_knowledge (id, material_id, title, type_code, knowledge_class, summary, template_json,
-                      fields_json, relations_json, status, revision, model_name, created_at, updated_at)
+                      fields_json, relations_json, status, revision, model_name, created_at, updated_at, parse_target_key)
                     VALUES (:id, :material, :title, :type, :class, :summary, :schema,
-                      :fields, :relations, 'DRAFT', 1, :model, :now, :now)
+                      :fields, :relations, 'DRAFT', 1, :model, :now, :now,:target)
                     """).paramSource(params).update();
                 store.event("KNOWLEDGE", id, usedModel == null ? "CREATED" : "PARSED", actor, usedModel);
+                if (sourceQuote != null) store.event("KNOWLEDGE",id,"PARSE_EVIDENCE",actor,sourceQuote);
                 return detail(id);
             });
         } catch (org.springframework.dao.DuplicateKeyException e) {
-            Detail existing = existingDraft(id, materialId, schema, request.useAi());
+            Detail existing = existingDraft(id, materialId, schema, request.useAi(),targetKey);
             if (existing != null) return existing;
             throw e;
         }
     }
 
-    private Detail existingDraft(String id, String materialId, KnowledgeTemplates.Schema schema, boolean useAi) {
+    private Detail existingDraft(String id, String materialId, KnowledgeTemplates.Schema schema, boolean useAi, String targetKey) {
         var existing = store.db().sql("SELECT * FROM mc_knowledge WHERE id = :id").param("id", id)
                 .query(Knowledge.class).optional();
         if (existing.isEmpty()) return null;
         Knowledge k = existing.get();
         boolean generatedByModel = !trim(k.modelName()).isBlank();
         if (!k.materialId().equals(materialId) || !k.typeCode().equals(schema.category().code())
+                || !java.util.Objects.equals(k.parseTargetKey(),targetKey)
                 || !trim(k.knowledgeClass()).equals(trim(schema.knowledgeClass())) || useAi != generatedByModel) {
             throw conflict("同一解析请求已用于其他原文或模板");
         }
@@ -304,6 +342,9 @@ class KnowledgeWorkflow {
         var text = KnowledgeText.separate(input.summary(), cleanFields, material);
         var cleanRelations = validateRelations(selectedSchema.category(),
                 input.relations() == null ? Map.of() : input.relations());
+        var target = DraftTarget.fromKey(knowledge.parseTargetKey());
+        if (target != null && !cleanRelations.getOrDefault(target.relation(),List.of()).contains(target.value()))
+            throw bad("请保留当前稿件的解析对象。如需更换项目，可从原文另选字典对象解析");
         if (cdss.configured()) dictionaries.validate(selectedSchema,cleanFields,cleanRelations,false);
         changed(store.db().sql("""
                 UPDATE mc_knowledge SET title = :title, summary = :summary, fields_json = :fields,
@@ -364,8 +405,8 @@ class KnowledgeWorkflow {
     }
 
     @Transactional
-    Detail decision(String id, Decision input, String actor) {
-        if (input.approved()) {
+    Detail decision(String id, Decision input, String actor, boolean metadataCorrection) {
+        if (input.approved() && !metadataCorrection) {
             Knowledge knowledge = store.knowledge(id);
             Material material = store.material(knowledge.materialId());
             requireSource(material, knowledge.typeCode());

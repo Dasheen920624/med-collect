@@ -2,6 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { Cable, Database, Sparkles } from '@lucide/vue'
 import { api, send } from '../api'
+import PageHeader from '../components/PageHeader.vue'
 
 const emit = defineEmits(['notice'])
 const form = ref(null)
@@ -47,7 +48,9 @@ onMounted(async () => {
 </script>
 
 <template>
-  <section class="page-head"><div><h1>系统设置</h1><p>维护解析模型并检查业务系统连接。</p></div></section>
+  <PageHeader title="系统设置">
+    <template #description><p>维护解析模型并检查业务系统连接。</p></template>
+  </PageHeader>
   <p v-if="issue" class="message error" role="alert">{{ issue }}</p>
   <div v-if="form" class="settings-grid">
     <section class="panel">

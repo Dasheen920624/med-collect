@@ -58,6 +58,8 @@ class WorkflowIntegrationTest {
     @TempDir static Path originals;
     private static final ObjectMapper WIRE = new ObjectMapper();
     private static final AtomicInteger CREATES = new AtomicInteger();
+    private static final AtomicInteger INTERRUPT_FIRST_CREATE_READ = new AtomicInteger();
+    private static final AtomicReference<String> INTERRUPT_CREATE_RESPONSE = new AtomicReference<>();
     private static final Map<String, AtomicInteger> FILE_WRITES = new ConcurrentHashMap<>();
     private static final AtomicInteger BINDS = new AtomicInteger();
     private static final AtomicReference<Map<String, String>> SAVED_FORM = new AtomicReference<>();
@@ -87,47 +89,47 @@ class WorkflowIntegrationTest {
         assertThat(KnowledgeText.sourceLabel(adicon)).isEqualTo("艾迪康医学检验中心");
         assertThat(KnowledgeText.sourceLabel(greatmaster)).isEqualTo("大家检验集团股份有限公司");
         assertThat(KnowledgeText.sourceLabel(zhaoqing)).isEqualTo("肇庆市第一人民医院检验科");
-        assertThat(KnowledgeText.sourceLabel(unknown)).isEqualTo("医疗文献采集");
+        assertThat(KnowledgeText.sourceLabel(unknown)).isEmpty();
+        assertThat(KnowledgeText.businessSource(adicon, "")).isEmpty();
+        assertThat(KnowledgeText.businessSource(greatmaster, "资料由某某公司提供")).isEmpty();
+        String authorityCitation = "中华医学会《示例检验共识》 https://cma.org.cn/example";
+        assertThat(KnowledgeText.businessSource(adicon, authorityCitation)).isEqualTo("中华医学会");
+        assertThat(KnowledgeText.businessCitation(adicon, authorityCitation)).isEqualTo("中华医学会《示例检验共识》");
+        assertThat(KnowledgeText.authority("国家超声医学质量控制中心等")).isTrue();
+        assertThat(KnowledgeText.authority("黑龙江医药科学")).isTrue();
     }
 
     @Test
-    void showsAndRepairsLegacyPublisherHostOnCollectorOwnedBusinessKnowledge() throws Exception {
+    void clearsLegacyCompanyAndMachineRemarkWithoutChangingOwnedMedicalContent() throws Exception {
         String remoteId = "legacy-publisher-host-target";
         String originalDraftId = createThroughCollector(remoteId, "8-1", "08");
-        String title = store.knowledge(originalDraftId).title();
-        BUSINESS_RECORDS.get(remoteId).put("source", "www.adicon.com.cn");
-
-        String source = adminPost("/api/sources", Map.of("name", "www.adicon.com.cn", "url", base() + "/source",
-                "enabled", true, "accessState", "AUTHORIZED")).path("id").asText();
-        JsonNode task = adminPost("/api/tasks", Map.of("name", "Adicon source repair", "mode", "UPLOAD", "sourceId", source,
-                "captureMode", "SINGLE", "resultLimit", 1,
-                "intervalMinutes", 0, "enabled", true));
-        var uploaded = body(mvc.perform(multipart("/api/materials/upload")
-                .file(new MockMultipartFile("file", "adicon-repair.txt", "text/plain",
-                        "Published laboratory test information".getBytes(StandardCharsets.UTF_8)))
-                .param("title", title).param("sourceUrl", base() + "/source").param("taskId", task.path("id").asText())
-                .with(user("collector").roles("ADMIN")).with(csrf())));
-        String material = "/api/materials/" + uploaded.path("materialId").asText();
-        postBody(material + "/decision", Map.of("revision", 1, "approved", true, "sourceAbstract", "原文简介"));
-        var draft = postBody(material + "/drafts", Map.of("typeCode", "8-1", "knowledgeClass", "08", "useAi", false));
+        var stored = BUSINESS_RECORDS.get(remoteId);
+        stored.put("source", "艾迪康医学检验中心");
+        stored.put("remark", "来源于知识自动采集 " + BusinessKnowledge.marker(originalDraftId));
+        var oldLayout = (com.fasterxml.jackson.databind.node.ObjectNode) WIRE.readTree(stored.get("content"));
+        oldLayout.withObjectProperty("content").put("laiyuan", "<p>艾迪康医学检验中心《示例资料》</p>");
+        stored.put("content", oldLayout.toString());
+        String originalEndpoint = "/api/knowledge/" + originalDraftId;
+        mvc.perform(post(originalEndpoint + "/metadata-revision").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("revision", currentRevision(originalEndpoint))))
+                .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isForbidden());
+        var draft = adminPost(originalEndpoint + "/metadata-revision", Map.of("revision", currentRevision(originalEndpoint)));
         String endpoint = "/api/knowledge/" + draft.path("id").asText();
-        var edited = putBody(endpoint, Map.of("revision", draft.path("revision").asInt(), "title", title,
-                "summary", "本检测用于评估血液系统疾病相关遗传改变，为疾病分型和临床风险评估提供实验室检测信息。检测结果应结合患者临床表现、形态学及其他检查综合分析，不作为单独诊断或治疗依据。",
-                "fields", Map.of("sampleGather", "肝素抗凝骨髓标本，按采集机构验证的采集和运输流程送检",
-                        "clinicalMean", "本检测用于辅助评估血液系统疾病相关的遗传改变。不同异常与疾病分型及风险评估的关系，应结合临床表现、形态学和其他检查综合判断。"),
-                "relations", Map.of(), "knowledgeClass", "08"));
-        var pending = postBody(endpoint + "/submit", Map.of("revision", edited.path("revision").asInt()));
-        var review = postBody(endpoint + "/sync-review", Map.of("revision", pending.path("revision").asInt()));
+        var review = postBody(endpoint + "/sync-review", Map.of("revision", draft.path("revision").asInt()));
 
         assertThat(review.path("operation").asText()).isEqualTo("UPDATE");
         assertThat(review.path("target").path("id").asText()).isEqualTo(remoteId);
         assertThat(review.path("target").path("collectorCreated").asBoolean()).isTrue();
-        assertThat(review.path("differences").toString()).contains("来源机构", "www.adicon.com.cn", "艾迪康医学检验中心");
+        assertThat(review.path("differences").findValuesAsText("field")).containsExactly("来源机构", "资料出处", "业务备注");
 
         var approved = approve(endpoint, review);
         postBody(endpoint + "/sync", Map.of("revision", approved.path("revision").asInt()));
         await(endpoint, "knowledge", "SYNCED");
-        assertThat(BUSINESS_RECORDS.get(remoteId)).containsEntry("id", remoteId).containsEntry("source", "艾迪康医学检验中心");
+        assertThat(stored).containsEntry("id", remoteId).containsEntry("source", "").containsEntry("remark", "");
+        oldLayout.withObjectProperty("content").remove("laiyuan");
+        assertThat(WIRE.readTree(stored.get("content"))).isEqualTo(oldLayout);
+        assertThat(getBody(endpoint + "/sync-versions").path("rows").get(0).path("operation").asText()).isEqualTo("UPDATE");
+        assertThat(getBody(endpoint + "/sync-receipt").path("qualityIssues").toString()).contains("业务出处缺少已核验的权威依据");
     }
 
     @Test
@@ -147,6 +149,18 @@ class WorkflowIntegrationTest {
     }
 
     @Test
+    void removesContactAddressesAndKeepsTheSourceLocatorInPdfCitation() {
+        var material = new Records.Material("source-test", "fingerprint", "sha256", "示例指南", "PDF", "示例指南.pdf",
+                "application/pdf", 1, "https://example.org/source", null, "示例学会", "contact@hospital.example.org.cn",
+                "示例学会", null, "DOI 10.3760/cma.j.cn311282-20221023-00589", null,
+                Records.MaterialStatus.APPROVED, 0, 1, null, null, null);
+
+        assertThat(KnowledgeText.contentCitation(material, "示例学会《示例指南》，附表1，PDF第3页"))
+                .isEqualTo("《示例指南》 · 示例学会 · DOI 10.3760/cma.j.cn311282-20221023-00589 · 附表1，PDF第3页");
+        assertThat(KnowledgeText.hasWebAddress("mailto:contact@hospital.example.org.cn")).isTrue();
+    }
+
+    @Test
     void reclassifiesOnlyAnOwnedUnlinkedPdfAndResumesAfterItsGuideTypeIsSaved() throws Exception {
         String remote = "recategorized-guide";
         String title = "collector-seed-" + remote;
@@ -155,6 +169,7 @@ class WorkflowIntegrationTest {
                 .param("title", title).param("sourceUrl", "https://example.org/guide-transport")
                 .with(user("collector").roles("ADMIN")).with(csrf())));
         String material = "/api/materials/" + registered.path("materialId").asText();
+        fixtureAuthority(registered.path("materialId").asText());
         String summary = "本指南描述示例检查的适用范围、患者准备、影像判读和报告要求，并说明检查质量受设备和执行流程影响。受检者特征、既往检查和相关临床资料需要结合原件所述限定条件综合核对。实际操作应依据适用的制度和设备验证流程。";
         postBody(material + "/decision", Map.of("revision", 1, "approved", true, "sourceAbstract", summary));
         var draft = postBody(material + "/drafts", Map.of("typeCode", "8-2", "knowledgeClass", "08", "useAi", false));
@@ -342,6 +357,7 @@ class WorkflowIntegrationTest {
                 .param("sourceUrl", "https://example.org/literature/synthetic")
                 .with(user("collector").roles("ADMIN")).with(csrf())));
         String material = uploaded.path("materialId").asText();
+        fixtureAuthority(uploaded.path("materialId").asText());
         JsonNode before = getBody("/api/materials/" + material).path("material");
         assertThat(before.path("formatCode").asText()).isEqualTo("PDF");
         assertThat(before.path("rawText").isNull()).isTrue();
@@ -391,7 +407,9 @@ class WorkflowIntegrationTest {
         JsonNode approved = compareAndApprove(endpoint, pending.path("revision").asInt(), "CREATE");
         postBody(endpoint + "/sync", Map.of("revision", approved.path("revision").asInt()));
         JsonNode uncertain = await(endpoint, "knowledge", "SYNC_FAILED");
-        assertThat(uncertain.path("syncPhase").asText()).isEqualTo("POSTING");
+        assertThat(uncertain.path("syncPhase").asText()).isEqualTo("CREATE_RECEIVED");
+        assertThat(uncertain.path("remoteId").asText()).isEqualTo(TARGET_ID);
+        assertThat(SAVED_FORM.get()).containsEntry("remark", "").containsEntry("source", "甲市人民医院");
         postBody(endpoint + "/sync", Map.of("revision", uncertain.path("revision").asInt()));
         JsonNode incomplete = await(endpoint, "knowledge", "SYNC_FAILED");
         assertThat(incomplete.path("remoteId").asText()).isEqualTo(TARGET_ID);
@@ -437,6 +455,7 @@ class WorkflowIntegrationTest {
                                 .getBytes(StandardCharsets.UTF_8)))
                 .param("sourceUrl", source).with(user("collector").roles("ADMIN")).with(csrf())));
         String materialId = material.path("materialId").asText();
+        fixtureAuthority(material.path("materialId").asText());
         postBody("/api/materials/" + materialId + "/decision", Map.of("revision", 1, "approved", true,
                 "sourceAbstract", "Updated reviewed abstract"));
         JsonNode draft = postBody("/api/materials/" + materialId + "/drafts", Map.of("typeCode", "31", "knowledgeClass", "17", "useAi", false));
@@ -624,6 +643,7 @@ class WorkflowIntegrationTest {
                 .param("sourceUrl", source).param("title", "PDF version target")
                 .with(user("collector").roles("ADMIN")).with(csrf())));
         String material = uploaded.path("materialId").asText();
+        fixtureAuthority(uploaded.path("materialId").asText());
         postBody("/api/materials/" + material + "/decision", Map.of("revision", 1, "approved", true,
                 "sourceAbstract", "Revised PDF abstract only"));
         JsonNode draft = postBody("/api/materials/" + material + "/drafts", Map.of("typeCode", "31", "knowledgeClass", "17", "useAi", false));
@@ -659,6 +679,7 @@ class WorkflowIntegrationTest {
                         "legacy-title.txt", "text/plain", "Public article content".getBytes(StandardCharsets.UTF_8)))
                 .param("sourceUrl", source).param("title", title).with(user("collector").roles("ADMIN")).with(csrf())));
         String material = uploaded.path("materialId").asText();
+        fixtureAuthority(uploaded.path("materialId").asText());
         postBody("/api/materials/" + material + "/decision", Map.of("revision", 1, "approved", true,
                 "sourceAbstract", "Reviewed journal abstract"));
         var draft = postBody("/api/materials/" + material + "/drafts", Map.of("typeCode", "31", "knowledgeClass", "17", "useAi", false));
@@ -701,6 +722,7 @@ class WorkflowIntegrationTest {
                 "file","synthetic.pdf","application/pdf",pdf())).param("sourceUrl",doi).param("title","External lab evidence")
                 .with(user("collector").roles("ADMIN")).with(csrf())));
         String material = uploaded.path("materialId").asText();
+        fixtureAuthority(uploaded.path("materialId").asText());
         postBody("/api/materials/"+material+"/decision",Map.of("revision",1,"approved",true,"sourceAbstract","Reviewed lab abstract"));
         var draft = postBody("/api/materials/"+material+"/drafts",Map.of("typeCode","8-1","useAi",false));
         String endpoint = "/api/knowledge/"+draft.path("id").asText();
@@ -853,12 +875,18 @@ class WorkflowIntegrationTest {
                 .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isConflict());
     }
 
+    private void fixtureAuthority(String materialId) {
+        store.db().sql("UPDATE mc_material SET source_name=:source WHERE id=:id")
+                .param("source", "甲市人民医院").param("id", materialId).update();
+    }
+
     private String createThroughCollector(String remoteId, String type, String knowledgeClass) throws Exception {
         String title = "collector-seed-" + remoteId;
         var m = body(mvc.perform(multipart("/api/materials/upload").file(new MockMultipartFile("file", "origin.txt",
                         "text/plain", title.getBytes(StandardCharsets.UTF_8))).param("sourceUrl", "https://example.org/seed/" + remoteId)
                 .param("title", title).with(user("collector").roles("ADMIN")).with(csrf())));
         String material = "/api/materials/" + m.path("materialId").asText();
+        fixtureAuthority(m.path("materialId").asText());
         postBody(material + "/decision", Map.of("revision", 1, "approved", true, "sourceAbstract", "Initial abstract"));
         var draft = postBody(material + "/drafts", Map.of("typeCode", type, "knowledgeClass", knowledgeClass, "useAi", false));
         String endpoint = "/api/knowledge/" + draft.path("id").asText();
@@ -875,6 +903,30 @@ class WorkflowIntegrationTest {
         assertThat(await(endpoint, "knowledge", "SYNCED").path("remoteId").asText()).isEqualTo(remoteId);
         assertThat(getBody(endpoint).path("canRevise").asBoolean()).isTrue();
         return draft.path("id").asText();
+    }
+
+    @Test
+    void doesNotAdoptAnUnconfirmedBusinessIdFromAnIdenticalTitle() throws Exception {
+        String target = "uncertain-create-without-a-remote-id";
+        var upload = body(mvc.perform(multipart("/api/materials/upload").file(new MockMultipartFile("file", "receipt.txt",
+                        "text/plain", "Reviewed source fixture".getBytes(StandardCharsets.UTF_8)))
+                .param("title", "collector-seed-" + target).with(user("collector").roles("ADMIN")).with(csrf())));
+        String mid = upload.path("materialId").asText();
+        fixtureAuthority(mid);
+        postBody("/api/materials/" + mid + "/decision", Map.of("revision", 1, "approved", true, "sourceAbstract", "Reviewed abstract"));
+        var draft = postBody("/api/materials/" + mid + "/drafts", Map.of("typeCode", "31", "knowledgeClass", "17", "useAi", false));
+        String endpoint = "/api/knowledge/" + draft.path("id").asText();
+        var pending = postBody(endpoint + "/submit", Map.of("revision", draft.path("revision").asInt()));
+        var approved = compareAndApprove(endpoint, pending.path("revision").asInt(), "CREATE");
+        INTERRUPT_CREATE_RESPONSE.set(target);
+        postBody(endpoint + "/sync", Map.of("revision", approved.path("revision").asInt()));
+        var uncertain = await(endpoint, "knowledge", "SYNC_FAILED");
+        assertThat(uncertain.path("syncPhase").asText()).isEqualTo("POSTING");
+        assertThat(uncertain.path("remoteId").isNull()).isTrue();
+        assertThat(BUSINESS_RECORDS.get(target)).containsEntry("remark", "");
+        expectConflict(endpoint + "/sync-reset", Map.of("revision", uncertain.path("revision").asInt(), "note", "核对保存日志"));
+        assertThat(store.db().sql("SELECT COUNT(*) FROM mc_sync_origin WHERE remote_id=:id").param("id", target)
+                .query(Integer.class).single()).isZero();
     }
 
     private JsonNode approve(String endpoint, JsonNode review) throws Exception {
@@ -1218,7 +1270,8 @@ class WorkflowIntegrationTest {
                 "text/plain","Clinical text".getBytes(StandardCharsets.UTF_8))).param("title","示例项目")
                 .param("sourceUrl",sourceUrl).param("sourceName","医院甲").with(user("collector").roles("ADMIN")).with(csrf())));
         String material = "/api/materials/"+upload.path("materialId").asText();
-        String citation = "补充出处：医院乙《实验室资料》 https://example.org/original";
+        fixtureAuthority(upload.path("materialId").asText());
+        String citation = "补充出处：乙市人民医院《实验室资料》 https://example.org/original";
         postBody(material+"/decision", Map.of("revision",1,"approved",true,"sourceAbstract","医院甲《示例项目》记载，限指定方法。\n\n"+citation));
         var draft = postBody(material+"/drafts",Map.of("typeCode","8-1","knowledgeClass","08","useAi",false));
         assertThat(draft.path("summary").asText()).isEqualTo("限指定方法。");
@@ -1234,7 +1287,7 @@ class WorkflowIntegrationTest {
         var k = store.knowledge(draft.path("id").asText());
         var cdssContent = json.readTree(business.createForm(k,store.material(k.materialId()),workflow.schema(k)).get("content")).path("content");
         String businessCitation = cdssContent.path("laiyuan").asText();
-        assertThat(businessCitation).contains("《示例项目》", "医院乙").doesNotContain(sourceUrl, "example.org");
+        assertThat(businessCitation).contains("《示例项目》", "乙市人民医院").doesNotContain(sourceUrl, "example.org");
         assertThat(businessCitation.split("示例项目", -1)).hasSize(2);
         assertThat(cdssContent.path("summary").asText()).contains("本检验").doesNotContain("医院","https://","example.org");
         assertThat(getBody("/api/materials?query=示例项目&parseState=COMPLETED").path("rows").get(0).path("generatedTypes").toString()).contains("8-1");
@@ -1322,6 +1375,73 @@ class WorkflowIntegrationTest {
     }
 
     @Test
+    void findsSelectedTargetsBeyondTheFirstFortyPdfPages() throws Exception {
+        try (var document=new PDDocument(); var out=new ByteArrayOutputStream()) {
+            for (int i=0;i<41;i++) document.addPage(new PDPage());
+            try (var text=new PDPageContentStream(document,document.getPage(40))) {
+                text.beginText(); text.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA),12);
+                text.newLineAtOffset(32,710); text.showText("Target project appears only on the last page."); text.endText();
+            }
+            document.save(out);
+            var reader=new DocumentReader();
+            assertThat(reader.pdfForAnalysis(out.toByteArray())).doesNotContain("Target project");
+            assertThat(reader.pdfForAnalysis(out.toByteArray(),"Target project")).contains("only on the last page");
+        }
+    }
+
+    @Test
+    void separatesParseTargetsAndRequiresVerbatimEvidenceForTargetedAnalysis() throws Exception {
+        String evidence = "该资料覆盖两个不同的检验项目。";
+        var file = new MockMultipartFile("file","target.txt","text/plain",evidence.getBytes(StandardCharsets.UTF_8));
+        var upload = body(mvc.perform(multipart("/api/materials/upload").file(file).param("title","多目标核对测试")
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String material = "/api/materials/"+upload.path("materialId").asText();
+        postBody(material+"/decision",Map.of("revision",1,"approved",true));
+        var plan = new java.util.HashMap<String,Object>(Map.of("typeCode","8-1","knowledgeClass","08","useAi",false,
+                "requestId",java.util.UUID.randomUUID().toString(),"reuseExisting",true,"target",Map.of("relation","itemIds","value","lab-A")));
+        var a = postBody(material+"/drafts",plan);
+        assertThat(a.path("title").asText()).isEqualTo("项目 A");
+        assertThat(a.path("summary").asText("")).isEmpty();
+        assertThat(a.path("relations").path("itemIds").get(0).asText()).isEqualTo("lab-A");
+        plan.put("target",Map.of("relation","itemIds","value","lab-B"));
+        expectConflict(material+"/drafts",plan);
+        plan.put("requestId",java.util.UUID.randomUUID().toString());
+        plan.put("useAi",true);
+        var b = postBody(material+"/drafts",plan);
+        assertThat(MODEL_REQUEST.get()).contains("targetName","项目 B");
+        assertThat(b.path("id")).isNotEqualTo(a.path("id"));
+        plan.put("requestId",java.util.UUID.randomUUID().toString());
+        assertThat(postBody(material+"/drafts",plan).path("id")).isEqualTo(b.path("id"));
+        assertThat(getBody("/api/knowledge/"+b.path("id").asText()).path("events").findValuesAsText("note")).contains(evidence);
+        assertThat(getBody("/api/materials/choices?query=多目标核对测试").path("rows").get(0).size()).isEqualTo(2);
+        plan.put("target",Map.of("relation","itemIds","value","inactive"));
+        mvc.perform(post(material+"/drafts").contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(plan))
+                .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isBadRequest());
+        plan.put("target",Map.of("relation","itemIds","value","lab-C"));
+        mvc.perform(post(material+"/drafts").contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(plan))
+                .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isBadRequest());
+        assertThat(getBody(material).path("knowledge").path("total").asInt()).isEqualTo(2);
+    }
+
+    @Test
+    void locatesTheCurrentResultAcrossSiblingPagesWithoutMixingOriginals() throws Exception {
+        var upload=body(mvc.perform(multipart("/api/materials/upload").file(new MockMultipartFile("file","pages.txt",
+                "text/plain","Stable sibling ordering".getBytes(StandardCharsets.UTF_8)))
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String material="/api/materials/"+upload.path("materialId").asText();
+        postBody(material+"/decision",Map.of("revision",1,"approved",true));
+        String oldest=postBody(material+"/drafts",Map.of("typeCode","8-1","knowledgeClass","08")).path("id").asText();
+        store.db().sql("UPDATE mc_knowledge SET created_at=1 WHERE id=:id").param("id",oldest).update();
+        for (int i=0;i<20;i++) postBody(material+"/drafts",Map.of("typeCode","8-1","knowledgeClass","08"));
+        var source="/api/knowledge/"+oldest+"/siblings";
+        var last=getBody(source);
+        assertThat(last.path("total").asInt()).isEqualTo(21);
+        assertThat(last.path("page").asInt()).isEqualTo(2);
+        assertThat(last.path("rows").get(0).path("id").asText()).isEqualTo(oldest);
+        assertThat(getBody(source+"?page=1").path("rows").findValuesAsText("id")).hasSize(20).doesNotContain(oldest);
+    }
+
+    @Test
     void persistsParseResultsAndReusesTheSelectedTemplateAcrossSessions() throws Exception {
         var upload = body(mvc.perform(multipart("/api/materials/upload").file(new MockMultipartFile("file","parse.txt",
                 "text/plain","Reusable original".getBytes(StandardCharsets.UTF_8))).param("title","模板复用测试")
@@ -1402,6 +1522,7 @@ class WorkflowIntegrationTest {
                 "original.txt","text/plain","Fictional guide".getBytes(StandardCharsets.UTF_8))).param("title",title)
                 .with(user("collector").roles("ADMIN")).with(csrf())));
         String material = "/api/materials/"+uploaded.path("materialId").asText();
+        fixtureAuthority(uploaded.path("materialId").asText());
         postBody(material+"/decision",Map.of("revision",1,"approved",true,"sourceAbstract","示例摘要。"));
         var draft = postBody(material+"/drafts",Map.of("typeCode","31","knowledgeClass","17","useAi",false));
         String path = "/api/knowledge/"+draft.path("id").asText();
@@ -1551,6 +1672,11 @@ class WorkflowIntegrationTest {
                                 List.of(Map.of("id","fixture-icd","name","Test condition","code","T01","source","国家临床版2.0","validFlag",1)));
                         case "/api/knowledge-dict/icd10/find-by-id" -> ok("fixture-icd".equals(form(request).get("id"))?
                                 Map.of("id","fixture-icd","name","Test condition","code","T01","source","国家临床版2.0","validFlag",1):Map.of());
+                        case "/api/knowledge-dict/lab/find-labItem-by-id" -> {
+                            String id = form(request).get("id");
+                            yield ok(List.of("lab-A","lab-B","lab-C").contains(id)
+                                    ? Map.of("id",id,"name","项目 "+id.substring(4),"code",id,"validFlag",1) : Map.of());
+                        }
                         case "/v1/chat/completions" -> {
                             MODEL_REQUEST.set(new String(request, StandardCharsets.UTF_8));
                             if (EMPTY_ANALYSIS.compareAndSet(1,0)) {
@@ -1561,8 +1687,9 @@ class WorkflowIntegrationTest {
                                         Map.of("content", "{\"findings\":[\"核对原文所述研究对象和限定条件\"]}"))));
                             }
                             if (MODEL_REQUEST.get().contains("sourceScope")) {
+                                int evidence = MODEL_REQUEST.get().contains("项目 B") ? 1 : 999;
                                 String content = "{\"title\":\"Synthetic manual\",\"sourceScope\":\"" + MODEL_MANUAL_SCOPE.get()
-                                        + "\",\"summary\":\"本示例检验用于临床评估，结果应结合原件所述适用对象、方法和限制综合解释。具体参数应按多机构依据及本院验证流程判读。\","
+                                        + "\",\"targetSupported\":true,\"evidenceId\":" + evidence + ",\"summary\":\"本示例检验用于临床评估，结果应结合原件所述适用对象、方法和限制综合解释。具体参数应按多机构依据及本院验证流程判读。\","
                                         + "\"fields\":{\"sampleGather\":\"血清标本\",\"clinicalMean\":\"结果用于辅助临床评估，不能脱离病史和其他检查单独解释。\"}}";
                                 yield Map.of("choices", List.of(Map.of("finish_reason", "stop", "message", Map.of("content", content))));
                             }
@@ -1592,17 +1719,29 @@ class WorkflowIntegrationTest {
                                 String createdId = fields.get("name").substring("collector-seed-".length());
                                 var created = new ConcurrentHashMap<>(fields);
                                 created.put("id", createdId);
+                                created.put("isStart", "0");
+                                created.put("releaseStatus", "0");
+                                created.put("lockStatus", "0");
                                 BUSINESS_RECORDS.put(createdId, created);
+                                if (createdId.equals(INTERRUPT_CREATE_RESPONSE.get())) {
+                                    INTERRUPT_CREATE_RESPONSE.set(null);
+                                    code = 502;
+                                    yield Map.of("message", "Create response interrupted without a returned ID");
+                                }
                                 yield ok(created);
                             }
                             CREATES.incrementAndGet();
                             SAVED_FORM.set(fields);
-                            code = 502;
-                            yield Map.of("message", "Response interrupted after commit");
+                            INTERRUPT_FIRST_CREATE_READ.set(1);
+                            yield ok(saved());
                         }
                         case "/api/knowledge/query" -> queryBusiness(form(request));
                         case "/api/knowledge/find-by-id" -> {
                             String id = form(request).get("id");
+                            if (TARGET_ID.equals(id) && INTERRUPT_FIRST_CREATE_READ.getAndSet(0) > 0) {
+                                code = 502;
+                                yield Map.of("message", "Create ID returned before the readback was interrupted");
+                            }
                             if(LIBRARY_ARTICLE.equals(id)) yield ok(Map.of("id",id,"type","31","knowledgeClass","170103",
                                     "validFlag",1,"name","Native journal","content",Map.of("content",Map.of("abstract","Source abstract"))));
                             var found = TARGET_ID.equals(id) ? saved() : BUSINESS_RECORDS.get(id);

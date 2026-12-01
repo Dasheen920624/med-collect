@@ -42,7 +42,8 @@ class BusinessKnowledge {
                     List<Difference> differences, List<String> qualityIssues) {}
     record Plan(Operation operation, String doi, Candidate target, List<Candidate> candidates,
                 List<Difference> differences, ObjectNode before, String baseline,
-                Map<String, String> form, boolean uploadPdf, List<Candidate> related, boolean similarityChecked) {
+                Map<String, String> form, boolean uploadPdf, List<Candidate> related, boolean similarityChecked,
+                boolean metadataCorrection) {
         Plan {
             related = related == null ? List.of() : List.copyOf(related);
         }
@@ -50,6 +51,12 @@ class BusinessKnowledge {
         Plan(Operation operation, String doi, Candidate target, List<Candidate> candidates,
              List<Difference> differences, ObjectNode before, String baseline, Map<String,String> form, boolean uploadPdf) {
             this(operation, doi, target, candidates, differences, before, baseline, form, uploadPdf, List.of(), false);
+        }
+
+        Plan(Operation operation, String doi, Candidate target, List<Candidate> candidates,
+             List<Difference> differences, ObjectNode before, String baseline, Map<String,String> form, boolean uploadPdf,
+             List<Candidate> related, boolean similarityChecked) {
+            this(operation, doi, target, candidates, differences, before, baseline, form, uploadPdf, related, similarityChecked, false);
         }
 
         boolean guideReclassification() {
@@ -64,7 +71,6 @@ class BusinessKnowledge {
 
     private static final Pattern DOI = Pattern.compile("(?i)\\b10\\.[0-9]{4,9}/[-._;()/:a-z0-9]+");
     private static final Pattern HAN_PHRASE = Pattern.compile("\\p{IsHan}{8,}");
-    private static final Pattern UPDATE_MARKER = Pattern.compile("\\s*\\[MC-UPDATE:[a-f0-9-]{36}\\]");
     private static final List<String> BUSINESS_FIELDS = List.of("id", "name", "type", "childType", "knowledgeClass",
             "version", "source", "remark", "modifyTime", "lockStatus", "validFlag", "isStart",
             "submitStatus", "auditStatus", "releaseStatus", "content", "doi");
@@ -162,6 +168,60 @@ class BusinessKnowledge {
         return compare(draft, material, schema, doiOf(draft, material), target, List.of(target), before, RevisionMode.REPLACE_CONTENT);
     }
 
+    Plan metadataPlan(Knowledge draft) {
+        var schema = workflow.schema(draft);
+        String remote = draft.updateTargetId();
+        origins.requireOwned(remote);
+        var before = snapshot(remote, schema.category());
+        if (!targetCategory(before, draft, schema.category()) || !metadataEditable(before)) {
+            throw conflict("仅可清理采集系统首建、已分类、停用且未发布的业务知识出处和备注");
+        }
+        ObjectNode document = layout(before);
+        if (document == null) throw conflict("业务正文格式无法识别，请在原文复核中处理");
+        var content = document.withObjectProperty("content");
+        String source = before.path("source").asText("");
+        String remark = before.path("remark").asText("");
+        JsonNode previousCitation = content.path(KnowledgeText.SOURCE);
+        String citation = display(previousCitation);
+        String revisedSource = KnowledgeText.authority(source) ? source : "";
+        String revisedCitation = revisedSource.isBlank() ? "" : KnowledgeText.cleanCitation(citation);
+        String revisedRemark = KnowledgeText.cleanRemark(remark);
+        var changes = new ArrayList<Difference>();
+        add(changes, "来源机构", source, revisedSource);
+        add(changes, "资料出处", citation, revisedCitation);
+        add(changes, "业务备注", remark, revisedRemark);
+        if (changes.isEmpty()) throw conflict("业务出处及备注已符合清理规则");
+        if (!citation.equals(revisedCitation)) {
+            if (revisedCitation.isBlank()) content.remove(KnowledgeText.SOURCE);
+            else if (previousCitation instanceof ObjectNode wrapped && wrapped.path("content").isTextual()) {
+                wrapped.put("content", "<p>" + org.springframework.web.util.HtmlUtils.htmlEscape(revisedCitation) + "</p>");
+            } else {
+                content.put(KnowledgeText.SOURCE, "<p>" + org.springframework.web.util.HtmlUtils.htmlEscape(revisedCitation) + "</p>");
+            }
+        }
+        var form = attachmentReferenceForm(before, schema.category(), document.toString());
+        form.put("source", revisedSource);
+        form.put("remark", revisedRemark);
+        var target = candidate(before, "已关联业务主键");
+        return new Plan(Operation.UPDATE, remoteDoi(before), target, List.of(target), List.copyOf(changes), before,
+                fingerprint(before), Map.copyOf(form), false, List.of(), false, true);
+    }
+
+    static boolean metadataEditable(JsonNode row) {
+        return row.path("validFlag").asInt() == 1 && row.path("isStart").asInt(-1) == 0
+                && row.path("releaseStatus").asInt(-1) == 0 && row.path("lockStatus").asInt(-1) == 0;
+    }
+
+    boolean metadataNeedsCorrection(JsonNode row) {
+        String source = row.path("source").asText("");
+        String remark = row.path("remark").asText("");
+        ObjectNode body = layout(row);
+        if (body == null) return false;
+        String citation = display(body.path("content").path(KnowledgeText.SOURCE));
+        return !remark.equals(KnowledgeText.cleanRemark(remark))
+                || (!source.isBlank() && !KnowledgeText.authority(source)) || !citation.equals(KnowledgeText.cleanCitation(citation));
+    }
+
     boolean eligibleGuideOrigin(JsonNode item) {
         return "8".equals(item.path("type").asText()) && "8-2".equals(item.path("childType").asText())
                 && "08".equals(item.path("knowledgeClass").asText()) && item.path("validFlag").asInt() == 1
@@ -203,6 +263,26 @@ class BusinessKnowledge {
         var current = related(draft, material, category, doi).stream().collect(java.util.stream.Collectors.toSet());
         if (!current.equals(new java.util.HashSet<>(approved.related()))) {
             throw new ReviewChanged("4.23 的相似资料发生变化，请重新核对并选择是否同步");
+        }
+    }
+
+    boolean hasCreateMatch(Knowledge draft, Material material) {
+        var category = workflow.schema(draft).category();
+        return !candidates(draft, material, category, doiOf(draft, material)).isEmpty();
+    }
+
+    void requirePublishableForm(Map<String, String> form, Material material) {
+        if (!KnowledgeText.authority(form.get("source"))) {
+            throw bad("请核对权威出处。可在资料出处填写已核验的机构、题名及 DOI 或原文网址");
+        }
+        var body = parseLayout(form.get("content"));
+        boolean containsProcessOrCompany = KnowledgeText.commercial(form.get("name")) || KnowledgeText.collectorNote(form.get("name"))
+                || (body != null && body.path("content").valueStream().map(this::display)
+                        .anyMatch(s -> KnowledgeText.commercial(s) || KnowledgeText.collectorNote(s)));
+        if (containsProcessOrCompany) throw bad("业务知识的标题、正文和出处请使用通用表述，移除公司名与采集过程文字");
+        if (material.pdf() && (KnowledgeText.commercial(KnowledgeText.sourceLabel(material))
+                || KnowledgeText.commercial(material.title()) || KnowledgeText.commercial(store.displayFileName(material)))) {
+            throw bad("公司发布的 PDF 留存在采集端，请使用权威机构发布的 PDF 原件同步");
         }
     }
 
@@ -463,15 +543,19 @@ class BusinessKnowledge {
                          Candidate target, List<Candidate> candidates, ObjectNode original, RevisionMode mode) {
         boolean guideChange = mode == RevisionMode.RECLASSIFY_GUIDE;
         boolean replaceContent = mode != RevisionMode.STANDARD;
-        ObjectNode incoming = templates.cdssContent(schema, material, draft.summary(), workflow.fields(draft));
+        var draftFields = workflow.fields(draft);
+        ObjectNode incoming = templates.cdssContent(schema, material, draft.summary(), draftFields);
         ObjectNode oldLayout = layout(original);
         ObjectNode merged = oldLayout == null || replaceContent ? incoming.deepCopy() : oldLayout.deepCopy();
         var changes = new ArrayList<Difference>();
         if (guideChange) {
             changes.add(new Difference("业务类别", "检验检查说明书 › 检查知识 / 08", "临床指南知识 / " + draft.knowledgeClass()));
         }
-        String sourceLabel = KnowledgeText.sourceLabel(material);
+        String sourceLabel = KnowledgeText.businessSource(material, draftFields.get(KnowledgeText.SOURCE));
         add(changes, "来源机构", original.path("source").asText(""), sourceLabel);
+        String remark = original.path("remark").asText("");
+        String savedRemark = KnowledgeText.cleanRemark(remark);
+        if (target.collectorCreated()) add(changes, "业务备注", remark, savedRemark);
         String savedTitle = MANUAL_TARGET.equals(target.basis()) || ALIAS_TARGET.equals(target.basis())
                 ? original.path("name").asText() : draft.title();
         add(changes, "标题", original.path("name").asText(), savedTitle);
@@ -553,7 +637,7 @@ class BusinessKnowledge {
         form.put("type", schema.category().type());
         form.put("content", content);
         form.put("source", sourceLabel);
-        form.put("remark", updateRemark(original.path("remark").asText(""), draft.id(), doi));
+        form.put("remark", savedRemark);
         putRelations(form, relationChanges);
         if (guideChange) {
             form.put("knowledgeClass", draft.knowledgeClass());
@@ -602,10 +686,13 @@ class BusinessKnowledge {
                 && inScope(item, draft, category);
     }
 
-    boolean matchesUpdate(Plan plan, ObjectNode current, String draftId, boolean ignoreReferences) {
+    boolean matchesUpdate(Plan plan, ObjectNode current, boolean ignoreReferences) {
         if (!plan.form().get("name").equals(current.path("name").asText())
-                || !current.path("remark").asText().contains(updateMarker(draftId))) return false;
+                || !KnowledgeText.cleanRemark(plan.form().get("remark")).equals(current.path("remark").asText(""))) return false;
         if (!plan.form().getOrDefault("source", current.path("source").asText("")).equals(current.path("source").asText(""))) return false;
+        if (plan.metadataCorrection()) {
+            return sameMetadataUpdate(plan, current);
+        }
         for (String key : List.of("type", "childType", "knowledgeClass", "version", "validFlag", "lockStatus")) {
             String expected = plan.before().path(key).asText("");
             if (plan.guideReclassification()) expected = plan.form().getOrDefault(key, expected);
@@ -635,6 +722,20 @@ class BusinessKnowledge {
         return true;
     }
 
+    private boolean sameMetadataUpdate(Plan plan, ObjectNode current) {
+        List<String> changedFields = List.of("content", "source", "remark", "modifyTime");
+        for (var field : plan.before().properties()) {
+            if (!changedFields.contains(field.getKey()) && !field.getValue().equals(current.path(field.getKey()))) return false;
+        }
+        ObjectNode desired = parseLayout(plan.form().get("content"));
+        ObjectNode actual = layout(current);
+        if (desired == null || actual == null) return false;
+        var expectedCitation = desired.withObjectProperty("content").remove(KnowledgeText.SOURCE);
+        var actualCitation = actual.withObjectProperty("content").remove(KnowledgeText.SOURCE);
+        return desired.equals(actual) && sameValue(KnowledgeText.SOURCE, expectedCitation == null
+                ? json.missingNode() : expectedCitation, actualCitation == null ? json.missingNode() : actualCitation);
+    }
+
     private List<String> reviewedRelation(Plan plan, String key) {
         if (plan.form().containsKey(key)) return List.of(plan.form().get(key));
         var supplied = plan.form().entrySet().stream().filter(e -> e.getKey().startsWith(key + "["))
@@ -645,6 +746,7 @@ class BusinessKnowledge {
     // The native save operation rebuilds type-specific dictionary links even when the caller only changes content.
     Map<String,String> updateForm(Plan plan, KnowledgeTemplates.Category category, String content) {
         var payload = new LinkedHashMap<>(plan.form());
+        payload.put("remark", KnowledgeText.cleanRemark(payload.get("remark")));
         if (category.childType() != null) payload.put("childType", category.childType());
         String classCode = payload.getOrDefault("knowledgeClass", plan.before().path("knowledgeClass").asText(""));
         if (!classCode.isBlank()) payload.put("knowledgeClass", classCode);
@@ -703,10 +805,12 @@ class BusinessKnowledge {
         var actualLayout = layout(actual);
         JsonNode current = actualLayout == null ? json.getNodeFactory().missingNode() : actualLayout.path("content");
         String source = actual.path("source").asText("");
-        String expectedSource = baseline == null ? KnowledgeText.sourceLabel(material) : baseline.path("source").asText("");
+        String expectedSource = baseline == null ? KnowledgeText.businessSource(material, workflow.fields(draft).get(KnowledgeText.SOURCE))
+                : baseline.path("source").asText("");
         var differences = new ArrayList<Difference>();
         add(differences, "来源机构", source, expectedSource);
         int beforeFields = differences.size();
+        if (baseline != null) add(differences, "业务备注", actual.path("remark").asText(""), baseline.path("remark").asText(""));
         if (actualLayout == null && !actual.path("content").asText("").isBlank()) {
             differences.add(new Difference("业务正文格式", "旧版正文", "业务模板"));
         }
@@ -759,8 +863,12 @@ class BusinessKnowledge {
             }
         });
         var issues = new ArrayList<>(workflow.manualQualityIssues(draft.typeCode(), material, summary, fields));
-        if (source.isBlank()) issues.add("业务来源机构为空");
+        if (source.isBlank()) issues.add("业务出处缺少已核验的权威依据");
         if (KnowledgeText.hasWebAddress(source)) issues.add("业务来源机构含网址");
+        if (KnowledgeText.commercial(source) || values.valueStream().map(this::display).anyMatch(KnowledgeText::commercial)) {
+            issues.add("业务来源或正文含公司名称，请核对通用表述与权威出处");
+        }
+        if (KnowledgeText.collectorNote(actual.path("remark").asText(""))) issues.add("业务备注含采集过程信息");
         var urlFields = new ArrayList<String>();
         values.fields().forEachRemaining(entry -> {
             var value = entry.getValue();
@@ -786,17 +894,22 @@ class BusinessKnowledge {
                 .findFirst().orElse(REFERENCES.equals(key) ? "参考文献与原件" : "abstract".equals(key) ? "摘要" : key);
     }
 
-    void verifyCreated(Knowledge draft, Material material, ObjectNode actual, boolean checkAttachment) {
+    void verifyCreated(Knowledge draft, Material material, ObjectNode actual, boolean checkAttachment, boolean legacy) {
         var schema = workflow.schema(draft);
         var desired = templates.cdssContent(schema,material,draft.summary(),workflow.fields(draft)).path("content");
         var body = layout(actual);
         var result = receipt(draft, material, actual, null);
-        if (!actual.path("remark").asText().contains(marker(draft.id())) || !result.categoryMatches()
+        String currentRemark = actual.path("remark").asText("");
+        boolean formVerified = legacy ? currentRemark.contains(marker(draft.id()))
+                : currentRemark.isBlank() && KnowledgeText.businessSource(material, workflow.fields(draft).get(KnowledgeText.SOURCE))
+                        .equals(actual.path("source").asText(""));
+        if (!formVerified || !result.categoryMatches()
                 || !result.titleMatches() || !result.summaryMatches() || (checkAttachment && Boolean.FALSE.equals(result.pdfMatches()))
                 || !trim(draft.knowledgeClass()).equals(actual.path("knowledgeClass").asText("")) || body == null) {
             throw new CdssClient.RemoteFailure("4.23 新增回读的标题、类别、摘要或 PDF 与审核稿不一致");
         }
         for (var field : desired.properties()) {
+            if (legacy && List.of(KnowledgeText.SOURCE, "organ").contains(field.getKey())) continue;
             if (!sameValue(field.getKey(),field.getValue(),body.path("content").path(field.getKey()))) {
                 throw new CdssClient.RemoteFailure("4.23 未保存审核字段 " + field.getKey());
             }
@@ -921,9 +1034,8 @@ class BusinessKnowledge {
         form.put("type", category.type());
         if (category.childType() != null) form.put("childType", category.childType());
         if (!trim(draft.knowledgeClass()).isBlank()) form.put("knowledgeClass", draft.knowledgeClass());
-        form.put("source", KnowledgeText.sourceLabel(material));
-        String doi = doiOf(draft, material);
-        form.put("remark", "来源于知识自动采集 " + marker(draft.id()) + (doi.isBlank() ? "" : " DOI:" + doi));
+        form.put("source", KnowledgeText.businessSource(material, workflow.fields(draft).get(KnowledgeText.SOURCE)));
+        form.put("remark", "");
         form.put("validFlag", "1");
         form.put("content", templates.cdssContent(schema, material, draft.summary(), workflow.fields(draft)).toString());
         putRelations(form, workflow.relations(draft));
@@ -986,13 +1098,6 @@ class BusinessKnowledge {
 
     static String fingerprint(ObjectNode snapshot) { return sha(snapshot.toString()); }
     static String marker(String id) { return "[MC:" + id + "]"; }
-    static String updateMarker(String id) { return "[MC-UPDATE:" + id + "]"; }
-
-    private String updateRemark(String remark, String id, String doi) {
-        String preserved = UPDATE_MARKER.matcher(remark).replaceAll("").stripTrailing();
-        if (!doi.isBlank() && firstDoi(preserved).isBlank()) preserved += " DOI:" + doi;
-        return (preserved.strip() + " " + updateMarker(id)).strip();
-    }
 
     private boolean isPdf(JsonNode node) {
         return node.path("path").asText().toLowerCase(Locale.ROOT).endsWith(".pdf")

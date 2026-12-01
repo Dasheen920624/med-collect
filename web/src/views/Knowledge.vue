@@ -1,7 +1,7 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ExternalLink, FileText, Search, Send, Sparkles, Trash2 } from '@lucide/vue'
-import { api, list, send } from '../api'
+import { api, categoryOptions, list, send } from '../api'
 import { date, knowledgeStates, relations } from '../labels'
 import Drawer from '../components/Drawer.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -16,9 +16,38 @@ import Events from '../components/Events.vue'
 import KnowledgeDifferences from '../components/KnowledgeDifferences.vue'
 import Pagination from '../components/Pagination.vue'
 import StateBadge from '../components/StateBadge.vue'
+import PageHeader from '../components/PageHeader.vue'
+import ProcessingMode from '../components/ProcessingMode.vue'
 
-const props = defineProps({ session: Object, detail: String, subjectId: String, directory: Array })
-const emit = defineEmits(['navigate', 'notice'])
+const props = defineProps({ session: Object, detail: String, subjectId: String, directory: Array, materialData:Object,
+  initialFlow:{type:String,default:'single'}, startReview:Boolean, backLabel:{type:String,default:'返回审核列表'} })
+const emit = defineEmits(['navigate', 'notice','close','reparse','flow','changed'])
+const flow = ref(props.initialFlow)
+const resultsView = ref(!!props.materialData && !props.startReview)
+const expanded = ref(false)
+const showResultRelations=ref(false)
+const bodyPane = ref(null), metadata = ref(null)
+const sourceWidth=ref(48)
+function setWidth(value) { sourceWidth.value=Math.max(30,Math.min(70,value)) }
+function resizePanes(event) {
+  const handle=event.currentTarget
+  if (event.type==='pointerdown') handle.setPointerCapture(event.pointerId)
+  if (!handle.hasPointerCapture(event.pointerId)) return
+  const bounds=handle.parentElement.getBoundingClientRect()
+  setWidth(Math.round(100*(event.clientX-bounds.left)/bounds.width))
+}
+function chooseFlow(value) { flow.value=value; emit('flow',value) }
+function step(key) {
+  if (key==='original') { reading.value='source'; return }
+  resultsView.value=key==='results'
+  reading.value='split'
+}
+function scrollSection(event) {
+  const target=bodyPane.value?.querySelector('[data-chapter="'+event.target.value+'"]')
+  if (target?.tagName==='DETAILS') target.open=true
+  target?.scrollIntoView({block:'start'})
+  event.target.value=''
+}
 const table = ref({ rows: [], total: 0, page: 1, size: 10 })
 const freshFilters = () => ({ query: '', status: '', human: '', sync: '', materialId: '', submission:'', publication:'',
   classificationId:'', typeCode:'', knowledgeClass:'' })
@@ -26,7 +55,6 @@ const filters = ref(freshFilters())
 const pageSize = ref(10)
 const materialChoices = ref([])
 const materialQuery = ref('')
-const choicesTotal = ref(0)
 const content = ref(null)
 const reading = ref('split')
 const comparisonHeading = ref(null)
@@ -61,27 +89,33 @@ async function locateEvidence(query=evidenceQuery.value) {
   } catch(e) { if(seq===evidenceRequest) evidenceMessage.value=e.message }
 }
 const siblings = ref(null)
-const siblingPage = ref(1)
+const switchBusy = ref(false)
+let detailRequest = 0
+const siblingIndex = computed(()=>siblings.value?.rows.findIndex(r=>r.id===draft.value?.id) ?? -1)
+const position = computed(()=>siblingIndex.value<0 ? 0 : (siblings.value.page-1)*siblings.value.size+siblingIndex.value+1)
+async function adjacent(offset) {
+  if (!position.value || switchBusy.value) return
+  const target = position.value+offset
+  if (target<1 || target>siblings.value.total) return
+  const page = Math.ceil(target/siblings.value.size)
+  switchBusy.value=true
+  try {
+    const items = page===siblings.value.page ? siblings.value : await list('/knowledge/'+draft.value.id+'/siblings',{page})
+    const row=items.rows[(target-1)%items.size]
+    if (row) await openDraft(row.id,items)
+  } catch(e) { panelIssue.value=e.message }
+  finally { switchBusy.value=false }
+}
 const classLabel = ref('')
 const classOptions = ref([])
-watch(() => [content.value?.material?.id, siblingPage.value], async ([materialId,page], _, onCleanup) => {
-  let active = true
-  onCleanup(() => { active = false })
-  siblings.value = null
-  if (!materialId) return
-  try {
-    const result = await list('/knowledge',{materialId,page,size:20})
-    if (active) siblings.value = result
-  } catch (e) { if (active) panelIssue.value = e.message }
-})
-watch(() => [content.value?.knowledge?.typeCode,content.value?.knowledge?.knowledgeClass], async ([type,code], _, onCleanup) => {
+watch([() => content.value?.knowledge?.typeCode,() => content.value?.knowledge?.knowledgeClass], async ([type,code], _, onCleanup) => {
   let active = true
   onCleanup(() => { active = false })
   classLabel.value = ''
   classOptions.value = []
   if (!type) return
   try {
-    const options = await api('/categories/'+type+'/classes')
+    const options = await categoryOptions('/categories/'+type+'/classes')
     if (active) { classOptions.value = options; classLabel.value = options.find(c => c.code === code)?.name || '' }
   } catch { /* The stored business code remains visible when the directory is unavailable. */ }
 })
@@ -91,15 +125,20 @@ const outcomeLabels = { ...syncLabels, CREATE:'已新增', UPDATE:'已更新' }
 const humanState = row => row.status in humanLabels ? row.status : 'APPROVED'
 const syncState = row => row.syncPhase === 'SKIPPED' ? 'SKIPPED' : row.deliveredOperation || (row.status === 'APPROVED' ? 'READY' : row.status in syncLabels ? row.status : 'UNSYNCED')
 const latestAdvice = computed(() => content.value?.events?.find(e => e.action === 'AI_REVIEW'))
+const quote = computed(() => content.value?.events?.find(e=>e.action==='PARSE_EVIDENCE')?.note)
 let request = 0
 let choiceRequest = 0
 let choiceTimer
+let choicesLoaded = false, choiceController, listController
 async function loadChoices() {
   const seq = ++choiceRequest
+  choiceController?.abort()
+  choiceController = new AbortController()
   try {
-    const items = await list('/materials', { query: materialQuery.value, size: 50, subjectId: props.subjectId })
-    if (seq === choiceRequest) { materialChoices.value = items.rows; choicesTotal.value = items.total }
-  } catch (e) { if (seq === choiceRequest) issue.value = e.message }
+    const items = await list('/materials/choices', { query: materialQuery.value, size: 50, subjectId: props.subjectId },{signal:choiceController.signal})
+    if (seq===choiceRequest) choicesLoaded = true
+    if (seq === choiceRequest) materialChoices.value = items.rows
+  } catch (e) { if (seq === choiceRequest && e.name!=='AbortError') issue.value = e.message }
 }
 watch(materialQuery, () => { clearTimeout(choiceTimer); choiceTimer = setTimeout(loadChoices,180) })
 const categories = ref({})
@@ -126,7 +165,7 @@ const draft = computed(() => content.value?.knowledge)
 const review = computed(() => content.value?.syncReview)
 const archived = computed(() => !!content.value?.material.archivedAt)
 const pending = computed(() => !archived.value && draft.value?.status === 'PENDING')
-const editable = computed(() => !archived.value && ['DRAFT', 'RETURNED'].includes(draft.value?.status))
+const editable = computed(() => !resultsView.value && !archived.value && ['DRAFT', 'RETURNED'].includes(draft.value?.status))
 const removableDraft = computed(() => props.session.admin && !archived.value && draft.value?.status === 'DRAFT'
   && !draft.value.remoteId && !draft.value.syncPhase && !draft.value.updateTargetId)
 const changedFields = computed(() => editable.value && form.value && (form.value.title !== draft.value.title
@@ -136,6 +175,8 @@ const otherFields = computed(() => draft.value?.schema.fields.filter(field => fi
   && !['laiyuan','references'].includes(field.id)) || [])
 const canSync = computed(() => !archived.value && (['APPROVED', 'SYNC_FAILED'].includes(draft.value?.status)
   || (draft.value?.status === 'SYNCING' && draft.value.syncLease < Date.now())))
+const unconfirmedCreate = computed(() => draft.value?.syncPhase === 'POSTING'
+  && content.value?.events.some(event => event.action === 'SYNC_CREATE_REQUESTED'))
 const canReopen = computed(() => canSync.value && draft.value?.status !== 'SYNCING'
   && !draft.value?.remoteId && !draft.value?.syncPhase)
 const canCompare = computed(() => !archived.value && props.session.cdssConfigured && !draft.value?.remoteId && !draft.value?.syncPhase
@@ -161,20 +202,23 @@ const reviewMessages = {
 }
 
 async function load(page = 1) {
+  if (props.materialData) { emit('changed'); return }
   const seq = ++request
+  listController?.abort()
+  listController = new AbortController()
   loading.value = true
   try {
-    const result = await list('/knowledge', { ...filters.value, subjectId: props.subjectId, page, size: pageSize.value })
+    const result = await list('/knowledge', { ...filters.value, subjectId: props.subjectId, page, size: pageSize.value },{signal:listController.signal})
     if (seq === request) { table.value = result; issue.value = '' }
-  } catch (e) { if (seq === request) issue.value = e.message }
+  } catch (e) { if (seq === request && e.name!=='AbortError') issue.value = e.message }
   finally { if (seq === request) loading.value = false }
 }
 
 function setDraft(data, resetNote) {
-  if (draft.value?.materialId !== data.knowledge.materialId) siblingPage.value = 1
   if (draft.value?.id !== data.knowledge.id) {
     versions.value = null
     versionDetail.value = null
+    showResultRelations.value=false
     reading.value = 'split'
   }
   if (draft.value?.id !== data.knowledge.id || draft.value?.revision !== data.knowledge.revision) {
@@ -197,6 +241,10 @@ watch(() => content.value?.material?.id, async (id, _, onCleanup) => {
   sourceError.value = ''
   ++evidenceRequest; evidenceQuery.value=''; evidenceMessage.value=''; hit.value=null
   if (!id || content.value.material.formatCode === 'PDF') return
+  if (props.materialData?.material.id===id) {
+    sourceText.value=props.materialData.material.rawText || props.materialData.material.sourceAbstract || '此格式请下载原件查看。'
+    return
+  }
   try {
     const data = await api('/materials/' + id)
     if (active) sourceText.value = data.material.rawText || data.material.sourceAbstract || '此格式请下载原件查看。'
@@ -212,11 +260,31 @@ async function preReview() {
   finally { busy.value = false }
 }
 
-async function openDraft(id) {
+function closeDraft() {
+  if (changedFields.value && !window.confirm('放弃尚未保存的修改并返回列表？')) return
+  detailRequest++
+  content.value=null; siblings.value=null; expanded.value=false; resultsView.value=!!props.materialData
+  if (props.materialData) emit('close')
+}
+
+async function openDraft(id, page) {
+  const seq=++detailRequest
   try {
-    setDraft(await api('/knowledge/' + id), true)
+    const data=await api('/knowledge/' + id)
+    if (seq!==detailRequest) return
+    const kept=page || (siblings.value?.rows.some(r=>r.id===id) ? siblings.value : null)
+    siblings.value=kept
+    setDraft(data, true)
+    removeReason.value=''
     panelIssue.value = ''
-  } catch (e) { issue.value = e.message }
+    if (!kept) {
+      const result=await api('/knowledge/'+id+'/siblings')
+      if (seq===detailRequest) siblings.value=result
+    } else {
+      const entry=kept.rows.find(row=>row.id===id)
+      if (entry) Object.assign(entry,{title:data.knowledge.title,status:data.knowledge.status,revision:data.knowledge.revision})
+    }
+  } catch (e) { if (seq===detailRequest) { issue.value = e.message; panelIssue.value=e.message } }
 }
 
 async function compare(targetId, manual = false) {
@@ -323,7 +391,8 @@ async function removeDraft() {
     emit('notice', '未提交草稿已移除，原件已保留')
     content.value = null
     await load(table.value.page)
-    emit('navigate', 'knowledge')
+    if (props.materialData) emit('close')
+    else emit('navigate', 'knowledge')
   } catch (e) { panelIssue.value = e.message }
   finally { busy.value = false }
 }
@@ -374,11 +443,10 @@ async function applyDetail(value) {
   else await load()
 }
 
-onMounted(async () => {
-  try {
-    categories.value = Object.fromEntries((await api('/categories')).map(item => [item.code, item.name]))
-  } catch (e) { issue.value = e.message }
-  await Promise.all([loadChoices(),applyDetail(props.detail)])
+onMounted(() => {
+  categoryOptions().then(items=>{categories.value=Object.fromEntries(items.map(item=>[item.code,item.name]))}).catch(e=>{issue.value=e.message})
+  if (props.materialData) openDraft(props.detail)
+  else applyDetail(props.detail)
   poll = setInterval(async () => {
     const id = draft.value?.id
     if (busy.value || draft.value?.status !== 'SYNCING') return
@@ -389,76 +457,77 @@ onMounted(async () => {
     } catch (e) { panelIssue.value = e.message }
   }, 2400)
 })
-onUnmounted(() => { clearInterval(poll); clearTimeout(choiceTimer) })
-watch(() => props.subjectId, () => { filters.value.materialId = ''; load(); loadChoices() })
+onUnmounted(() => { detailRequest++; clearInterval(poll); clearTimeout(choiceTimer); listController?.abort(); choiceController?.abort() })
+watch(() => props.subjectId, () => { filters.value.materialId=''; materialChoices.value=[]; choiceRequest++; choiceController?.abort(); choicesLoaded=false; if (!props.materialData) load() })
 watch(() => props.detail, applyDetail)
 </script>
 
 <template>
-  <section class="page-head">
-    <h1>知识审核管理</h1>
-  </section>
+  <PageHeader v-if="!materialData" title="知识审核管理" />
   <p v-if="issue" class="message error" role="alert">{{ issue }}</p>
-  <section class="panel">
+  <button v-if="materialData && !draft && issue" class="button secondary" @click="closeDraft">返回列表</button>
+  <section v-if="!materialData" class="panel">
     <form class="filters" @submit.prevent="load()">
       <label class="search"><Search :size="16" /><input v-model.trim="filters.query" maxlength="400" aria-label="搜索知识" placeholder="搜索知识名称或来源原文" /></label>
-      <select v-model="filters.submission" aria-label="提交状态"><option value="">--请选择提交状态--</option>
-        <option value="SUBMITTED">已提交</option><option value="UNSUBMITTED">未提交</option></select>
-      <select v-model="filters.human" aria-label="审核状态"><option value="">--请选择审核状态--</option>
+      <input v-model.trim="materialQuery" type="search" maxlength="400" aria-label="搜索原文选项" placeholder="搜索原文选项" />
+      <select v-model="filters.materialId" aria-label="来源原文" @focus="!choicesLoaded && loadChoices()"><option value="">全部来源原文</option>
+        <option v-if="filters.materialId && !materialChoices.some(m => m.id === filters.materialId)" :value="filters.materialId">当前来源原文</option>
+        <option v-for="m in materialChoices" :key="m.id" :value="m.id">{{ m.title }}</option></select>
+      <select v-model="filters.human" aria-label="人工审核"><option value="">全部人工审核状态</option>
         <option value="REVIEWED">已审核</option><option value="UNREVIEWED">未审核</option>
         <option value="EDITABLE">待整理草稿或退回稿</option>
         <option v-for="(name,key) in humanLabels" :key="key" :value="key">{{ name }}</option></select>
-      <select v-model="filters.publication" aria-label="发布状态"><option value="">--请选择发布状态--</option>
-        <option value="PUBLISHED">已发布</option><option value="UNPUBLISHED">未发布</option><option value="UNKNOWN">待核验</option></select>
+      <select v-model="filters.sync" aria-label="同步状态"><option value="">全部同步状态</option>
+        <option v-for="(name,key) in syncLabels" :key="key" :value="key">{{ name }}</option></select>
       <button class="button primary" :disabled="loading">查询</button>
       <button class="button secondary" type="button" @click="filters=freshFilters(); materialQuery=''; load()">重置</button>
       <button v-if="scopedList" class="link" type="button" @click="filters.classificationId=''; filters.typeCode=''; filters.knowledgeClass=''; load()">清除筛选 · {{ scopedList }}</button>
-      <details class="extra-filters" :open="!!(filters.sync || filters.materialId)"><summary>更多筛选</summary><div class="actions">
-      <input v-if="choicesTotal > 50 || materialQuery" v-model.trim="materialQuery" aria-label="搜索原文选项" placeholder="搜索原文选项" />
-      <select v-model="filters.materialId" aria-label="来源原文"><option value="">全部来源原文</option>
-        <option v-if="filters.materialId && !materialChoices.some(m => m.id === filters.materialId)" :value="filters.materialId">当前来源原文</option>
-        <option v-for="m in materialChoices" :key="m.id" :value="m.id">{{ m.title }}</option></select>
-      <select v-model="filters.sync" aria-label="同步状态"><option value="">全部同步状态</option>
-        <option v-for="(name,key) in syncLabels" :key="key" :value="key">{{ name }}</option></select>
+      <details class="extra-filters"><summary>更多筛选</summary><div class="actions">
+      <select v-model="filters.submission" aria-label="提交状态"><option value="">全部提交状态</option>
+        <option value="SUBMITTED">已提交</option><option value="UNSUBMITTED">未提交</option></select>
+      <select v-model="filters.publication" aria-label="发布状态"><option value="">全部发布状态</option>
+        <option value="PUBLISHED">已发布</option><option value="UNPUBLISHED">未发布</option><option value="UNKNOWN">待核验</option></select>
       </div></details>
     </form>
-    <section v-if="removableDraft" class="form-section form-grid">
-      <h3>移除未提交草稿</h3>
-      <label>移除原因<textarea v-model.trim="removeReason" rows="2" maxlength="400" /></label>
-    </section>
     <div v-if="table.rows.length" class="table-wrap">
-      <table class="knowledge-list"><thead><tr><th>序号</th><th>知识名称 / 类别</th><th>来源原文</th><th>AI预审核</th><th>提交状态</th><th>审核状态</th><th>发布状态</th><th>同步状态</th><th class="actions-cell">操作</th></tr></thead>
+      <table class="knowledge-list"><thead><tr><th>序号</th><th>知识名称</th><th>类别</th><th>来源原文</th><th>AI预审核</th><th>人工审核</th><th>审核人</th><th>审核时间</th><th>同步状态</th><th class="actions-cell">操作</th></tr></thead>
         <tbody><tr v-for="(row,i) in table.rows" :key="row.id">
-          <td>{{ (table.page-1)*table.size+i+1 }}</td><td><button class="link record-title" @click="openDraft(row.id)">{{ row.title }}</button><small class="subline">{{ [categories[row.typeCode] || row.typeCode, row.knowledgeClass, row.versionNo ? 'V' + row.versionNo : ''].filter(Boolean).join(' · ') }}</small></td>
+          <td>{{ (table.page-1)*table.size+i+1 }}</td><td><button class="link record-title" @click="openDraft(row.id)">{{ row.title }}</button><small v-if="row.versionNo" class="subline">V{{ row.versionNo }}</small></td>
+          <td>{{ categories[row.typeCode] || row.typeCode }}</td>
           <td><button class="link record-title" @click="emit('navigate','materials',row.materialId)">{{ row.materialTitle }}</button></td>
           <td><button v-if="row.aiReviewedAt" class="link" @click="openDraft(row.id)">查看意见</button><span v-else>未预审</span></td>
-          <td>{{ row.status === 'DRAFT' ? '未提交' : '已提交' }}</td>
-          <td><StateBadge :state="humanState(row)" :labels="humanLabels" /><small v-if="row.reviewer" class="subline">{{ row.reviewer }} · {{ date(row.reviewedAt) }}</small></td>
-          <td :title="row.remoteId ? '4.23 最近回读的发布状态' : ''">{{ !row.remoteId ? '未发布' : row.businessRelease==='1' ? '已发布' : row.businessRelease==='2' ? '已撤回' : row.businessRelease==='0' ? '未发布' : '待核验' }}</td>
+          <td><StateBadge :state="humanState(row)" :labels="humanLabels" /></td><td>{{ row.reviewer || '—' }}</td><td>{{ date(row.reviewedAt) }}</td>
           <td><StateBadge :state="syncState(row)" :labels="outcomeLabels" /></td>
-          <td class="actions-cell"><button class="link" @click="openDraft(row.id)">查看知识</button></td>
+          <td class="actions-cell"><button class="link" @click="openDraft(row.id)">{{ row.status==='PENDING' ? '审核' : '详情' }}</button></td>
         </tr></tbody></table></div>
     <EmptyState v-else :title="loading ? '正在查询知识' : '暂无匹配知识'" />
     <Pagination v-bind="table" resizable @change="load" @resize="pageSize = $event; load()" />
   </section>
 
-  <Drawer v-if="draft" :title="draft.title" subtitle="知识审核管理" workbench :busy="busy" @close="content = null">
-    <div class="reader-bar"><div class="tab-buttons" aria-label="阅读方式">
-      <button v-for="(label,key) in {split:'对照查看', knowledge:'只看知识', source:'只看原文'}" :key="key" :aria-pressed="reading === key"
-        @click="reading = key">{{ label }}</button></div>
-      <button v-if="similar.length || review?.target || review?.candidates?.length || linkedRecord"
+  <Teleport v-if="draft" to="#workspace-reader">
+  <Drawer :title="resultsView?'解析结果':'知识审核'" :subtitle="content.material.title" workbench :class="{'expanded-reader':expanded}"
+    :embedded="!expanded && !busy && (resultsView || (!editable && !pending && !canSync && !canDecline))" :busy="busy || switchBusy" @close="closeDraft">
+    <template #back><button class="link" :disabled="busy || switchBusy" @click="closeDraft">← {{ backLabel }}</button></template>
+    <template #tools><button v-if="materialData && resultsView && !archived && content.material.status==='APPROVED'" class="link" :disabled="busy || switchBusy" @click="emit('reparse')">重新解析</button></template>
+    <ProcessingMode :model-value="flow" :stage="reading==='source'?'original':resultsView?'results':'review'" :busy="busy || switchBusy || changedFields"
+      has-results :results="siblings?.total" :review-label="knowledgeStates[draft.status]" :approved="content.material.status==='APPROVED'" @update:model-value="chooseFlow" @step="step" />
+    <div class="reader-bar">
+      <div class="sibling-picker">
+        <span>知识内容</span><button class="button secondary" :disabled="busy || switchBusy || changedFields || position<=1" @click="adjacent(-1)">上一条</button>
+        <select :value="draft.id" aria-label="切换知识" :disabled="busy || switchBusy || changedFields || !siblings" @change="openDraft($event.target.value)">
+          <option v-if="!siblings?.rows.some(k=>k.id===draft.id)" :value="draft.id">{{ draft.title }}</option>
+          <option v-for="(k,i) in siblings?.rows" :key="k.id" :value="k.id">{{ (siblings.page-1)*siblings.size+i+1 }}. {{ k.title }} · {{ knowledgeStates[k.status] }}</option></select>
+        <span v-if="position">{{ position }} / {{ siblings.total }}</span>
+        <button class="button secondary" :disabled="busy || switchBusy || changedFields || !position || position>=siblings.total" @click="adjacent(1)">下一条</button>
+        <small>稿件 V{{ draft.revision }}</small><small v-if="changedFields">保存草稿后可切换</small>
+      </div>
+      <button v-if="!resultsView && (similar.length || review?.target || review?.candidates?.length || linkedRecord)"
         type="button" class="link" @click="showComparison"><Search :size="15" />
         {{ similar.length ? '查看 4.23 相似资料（' + similar.length + '）' : '查看 4.23 业务对照' }}
       </button>
-      <div v-if="siblings?.total > 1" class="sibling-picker">
-        <label class="filter-field">同一原文的知识<select :value="draft.id" aria-label="切换知识" :disabled="busy || changedFields" @change="openDraft($event.target.value)">
-          <option v-if="!siblings.rows.some(k => k.id === draft.id)" :value="draft.id">{{ draft.title }}</option>
-          <option v-for="k in siblings.rows" :key="k.id" :value="k.id">{{ categories[k.typeCode] }} · {{ k.title }}</option></select></label>
-        <template v-if="siblings.total > siblings.size"><button class="link" :disabled="siblingPage <= 1" @click="siblingPage--">上一页</button>
-          <button class="link" :disabled="siblingPage * siblings.size >= siblings.total" @click="siblingPage++">下一页</button></template>
-        <small v-if="changedFields">保存草稿后可切换</small>
-      </div></div>
-    <div class="review-columns" :class="{single:reading !== 'split'}">
+      <div v-if="resultsView" class="actions"><StateBadge :state="humanState(draft)" :labels="humanLabels"/><StateBadge :state="syncState(draft)" :labels="outcomeLabels"/></div>
+    </div>
+    <div class="review-columns" :style="{'--source-share':sourceWidth+'%'}" :class="{single:reading !== 'split'}">
       <section v-show="reading !== 'knowledge'" class="source-column">
         <div class="reader-title"><h3>来源原文</h3></div>
         <p class="original-title"><OriginalLink :material="content.material" /></p>
@@ -467,7 +536,33 @@ watch(() => props.detail, applyDetail)
         <PdfReader v-if="content.material.formatCode === 'PDF'" ref="pdfReader" :material-id="content.material.id" :title="content.material.title" />
         <p v-else-if="sourceError" class="message error">{{ sourceError }}</p><pre v-else class="original-text"><template v-if="hit">{{ sourceText.slice(0,hit.at) }}<mark ref="marked">{{ sourceText.slice(hit.at,hit.end) }}</mark>{{ sourceText.slice(hit.end) }}</template><template v-else>{{ sourceText || '正在读取原文…' }}</template></pre>
       </section>
-      <section v-show="reading !== 'source'" class="knowledge-column">
+      <div v-if="reading==='split'" class="reading-divider" role="separator" tabindex="0" aria-label="调整原文与知识宽度" aria-orientation="vertical"
+        :aria-valuenow="sourceWidth" aria-valuemin="30" aria-valuemax="70" @pointerdown.prevent="resizePanes" @pointermove="resizePanes"
+        @keydown.left.prevent="setWidth(sourceWidth-2)" @keydown.right.prevent="setWidth(sourceWidth+2)"
+        @keydown.home.prevent="setWidth(30)" @keydown.end.prevent="setWidth(70)"></div>
+      <section v-show="reading !== 'source'" ref="bodyPane" class="knowledge-column">
+    <template v-if="resultsView">
+      <div class="toolbar"><h3>{{ draft.schema.category.name }}</h3><div class="actions">
+        <select aria-label="内容目录" value="" @change="scrollSection"><option value="" disabled>内容目录</option>
+          <option value="summary">摘要</option><option v-for="f in otherFields.filter(f=>draft.fields[f.id])" :value="f.id" :key="f.id">{{ f.label }}</option>
+          <option value="info">资料信息</option></select><button class="link" @click="metadata.open=true;metadata.scrollIntoView({block:'nearest'})">资料信息</button></div></div>
+      <details v-if="latestAdvice" class="raw-text"><summary>AI 预审核 · 查看意见</summary><p class="reading-text">{{ latestAdvice.note }}</p></details>
+      <p v-else class="muted">AI 预审核 · 未预审</p>
+      <article data-chapter="summary" class="form-section"><h3>{{ draft.title }}</h3><h4>摘要</h4><p class="reading-text">{{ draft.summary || '待补充摘要' }}</p></article>
+      <section v-for="f in otherFields.filter(f=>draft.fields[f.id])" :data-chapter="f.id" :key="f.id" class="form-section">
+        <h4>{{ f.label }}</h4><p class="reading-text">{{ draft.fields[f.id] }}</p></section>
+      <section v-if="quote" class="form-section"><h4>解析原文依据</h4><p class="reading-text">{{ quote }}</p><button class="link" @click="locateEvidence(quote)">定位原文</button></section>
+      <details ref="metadata" data-chapter="info" class="review-metadata"><summary>资料信息</summary>
+        <dl class="metadata"><div><dt>来源原文</dt><dd><OriginalLink :material="content.material"/></dd></div>
+          <div><dt>知识类别</dt><dd>{{ draft.schema.category.name }} {{ classLabel || draft.knowledgeClass }}</dd></div>
+          <div><dt>知识出处</dt><dd>{{ form.fields.laiyuan || content.material.citation || '待核实' }}</dd></div>
+          <div><dt>生成方式</dt><dd>{{ draft.modelName || '手工建稿' }}</dd></div></dl></details>
+      <details v-if="Object.values(draft.relations).some(v=>v.length)" :key="draft.id" class="review-metadata" @toggle="showResultRelations=$event.target.open">
+        <summary>关联业务字典</summary><div v-if="showResultRelations" class="form-grid">
+          <BusinessRelation v-for="key in Object.keys(draft.relations).filter(k=>draft.relations[k].length)" :key="key" :type="draft.typeCode"
+            :relation="key" :label="relations[key] || key" :model-value="draft.relations[key]" /></div></details>
+    </template>
+    <template v-else>
     <div class="toolbar">
       <StateBadge v-if="archived" state="ARCHIVED" :labels="{ARCHIVED:'原文已移除'}" />
       <span v-else-if="draft.syncPhase === 'SKIPPED'" class="message success">内容一致，已跳过</span>
@@ -500,7 +595,9 @@ watch(() => props.detail, applyDetail)
       </dl>
       <h3>知识出处</h3>
       <p class="reading-text">{{ content.material.citation }}</p>
-      <label v-if="editable || form.fields.laiyuan">出处补充<textarea v-model="form.fields.laiyuan" rows="2" maxlength="12000" :readonly="!editable"></textarea></label>
+      <label v-if="editable || form.fields.laiyuan">出处补充<textarea v-model="form.fields.laiyuan" rows="2" maxlength="12000" :readonly="!editable"></textarea>
+        <small v-if="editable" class="muted">填写已核对的权威机构《题名》，附 DOI 或原文网址。原文网址保留在采集系统。</small>
+      </label>
       <label v-if="content.material.formatCode!=='PDF' && (editable || form.fields.references)">参考文献<textarea v-model="form.fields.references" rows="2" maxlength="12000" :readonly="!editable"></textarea></label>
       <h3>知识正文</h3>
       <label v-if="editable && !draft.updateTargetId && classOptions.length">目标知识类别<select v-model="form.knowledgeClass">
@@ -600,30 +697,40 @@ watch(() => props.detail, applyDetail)
     <div v-if="pending || canDecline || canReopen || (canSync && draft.syncPhase === 'POSTING')" class="form-section form-grid">
       <h3>{{ draft.syncPhase === 'POSTING' ? '业务记录复核' : '人工审核' }}</h3>
       <label>意见<textarea v-model.trim="note" rows="3" maxlength="1000" placeholder="填写审核意见、退回原因或复核结果"></textarea></label>
-      <p v-if="draft.syncPhase === 'POSTING'" class="muted">若确认 4.23 未生成记录，可登记复核结果后重新发起。</p>
+      <p v-if="draft.syncPhase === 'POSTING'" class="muted">{{ unconfirmedCreate
+        ? '请按标题及 DOI 核对 4.23 保存日志。确认无记录后登记复核结果。'
+        : '若确认 4.23 未生成记录，可登记复核结果后重新发起。' }}</p>
     </div>
-    <p v-if="panelIssue" class="message error" role="alert">{{ panelIssue }}</p>
+    <details v-if="removableDraft" class="raw-text"><summary>移除未提交草稿</summary>
+      <label>移除原因<textarea v-model.trim="removeReason" rows="2" maxlength="400" /></label>
+      <button class="button secondary" :disabled="busy || !removeReason.trim()" @click="removeDraft"><Trash2 :size="16" /> 移除未提交草稿</button></details>
     <details class="raw-text"><summary>操作记录</summary><Events :events="content.events" /></details>
+    </template>
+    <p v-if="panelIssue" class="message error" role="alert">{{ panelIssue }}</p>
       </section>
     </div>
-    <template v-if="editable || pending || canSync || canDecline || removableDraft" #footer>
-      <template v-if="editable">
+    <template #footer>
+      <div class="reader-controls"><div class="tab-buttons" aria-label="阅读方式">
+        <button v-for="(label,key) in {split:'对照查看',knowledge:'只看知识',source:'只看原文'}" :key="key" :aria-pressed="reading===key" @click="reading=key">{{ label }}</button></div>
+        <button class="link" :aria-pressed="expanded" @click="expanded=!expanded">{{ expanded?'还原':'展开' }}</button></div>
+      <button v-if="resultsView" class="button primary" @click="step('review')">{{ ['DRAFT','PENDING','RETURNED'].includes(draft.status)?'继续审核':draft.status==='SYNCED'?'查看同步结果':'查看审核详情' }}</button>
+      <template v-else-if="editable">
         <button class="button secondary" form="knowledge-form" :disabled="busy">保存草稿</button>
         <button class="button primary" :disabled="busy || !form.title.trim() || !form.summary.trim()" @click="save(true)"><Send :size="16" /> 保存并提交审核</button>
-        <button v-if="removableDraft" class="button secondary" :disabled="busy || !removeReason.trim()" @click="removeDraft"><Trash2 :size="16" /> 移除未提交草稿</button>
       </template>
       <template v-else-if="pending || canDecline">
         <button v-if="pending" class="button secondary" :disabled="busy" @click="act('decision', false)">退回修改</button>
         <button v-if="canDecline" class="button secondary" :disabled="busy" @click="act('sync-decline')">不予同步</button>
         <button v-if="pending && approveReady" class="button primary" :disabled="busy || (similar.length > 0 && !acceptSimilar)" @click="act('decision', true)">{{ similar.length ? '审核通过并同意同步' : '人工审核通过' }}</button>
       </template>
-      <template v-else>
+      <template v-else-if="canSync">
         <button v-if="canReopen" class="button secondary" :disabled="busy" @click="act('reopen')">退回修改</button>
         <button v-if="draft.status === 'SYNC_FAILED' && draft.syncPhase === 'POSTING'" class="button secondary" :disabled="busy" @click="act('sync-reset')">登记复核结果</button>
-        <button v-if="session.cdssSync && !needsReview" class="button primary" :disabled="busy" @click="act('sync')">
+        <button v-if="session.cdssSync && !needsReview && !unconfirmedCreate" class="button primary" :disabled="busy" @click="act('sync')">
           {{ draft.syncPhase === 'POSTING' ? '核实新增回执' : draft.status !== 'APPROVED' ? '重试同步' : review?.operation === 'SKIP' ? '登记跳过' : '同步至 4.23' }}
         </button>
       </template>
     </template>
   </Drawer>
+  </Teleport>
 </template>

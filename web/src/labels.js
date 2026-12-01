@@ -16,15 +16,16 @@ export const relations = {
 }
 export const actions = {
   PROVENANCE_SEPARATED: '分离知识出处与正文', ARCHIVED: '移出工作台', SYNC_DECLINED: '确认不予同步', SIMILAR_ACCEPTED: '核对相似资料后同意新增',
-  AI_REVIEW: 'AI 预审核', CLASSIFIED: '资料分类', CREATED: '创建', UPDATED: '更新', CAPTURED: '采集入库', PARSED: '模型解析', EDITED: '保存草稿',
+  AI_REVIEW: 'AI 预审核', PARSE_EVIDENCE: '解析原文依据', CLASSIFIED: '资料分类', CREATED: '创建', UPDATED: '更新', CAPTURED: '采集入库', PARSED: '模型解析', EDITED: '保存草稿',
   PENDING: '提交人工审核', APPROVED: '审核通过', RETURNED: '审核退回', SYNC_STARTED: '发起同步',
-  SYNC_POSTING: '请求新增知识', SYNC_CREATED: '取得业务主键', SYNC_UPLOADED: '上传 PDF',
+  SYNC_POSTING: '请求新增知识', SYNC_CREATE_REQUESTED: '请求新增知识', SYNC_CREATE_RECEIVED: '收到业务主键',
+  SYNC_CREATED: '确认业务新增回执', SYNC_UPLOADED: '上传 PDF',
   SYNC_ATTACHED: '绑定 PDF', SYNC_REJECTED: '业务接口拒绝', SYNC_FAILED: '同步异常',
   SYNCED: '同步成功', SYNC_RESET: '复核后重新排队', SYNC_REVIEWED: '检查业务重复与差异',
   SYNC_REVIEW_STALE: '业务内容变化，待重新审核', SYNC_SKIPPED: '内容一致，跳过写入',
   SYNC_PROTECTED: '业务原有知识，归入只读对照',
   SYNC_UPDATE_POSTING: '请求更新原业务记录', SYNC_UPDATED: '原业务记录已更新',
-  REVISION_CREATED: '发起新版本草稿', ...runStates,
+  REVISION_CREATED: '发起新版本草稿', METADATA_REVISION_CREATED: '发起出处与备注修订', ...runStates,
 }
 
 const localTime = new Intl.DateTimeFormat('zh-CN', {

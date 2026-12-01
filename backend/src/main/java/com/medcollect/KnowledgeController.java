@@ -35,6 +35,11 @@ class KnowledgeController {
         return reviews.reference(id, remoteId);
     }
 
+    @GetMapping("/knowledge/{id}/siblings")
+    Page<KnowledgeWorkflow.Sibling> siblings(@PathVariable String id, @RequestParam(required=false) @Positive Integer page) {
+        return workflow.siblings(id,page);
+    }
+
     @PostMapping("/knowledge/{id}/sync-decline")
     KnowledgeWorkflow.Detail decline(@PathVariable String id, @Valid @RequestBody Decline input, Principal actor) {
         return reviews.decline(id, input.revision(), input.reviewId(), input.note(), actor.getName());
@@ -140,6 +145,11 @@ class KnowledgeController {
     @PostMapping("/knowledge/{id}/content-revision")
     KnowledgeWorkflow.Detail contentRevision(@PathVariable String id, @Valid @RequestBody Change input, Principal actor) {
         return reviews.reviseContent(id, input.revision(), actor.getName());
+    }
+
+    @PostMapping("/knowledge/{id}/metadata-revision")
+    KnowledgeWorkflow.Detail metadataRevision(@PathVariable String id, @Valid @RequestBody Change input, Principal actor) {
+        return reviews.reviseMetadata(id, input.revision(), actor.getName());
     }
 
     @PostMapping("/knowledge/{id}/reparse")

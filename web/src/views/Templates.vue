@@ -1,10 +1,11 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
 import { Download } from '@lucide/vue'
-import { api, list, send } from '../api'
+import { api, categoryOptions, list, send } from '../api'
 import Drawer from '../components/Drawer.vue'
 import Events from '../components/Events.vue'
 import EmptyState from '../components/EmptyState.vue'
+import PageHeader from '../components/PageHeader.vue'
 
 const props = defineProps({ session: Object, detail: String })
 const emit = defineEmits(['notice','navigate','scope'])
@@ -47,7 +48,7 @@ async function chooseCategory(selectedClass = '') {
   const selected = code.value
   reading.value = true
   try {
-    const result = await api('/categories/' + selected + '/classes')
+    const result = await categoryOptions('/categories/' + selected + '/classes')
     if (selected !== code.value) return
     classes.value = result
     if (result.some(c => c.code === selectedClass)) classCode.value = selectedClass
@@ -118,7 +119,7 @@ async function applyRoute(detail) {
 }
 onMounted(async () => {
   try {
-    categories.value = await api('/categories')
+    categories.value = await categoryOptions()
     await applyRoute(props.detail)
   } catch (e) { error.value = e.message }
 })
@@ -126,9 +127,7 @@ watch(() => props.detail, detail => { if (categories.value.length) applyRoute(de
 </script>
 
 <template>
-  <section class="page-head">
-    <h1>知识生成模板</h1>
-  </section>
+  <PageHeader title="知识生成模板" />
   <p v-if="error" class="message error" role="alert">{{ error }}</p>
   <section class="panel">
     <div class="filters"><label class="filter-field">知识模板<select v-model="code" :disabled="busy" @change="chooseCategory()">

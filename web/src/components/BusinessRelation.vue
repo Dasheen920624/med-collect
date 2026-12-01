@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { Search, X } from '@lucide/vue'
 import { api, list } from '../api'
 const props=defineProps({ type:String, relation:String, label:String, modelValue:Array, editable:Boolean })
-const emit=defineEmits(['update:modelValue'])
+const emit=defineEmits(['update:modelValue','choose'])
 const term=ref(''), page=ref(1), open=ref(false), result=ref({rows:[],total:0}), known=ref({}), error=ref(''), reading=ref(false)
 const selected=computed(()=>props.modelValue || [])
 const base=computed(()=>'/business-catalog/relations/'+encodeURIComponent(props.type)+'/'+encodeURIComponent(props.relation))
@@ -31,6 +31,7 @@ watch([term,page,open,base],([q,p,isOpen,path],_,onCleanup)=>{
 })
 function choose(o) {
   known.value={...known.value,[o.value]:o}
+  emit('choose',o)
   emit('update:modelValue',single.value?[o.value]:[...new Set([...selected.value,o.value])])
   open.value=false; term.value=''
 }

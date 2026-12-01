@@ -57,13 +57,28 @@ class CollectionService {
 
     record SourceRow(String id, String name, String url, String note, boolean enabled, long createdAt,
                      AccessState accessState, long taskCount) {}
+    record SourceChoice(String id, String name, String url, boolean enabled, AccessState accessState) {}
+    private static final String SOURCE_COLUMNS = """
+            s.*, (SELECT COUNT(*) FROM mc_task t WHERE t.source_id = s.id OR EXISTS
+              (SELECT 1 FROM mc_task_source ts WHERE ts.task_id = t.id AND ts.source_id = s.id)) task_count
+            """;
 
     List<SourceRow> sources() {
-        return store.db().sql("""
-                SELECT s.*, (SELECT COUNT(*) FROM mc_task t WHERE t.source_id = s.id OR EXISTS
-                  (SELECT 1 FROM mc_task_source ts WHERE ts.task_id = t.id AND ts.source_id = s.id)) task_count
-                FROM mc_source s ORDER BY s.created_at DESC, s.id
-                """).query(SourceRow.class).list();
+        return store.db().sql("SELECT "+SOURCE_COLUMNS+" FROM mc_source s ORDER BY s.created_at DESC,s.id").query(SourceRow.class).list();
+    }
+
+    Page<SourceRow> sourcePage(String query, int page, int size) {
+        String from = "FROM mc_source s";
+        var params = new java.util.HashMap<String,Object>();
+        if (!trim(query).isBlank()) {
+            from += " WHERE INSTR(LOWER(s.name),:q)>0 OR INSTR(LOWER(s.url),:q)>0 OR INSTR(LOWER(s.note),:q)>0";
+            params.put("q",query.strip().toLowerCase(java.util.Locale.ROOT));
+        }
+        return store.page(SOURCE_COLUMNS,from,"s.created_at DESC,s.id",params,page,size,SourceRow.class);
+    }
+
+    List<SourceChoice> sourceChoices() {
+        return store.db().sql("SELECT id,name,url,enabled,access_state FROM mc_source ORDER BY created_at DESC,id").query(SourceChoice.class).list();
     }
 
     @Transactional

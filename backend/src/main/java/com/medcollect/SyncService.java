@@ -20,6 +20,8 @@ import org.springframework.web.server.ResponseStatusException;
 class SyncService {
     private static final Logger log = LoggerFactory.getLogger(SyncService.class);
     private static final long LEASE_MILLIS = Duration.ofMinutes(30).toMillis();
+    private static final String CREATE_REQUESTED = "SYNC_CREATE_REQUESTED";
+    private static final String CREATE_RECEIVED = "CREATE_RECEIVED";
     private final Store store;
     private final KnowledgeWorkflow workflow;
     private final KnowledgeTemplates templates;
@@ -49,9 +51,10 @@ class SyncService {
         Knowledge current = store.knowledge(id);
         Material material = store.material(current.materialId());
         var approval = reviews.approved(id).orElse(null);
-        workflow.requireSource(material, current.typeCode());
         requireWriteAuthority(current, approval);
-        if (current.syncPhase() == null && approval != null && approval.plan().operation() != BusinessKnowledge.Operation.SKIP) {
+        boolean metadata = approval != null && approval.plan().metadataCorrection();
+        if (!metadata) workflow.requireSource(material, current.typeCode());
+        if (!metadata && current.syncPhase() == null && approval != null && approval.plan().operation() != BusinessKnowledge.Operation.SKIP) {
             workflow.requireManualQuality(current, material);
         }
         String token = id();
@@ -92,14 +95,14 @@ class SyncService {
                 return;
             }
             String remoteId = knowledge.remoteId();
-            if (remoteId == null) remoteId = saveRecord(knowledge, material, schema, approval, token, actor);
+            if (remoteId == null || CREATE_RECEIVED.equals(knowledge.syncPhase())) remoteId = saveRecord(knowledge, material, schema, approval, token, actor);
             else if (!business.targetCategory(business.snapshot(remoteId,schema.category()), knowledge, schema.category())) categoryChanged(knowledge);
             if (material.pdf()) {
                 syncPdf(owned(id, token), material, remoteId, token, actor);
                 ensureReadablePdfReferences(id, material, remoteId, schema.category(), token);
             }
             ObjectNode actual = business.snapshot(remoteId, schema.category());
-            business.verifyCreated(knowledge, material, actual, true);
+            business.verifyCreated(knowledge, material, actual, true, legacyCreation(id));
             complete(id, token, actor, remoteId, approval, actual, false);
         } catch (BusinessKnowledge.ReviewChanged e) {
             redoReview(id, token, actor, e.getMessage());
@@ -133,14 +136,13 @@ class SyncService {
             return;
         }
         if (plan != null && plan.operation() != BusinessKnowledge.Operation.CREATE) throw conflict("请重新核对同步目标");
+        if (CREATE_RECEIVED.equals(draft.syncPhase()) && draft.remoteId() != null && plan != null) return;
         if (draft.remoteId() != null) {
             if (!origins.createdBy(draft.remoteId(), draft.id())) throw conflict(SyncOrigins.PROTECTED);
             return;
         }
         // Pre-versioned installations also persisted POSTING before issuing their approved CREATE request.
-        if ("POSTING".equals(draft.syncPhase()) && store.db().sql("""
-                SELECT COUNT(*) FROM mc_event WHERE entity_type = 'KNOWLEDGE' AND entity_id = :id AND action = 'SYNC_POSTING'
-                """).param("id", draft.id()).query(Integer.class).single() > 0) return;
+        if ("POSTING".equals(draft.syncPhase()) && (plan != null || legacyCreation(draft.id()))) return;
         if (plan == null || draft.syncPhase() != null) throw conflict("同步前须检查 4.23 重复与差异，并完成当前稿件的人工审核");
     }
 
@@ -148,7 +150,11 @@ class SyncService {
                               SyncReviews.Approved approval, String token, String actor) {
         var category = schema.category();
         String remoteId;
-        if ("POSTING".equals(knowledge.syncPhase())) {
+        boolean legacy = legacyCreation(knowledge.id());
+        if (CREATE_RECEIVED.equals(knowledge.syncPhase())) {
+            remoteId = knowledge.remoteId();
+        } else if ("POSTING".equals(knowledge.syncPhase())) {
+            if (!legacy) throw new CdssClient.RemoteFailure("上次新增未取得业务主键。请在 4.23 核查同类同名或同 DOI 的记录及保存日志");
             remoteId = cdss.findCreated(category.type(), category.childType(), knowledge.title(), marker(knowledge.id()));
             if (remoteId == null) {
                 throw new CdssClient.RemoteFailure("上次新增结果待核实。请在 4.23 按标题及备注 "
@@ -159,6 +165,7 @@ class SyncService {
             workflow.validateBusinessValues(knowledge,true);
             business.verifyCreate(knowledge, material, approval.plan());
             var form = business.createForm(knowledge, material, schema);
+            business.requirePublishableForm(form, material);
             cdss.prepareWrite();
             checkpoint(knowledge.id(), token, actor, "POSTING", null, null);
             try {
@@ -167,8 +174,10 @@ class SyncService {
                 checkpoint(knowledge.id(), token, actor, null, null, null);
                 throw e;
             }
+            checkpoint(knowledge.id(), token, actor, CREATE_RECEIVED, remoteId, null);
+            legacy = false;
         }
-        business.verifyCreated(knowledge, material, business.snapshot(remoteId, category), false);
+        business.verifyCreated(knowledge, material, business.snapshot(remoteId, category), false, legacy);
         checkpoint(knowledge.id(), token, actor, "CREATED", remoteId, null);
         return remoteId;
     }
@@ -197,12 +206,10 @@ class SyncService {
         }
         origins.requireOwned(remoteId);
         if (knowledge.syncPhase() == null || "UPDATE_POSTING".equals(knowledge.syncPhase())) {
-            if (!business.matchesUpdate(plan, current, id, false)) {
+            if (!business.matchesUpdate(plan, current, false)) {
                 if (!plan.baseline().equals(BusinessKnowledge.fingerprint(current))) {
-                    if (!current.path("remark").asText("").contains(BusinessKnowledge.updateMarker(id))) {
-                        throw new BusinessKnowledge.ReviewChanged("4.23 原业务记录已变化，请重新对比并审核");
-                    }
-                    throw new CdssClient.RemoteFailure("4.23 已记录本次更新标识，当前内容与审核稿不一致，请核对业务详情");
+                    if (knowledge.syncPhase() == null) throw new BusinessKnowledge.ReviewChanged("4.23 原业务记录已变化，请重新对比并审核");
+                    throw new CdssClient.RemoteFailure("4.23 当前内容与审核稿不一致，请核对上次保存结果");
                 }
                 if (current.path("lockStatus").asInt() != 0) throw new CdssClient.RemoteFailure("4.23 业务知识处于锁定状态");
                 if (reclassifying) {
@@ -211,8 +218,13 @@ class SyncService {
                 } else if (plan.similarityChecked()) {
                     business.verifyContentRevision(knowledge, material, plan);
                 }
-                templates.validateClass(schema.category(), knowledge.knowledgeClass(), true);
-                workflow.validateBusinessValues(knowledge,true);
+                if (plan.metadataCorrection()) {
+                    if (!BusinessKnowledge.metadataEditable(current)) throw conflict("业务知识已启用、发布或锁定，请核对状态");
+                } else {
+                    templates.validateClass(schema.category(), knowledge.knowledgeClass(), true);
+                    workflow.validateBusinessValues(knowledge,true);
+                    business.requirePublishableForm(plan.form(), material);
+                }
                 cdss.prepareWrite();
                 checkpoint(id, token, actor, "UPDATE_POSTING", remoteId, null);
                 cdss.update(remoteId, business.updateForm(plan,schema.category(),plan.form().get("content")));
@@ -220,20 +232,24 @@ class SyncService {
             checkpoint(id, token, actor, "UPDATED", remoteId, null);
         }
         current = business.snapshot(remoteId, schema.category());
-        if (!business.matchesUpdate(plan, current, id, plan.uploadPdf())) {
+        if (!business.matchesUpdate(plan, current, plan.uploadPdf())) {
             throw new CdssClient.RemoteFailure("4.23 当前内容与已审核版本不一致，请核对业务详情");
+        }
+        if (plan.metadataCorrection()) {
+            complete(id, token, actor, remoteId, approval, current, false);
+            return;
         }
         if (plan.uploadPdf()) {
             syncPdf(owned(id, token), material, remoteId, token, actor);
             current = business.snapshot(remoteId, schema.category());
-            if (!business.matchesUpdate(plan, current, id, true)) {
+            if (!business.matchesUpdate(plan, current, true)) {
                 throw new CdssClient.RemoteFailure("4.23 附件写入期间业务正文发生变化，请核对业务详情");
             }
             String references = business.restoreReferences(plan, current);
             if (references != null) {
                 cdss.update(remoteId, business.updateForm(plan,schema.category(),references));
                 current = business.snapshot(remoteId, schema.category());
-                if (business.restoreReferences(plan, current) != null || !business.matchesUpdate(plan, current, id, true)) {
+                if (business.restoreReferences(plan, current) != null || !business.matchesUpdate(plan, current, true)) {
                     throw new CdssClient.RemoteFailure("4.23 更新回读时未保留已审核正文或参考文献");
                 }
             }
@@ -319,6 +335,9 @@ class SyncService {
         if (cdss.findCreated(category.type(), category.childType(), knowledge.title(), marker(id)) != null) {
             throw conflict("已在业务系统找到对应记录，请直接重试同步以读取回执");
         }
+        if (!legacyCreation(id) && business.hasCreateMatch(knowledge, store.material(knowledge.materialId()))) {
+            throw conflict("4.23 仍有匹配知识，请根据保存日志核查新增结果，避免重复写入");
+        }
         transactions.executeWithoutResult(tx -> {
             store.lockActiveMaterial(knowledge.materialId());
             changed(store.db().sql("""
@@ -337,6 +356,14 @@ class SyncService {
         return knowledge;
     }
 
+    private boolean legacyCreation(String id) {
+        var events = store.db().sql("""
+                SELECT action FROM mc_event WHERE entity_type = 'KNOWLEDGE' AND entity_id = :id
+                  AND action IN ('SYNC_POSTING', :requested)
+                """).param("id", id).param("requested", CREATE_REQUESTED).query(String.class).list();
+        return events.contains("SYNC_POSTING") && !events.contains(CREATE_REQUESTED);
+    }
+
     private void checkpoint(String id, String token, String actor, String phase, String remote, String attachment) {
         transactions.executeWithoutResult(tx -> {
             changed(store.db().sql("""
@@ -345,7 +372,7 @@ class SyncService {
                     """).param("phase", phase, Types.VARCHAR).param("remote", remote, Types.VARCHAR)
                     .param("attachment", attachment, Types.VARCHAR).param("lease", store.now() + LEASE_MILLIS)
                     .param("now", store.now()).param("id", id).param("token", token).update());
-            store.event("KNOWLEDGE", id, phase == null ? "SYNC_REJECTED" : "SYNC_" + phase,
+            store.event("KNOWLEDGE", id, phase == null ? "SYNC_REJECTED" : "POSTING".equals(phase) ? CREATE_REQUESTED : "SYNC_" + phase,
                     actor, attachment == null ? remote : attachment);
             if ("CREATED".equals(phase)) origins.recordCreation(remote, id);
         });

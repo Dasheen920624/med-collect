@@ -44,7 +44,26 @@ class Classifications {
     Classifications(Store store) { this.store = store; }
 
     List<Node> nodes() {
-        return store.db().sql(NODE_QUERY + " ORDER BY c.group_code, c.display_order, c.name, c.id").query(Node.class).list();
+        return store.db().sql("""
+                WITH active_assignments AS (
+                    SELECT a.material_id, a.class_id, c.parent_id FROM mc_material_class a
+                    JOIN mc_material m ON m.id = a.material_id AND m.archived_at IS NULL
+                    JOIN mc_classification c ON c.id = a.class_id
+                ), effective_assignments AS (
+                    SELECT material_id, class_id FROM active_assignments
+                    UNION
+                    SELECT material_id, parent_id FROM active_assignments WHERE parent_id IS NOT NULL
+                ), material_counts AS (
+                    SELECT class_id, COUNT(*) material_count FROM effective_assignments GROUP BY class_id
+                ), knowledge_counts AS (
+                    SELECT a.class_id, COUNT(*) knowledge_count FROM effective_assignments a
+                    JOIN mc_knowledge k ON k.material_id = a.material_id GROUP BY a.class_id
+                )
+                SELECT c.*, COALESCE(m.material_count, 0) material_count, COALESCE(k.knowledge_count, 0) knowledge_count
+                FROM mc_classification c LEFT JOIN material_counts m ON m.class_id = c.id
+                LEFT JOIN knowledge_counts k ON k.class_id = c.id
+                ORDER BY c.group_code, c.display_order, c.name, c.id
+                """).query(Node.class).list();
     }
 
     List<String> materialClasses(String id) {

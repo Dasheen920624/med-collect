@@ -37,6 +37,7 @@ const authNotice = ref('')
 const form = ref({ username: '', password: '', confirmation: '' })
 const mobileMenu = ref(false)
 const route = ref({ view: 'overview', detail: '' })
+const workspaceContent = ref(null)
 const toast = ref('')
 let toastTimer
 const collectionOpen = ref(true)
@@ -48,10 +49,14 @@ const scope = computed(() => disease.value || specialty.value)
 const subjects = computed(() => directory.value.filter(node => node.groupCode === 'SUBJECT'))
 const hasClinicalScope = computed(() => ['overview','tasks','materials','production','knowledge'].includes(route.value.view))
 const reread = ref(0)
-async function loadDirectory() {
+let directoryRequest=0
+async function loadDirectory(items) {
   if (!session.value) return
+  const seq=++directoryRequest
   try {
-    directory.value = await api('/classifications')
+    const data=items || await api('/classifications')
+    if (seq!==directoryRequest || !session.value) return
+    directory.value = data
     if (scope.value && scope.value !== 'unassigned' && !subjects.value.some(n => n.id === scope.value)) selectScope('')
   } catch (e) { announce(e.message) }
 }
@@ -62,9 +67,12 @@ function selectScope(id) {
 }
 watch(session, (value) => {
   if (value) loadDirectory()
-  else { directory.value = []; selectScope('') }
+  else { directoryRequest++; directory.value = []; selectScope('') }
 })
 const selected = computed(() => views.find(item => item.id === route.value.view) || views[0])
+watch([() => selected.value.id, reread], () => {
+  if (workspaceContent.value) workspaceContent.value.scrollTop = 0
+}, { flush: 'post' })
 
 function readRoute() {
   const [view = 'overview', detail = ''] = window.location.hash.slice(1).split('/')
@@ -232,12 +240,18 @@ onUnmounted(() => {
         <div class="top-account"><CircleUserRound :size="20" /><span>{{ session.username }}</span>
           <button class="icon-button" aria-label="退出登录" title="退出登录" @click="signOut"><LogOut :size="16" /></button></div>
       </header>
-      <main class="main">
-        <component :is="selected.component" :key="selected.id + reread" :session="session" :detail="route.detail"
-          :parse-only="selected.id === 'production'" :directory="directory" :subject-id="scope"
-          @scope="selectScope" @directory-changed="loadDirectory"
-          @navigate="go" @notice="announce" />
+      <div id="workspace-page-header"></div>
+      <div class="workspace-body">
+      <main ref="workspaceContent" class="workspace-content" aria-labelledby="workspace-page-title">
+        <div class="main">
+          <component :is="selected.component" :key="selected.id + reread" :session="session" :detail="route.detail"
+            :parse-only="selected.id === 'production'" :directory="directory" :subject-id="scope"
+            @scope="selectScope" @directory-changed="loadDirectory"
+            @navigate="go" @notice="announce" />
+        </div>
       </main>
+      <div id="workspace-reader"></div>
+      </div>
     </div>
   </div>
   <div v-if="toast" class="toast" role="status">{{ toast }}<button class="icon-button" aria-label="关闭提示" @click="toast = ''"><X :size="16" /></button></div>

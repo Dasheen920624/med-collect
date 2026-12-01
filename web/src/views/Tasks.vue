@@ -10,6 +10,7 @@ import UploadOriginal from '../components/UploadOriginal.vue'
 import Events from '../components/Events.vue'
 import Pagination from '../components/Pagination.vue'
 import StateBadge from '../components/StateBadge.vue'
+import PageHeader from '../components/PageHeader.vue'
 
 const props = defineProps({ session: Object, detail: String, subjectId: String, directory: Array })
 const emit = defineEmits(['navigate', 'notice'])
@@ -18,8 +19,12 @@ const initialFilters = () => ({ query: '', mode: '', sourceId: '', enabled: '', 
 const filters = ref(initialFilters())
 const pageSize = ref(10)
 const uploadTask = ref(null)
-let request = 0
+let request = 0, listController, sourceRead
 const sources = ref([])
+function loadSources() {
+  sourceRead ||= api('/sources/choices').then(items=>{sources.value=items}).catch(e=>{error.value=e.message;sourceRead=null})
+  return sourceRead
+}
 const selectedTask = ref(null)
 const selectedRun = ref(null)
 const selectedCandidates = ref([])
@@ -47,17 +52,20 @@ function taskInput(mode = 'URL') {
 
 async function load(page = table.value.page) {
   const seq = ++request
+  listController?.abort()
+  listController = new AbortController()
   loading.value = true
   try {
     const { from, until, ...rest } = filters.value
-    const result = await list('/tasks', { ...rest, ...dateRange(from, until), subjectId: props.subjectId, page, size: pageSize.value })
+    const result = await list('/tasks', { ...rest, ...dateRange(from, until), subjectId: props.subjectId, page, size: pageSize.value },{signal:listController.signal})
     if (seq === request) { table.value = result; error.value = '' }
-  } catch (e) { if (seq === request) error.value = e.message }
+  } catch (e) { if (seq === request && e.name!=='AbortError') error.value = e.message }
   finally { if (seq === request) loading.value = false }
 }
 
 async function edit(task, quick = '') {
   try {
+    loadSources()
     const detail = task ? await api('/tasks/' + task.id) : null
     const entry = detail?.task || taskInput(quick || 'URL')
     const urls = detail?.urls?.length ? detail.urls : entry.mode === 'URL' && entry.queryText ? [entry.queryText] : []
@@ -105,6 +113,7 @@ async function save() {
 }
 
 async function openTask(id) {
+  loadSources()
   try {
     selectedTask.value = await api('/tasks/' + id)
     error.value = ''
@@ -215,15 +224,17 @@ async function applyDetail(detail) {
   else if (detail?.startsWith('run:')) await openRun(detail.slice(4))
   else if (detail?.startsWith('source:')) {
     filters.value.sourceId = detail.slice(7)
+    loadSources()
     await load(1)
   }
   else if (detail) await openTask(detail)
 }
 
-onMounted(async () => {
-  await Promise.all([load(), api('/sources').then(result => { sources.value = result }).catch(e => { error.value = e.message })])
-  await applyDetail(props.detail)
+onMounted(() => {
+  if (!props.detail?.startsWith('source:')) load()
+  applyDetail(props.detail)
   poll = setInterval(async () => {
+    if (document.hidden || busy.value || loading.value) return
     if (selectedRun.value?.run.status === 'RUNNING') {
       await openRun(selectedRun.value.run.id)
     }
@@ -231,7 +242,7 @@ onMounted(async () => {
     if (selectedTask.value?.runs.some(run => run.status === 'RUNNING')) await openTask(selectedTask.value.task.id)
   }, 2800)
 })
-onUnmounted(() => clearInterval(poll))
+onUnmounted(() => { clearInterval(poll); listController?.abort() })
 watch(() => props.detail, async detail => {
   selectedTask.value = null
   selectedRun.value = null
@@ -251,14 +262,13 @@ function resultText(r) {
 </script>
 
 <template>
-  <section class="page-head">
-    <h1>知识采集管理</h1>
+  <PageHeader title="知识采集管理">
     <div v-if="session.admin" class="actions">
         <button class="button secondary" @click="edit(null,'URL')">指定网址下载</button>
       <button class="button secondary" @click="uploadTask = ''">手工上传</button>
       <button class="button primary" :disabled="!session.webSearch" :title="session.webSearch ? '' : '请先配置全网搜索服务'" @click="edit(null,'WEB')">全网搜索</button>
     </div>
-  </section>
+  </PageHeader>
   <p v-if="error" class="message error" role="alert">{{ error }}</p>
   <section class="panel">
     <div class="panel-head"><h2>采集任务列表</h2><div class="actions">
@@ -278,7 +288,7 @@ function resultText(r) {
       <button type="button" class="button secondary" @click="filters = initialFilters(); load(1)">重置</button>
       <details class="extra-filters"><summary>更多筛选</summary><div class="actions">
         <input v-model.trim="filters.query" aria-label="搜索任务" placeholder="搜索任务或采集内容" maxlength="400" />
-        <select v-model="filters.sourceId" aria-label="资料来源"><option value="">全部资料来源</option>
+        <select v-model="filters.sourceId" aria-label="资料来源" @focus="loadSources"><option value="">全部资料来源</option>
           <option v-for="s in sources" :key="s.id" :value="s.id">{{ s.name }}</option></select>
         <select v-model="filters.enabled" aria-label="计划状态"><option value="">全部计划状态</option><option value="true">已启用</option><option value="false">已暂停</option></select>
       </div></details>

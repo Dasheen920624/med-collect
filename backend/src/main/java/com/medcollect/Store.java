@@ -192,17 +192,25 @@ class Store {
         String knowledge = "mc_knowledge k JOIN mc_material m ON m.id = k.material_id WHERE m.archived_at IS NULL"
                 + Classifications.subjectScope("k.material_id", subjectId, params);
         String tasks = "mc_task t WHERE 1=1" + Classifications.taskScope(subjectId, params);
-        return new Dashboard(count(tasks, params), count(materials + " AND format_code <> 'METADATA'", params),
-                count(materials + " AND m.status = 'PENDING'", params), count(knowledge + " AND k.status = 'PENDING'", params),
-                count(knowledge + " AND k.status = 'SYNCED'", params), count(materials + " AND format_code = 'METADATA'", params),
-                count(materials + " AND format_code <> 'METADATA' AND NOT EXISTS"
-                        + " (SELECT 1 FROM mc_knowledge k WHERE k.material_id = m.id)", params),
-                count(knowledge + " AND k.status = 'APPROVED'", params),count(knowledge + " AND k.status = 'SYNC_FAILED'", params),
-                count(knowledge + " AND k.status = 'SYNCED' AND (k.sync_phase IS NULL OR k.sync_phase <> 'SKIPPED')", params),
-                count(knowledge + " AND k.status = 'SYNCED' AND k.sync_phase = 'SKIPPED'", params));
-    }
-
-    private long count(String from, Map<String, Object> params) {
-        return db.sql("SELECT COUNT(*) FROM " + from).params(params).query(Long.class).single();
+        return db.sql("""
+                SELECT task_counts.tasks, material_counts.materials, material_counts.pending_materials,
+                       knowledge_counts.pending_knowledge, knowledge_counts.synced, material_counts.metadata,
+                       material_counts.unparsed, knowledge_counts.ready_to_sync, knowledge_counts.sync_failed,
+                       knowledge_counts.written, knowledge_counts.skipped
+                FROM (SELECT COUNT(*) tasks FROM %s) task_counts
+                CROSS JOIN (SELECT COUNT(CASE WHEN m.format_code <> 'METADATA' THEN 1 END) materials,
+                       COUNT(CASE WHEN m.status = 'PENDING' THEN 1 END) pending_materials,
+                       COUNT(CASE WHEN m.format_code = 'METADATA' THEN 1 END) metadata,
+                       COUNT(CASE WHEN m.format_code <> 'METADATA' AND NOT EXISTS
+                           (SELECT 1 FROM mc_knowledge draft WHERE draft.material_id = m.id) THEN 1 END) unparsed
+                    FROM %s) material_counts
+                CROSS JOIN (SELECT COUNT(CASE WHEN k.status = 'PENDING' THEN 1 END) pending_knowledge,
+                       COUNT(CASE WHEN k.status = 'SYNCED' THEN 1 END) synced,
+                       COUNT(CASE WHEN k.status = 'APPROVED' THEN 1 END) ready_to_sync,
+                       COUNT(CASE WHEN k.status = 'SYNC_FAILED' THEN 1 END) sync_failed,
+                       COUNT(CASE WHEN k.status = 'SYNCED' AND COALESCE(k.sync_phase, '-') <> 'SKIPPED' THEN 1 END) written,
+                       COUNT(CASE WHEN k.status = 'SYNCED' AND k.sync_phase = 'SKIPPED' THEN 1 END) skipped
+                    FROM %s) knowledge_counts
+                """.formatted(tasks, materials, knowledge)).params(params).query(Dashboard.class).single();
     }
 }

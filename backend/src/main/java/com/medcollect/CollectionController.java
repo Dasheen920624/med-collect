@@ -68,6 +68,15 @@ class CollectionController {
     @GetMapping("/sources")
     List<CollectionService.SourceRow> sources() { return collection.sources(); }
 
+    @GetMapping("/sources/page")
+    Page<CollectionService.SourceRow> sourcePage(@RequestParam(defaultValue="") @Size(max=400) String query,
+            @RequestParam(defaultValue="1") int page, @RequestParam(defaultValue="10") int size) {
+        return collection.sourcePage(query,page,size);
+    }
+
+    @GetMapping("/sources/choices")
+    List<CollectionService.SourceChoice> sourceChoices() { return collection.sourceChoices(); }
+
     @GetMapping("/sources/{id}")
     Map<String, Object> source(@PathVariable String id,
                                @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "100") int size) {
@@ -163,6 +172,13 @@ class CollectionController {
                                  @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "20") int size) {
         return materials.list(query, status, format, classId, originalsOnly, subjectId, domainId, materialTypeId,
                 acquireMode, parsed, parseState, fromTime, untilTime, page, size);
+    }
+
+    @GetMapping("/materials/choices")
+    Page<MaterialService.Choice> materialChoices(@RequestParam(defaultValue="") @Size(max=400) String query,
+            @RequestParam(required=false) String subjectId, @RequestParam(defaultValue="1") int page,
+            @RequestParam(defaultValue="50") int size) {
+        return materials.choices(query,subjectId,page,size);
     }
 
     @GetMapping("/materials/{id}")

@@ -20,9 +20,27 @@ final class KnowledgeText {
             "^(?:据\\h*)?([^\\s。，：]{2,65}?)(?:项目说明|说明)(?:\\h*\\n\\s*|[，,:：]\\h*)");
     private static final Pattern WEB_ADDRESS = Pattern.compile(
             "(?i)(?:https?|ftp)://[^\\s<>\\\"'，。；、]+|www\\.[^\\s<>\\\"'，。；、]+|"
+                    + "(?:mailto:)?[a-z0-9._%+\\-]+@(?:[a-z0-9-]+\\.)+[a-z]{2,63}\\b|"
                     + "(?<![\\p{L}\\p{N}@])(?:[a-z0-9-]+\\.)+(?:com|org|cn|net|gov|edu)(?:\\.[a-z]{2,})?(?:/[^\\s<>\\\"'，。；、]*)?");
     private static final Pattern DOI_TOKEN = Pattern.compile(
             "(?i)(?<![\\p{L}\\p{N}])10\\.[0-9]{4,9}/[-._;()/:a-z0-9]+");
+    private static final Pattern COMMERCIAL = Pattern.compile(
+            "(?i)公司|企业|艾迪康|大家检验|金域(?:医学|检验)|迪安诊断|凯普生物|华大(?:基因|智造)|贝瑞基因|博奥生物"
+                    + "|罗氏|雅培|西门子|迈瑞|岛津|赛默飞|贝克曼|希森美康|欧蒙|强生|赛科希德|万孚|安图生物"
+                    + "|\\b(?:Adicon|Greatmaster|Kingmed|Roche|Abbott|Siemens|Beckman|Thermo\\s+Fisher|Illumina"
+                    + "|Corp(?:oration)?|Incorporated|Ltd|Inc|GmbH|LLC)\\b");
+    private static final Pattern COLLECTOR_NOTE = Pattern.compile(
+            "(?i)来源于知识自动采集|(?:医疗文献|知识)采集(?:系统)?|(?:自动|本次|人工)采集|同步(?:标识|批次|任务)"
+                    + "|\\[(?:MC|MC-UPDATE):[a-f0-9-]{36}\\]");
+    private static final Pattern AUTHORITY_LABEL = Pattern.compile(
+            "(?i)卫生健康(?:委|局)|卫生部|疾控(?:局|中心)|疾病预防控制中心|中医药(?:管理局|局)|国家(?:药品监督管理局|标准化管理委员会)"
+                    + "|卫生健康标准委员会|学(?:会|组|协会)|医师协会|(?:医学|医药|康复|医科|医药学|医学院|大学)[^《》]{0,42}医院"
+                    + "|医院(?:检验科|影像科|眼科|放射科|医学检验科)?(?:$|等)|大学|学院|研究院|研究所|临床医学研究中心"
+                    + "|国家[^《》]{0,45}(?:医学|医疗)质量控制中心"
+                    + "|杂志|学报|公报|专家共识工作组|(?:中国)?专家(?:组|委员会)|编写组|专业委员会|中华医学电子音像出版社"
+                    + "|影像研究与医学应用|中国医疗设备|疾病预防与控制|检验医学$|黑龙江医药科学$|标记免疫分析与临床|\\b(?:Journal|Annals)\\s+of\\b");
+    private static final Pattern AUTHORITY_CITATION = Pattern.compile("^([^《》\\n]{2,100})《([^《》\\n]{3,240})》");
+    private static final Pattern MACHINE_AUTHOR = Pattern.compile("(?i)^(?:gpp|administrator|admin|user|作者|cnki|unknown|未署名)$");
     private KnowledgeText() {}
 
     static boolean hasWebAddress(String value) {
@@ -63,7 +81,67 @@ final class KnowledgeText {
         if (!knownPublisher.isBlank()) return knownPublisher;
 
         String label = withoutWebAddresses(material.sourceName());
-        return label.isBlank() ? "医疗文献采集" : limit(label, 60);
+        return label.isBlank() ? "" : limit(label, 60);
+    }
+
+    static boolean commercial(String value) { return COMMERCIAL.matcher(trim(value)).find(); }
+
+    static boolean collectorNote(String value) { return COLLECTOR_NOTE.matcher(trim(value)).find(); }
+
+    static boolean authority(String value) {
+        String clean = trim(value);
+        return !clean.isBlank() && !hasWebAddress(clean) && !commercial(clean) && !collectorNote(clean)
+                && AUTHORITY_LABEL.matcher(clean).find();
+    }
+
+    static String businessSource(Records.Material material, String note) {
+        String publisher = originalAuthority(material);
+        if (!publisher.isBlank()) return publisher;
+        return authorityCitations(note).stream().map(AUTHORITY_CITATION::matcher)
+                .filter(java.util.regex.Matcher::find).map(match -> limit(match.group(1).strip(), 60)).findFirst().orElse("");
+    }
+
+    static String businessCitation(Records.Material material, String note) {
+        String publisher = businessSource(material, note);
+        if (publisher.isBlank()) return "";
+        if (originalAuthority(material).isBlank()) {
+            return String.join(" · ", authorityCitations(note));
+        }
+        return cleanCitation(contentCitation(material, note));
+    }
+
+    private static String originalAuthority(Records.Material material) {
+        String publisher = sourceLabel(material);
+        if (authority(publisher)) return publisher;
+        String registered = withoutWebAddresses(material.sourceName());
+        return !commercial(publisher) && authority(registered) ? limit(registered, 60) : "";
+    }
+
+    private static java.util.List<String> authorityCitations(String note) {
+        return trim(note).lines().map(line -> line.replaceFirst("^(?:补充出处|资料来源|来源|出处)[：:]\\s*", "").strip())
+                .filter(line -> hasWebAddress(line) || DOI_TOKEN.matcher(line).find())
+                .map(KnowledgeText::withoutWebAddresses).filter(line -> !commercial(line) && !collectorNote(line))
+                .filter(line -> {
+                    var match = AUTHORITY_CITATION.matcher(line);
+                    return match.find() && authority(match.group(1));
+                }).distinct().toList();
+    }
+
+    static String cleanCitation(String value) {
+        return java.util.Arrays.stream(trim(value).split("\\s+·\\s+|\\R"))
+                .map(KnowledgeText::withoutWebAddresses).filter(text -> !text.isBlank() && !commercial(text)
+                        && !collectorNote(text) && !MACHINE_AUTHOR.matcher(text).matches())
+                .distinct().collect(java.util.stream.Collectors.joining(" · "));
+    }
+
+    static String cleanRemark(String value) {
+        String remark = trim(value).replaceFirst("^来源于知识自动采集\\s*", "");
+        boolean hasSyncMarker = !remark.equals(trim(value)) || remark.matches("(?is).*\\[MC(?:-UPDATE)?:[a-f0-9-]{36}].*");
+        if (hasSyncMarker) {
+            remark = remark.replaceAll("(?i)\\s*\\[MC(?:-UPDATE)?:[a-f0-9-]{36}]", "")
+                    .replaceAll("(?i)\\s*DOI[:：]\\s*10\\.[0-9]{4,9}/[-._;()/:a-z0-9]+", "").strip();
+        }
+        return commercial(remark) || collectorNote(remark) ? "" : withoutWebAddresses(remark);
     }
 
     static Separated separate(String summary, Map<String,String> fields, Records.Material material) {
@@ -130,14 +208,17 @@ final class KnowledgeText {
 
     static String contentCitation(Records.Material material, String note) {
         String citation = citation(material);
+        String materialTitle = trim(material.title());
+        String citedTitle = sourceLabel(material) + "《" + materialTitle + "》";
         var entries = new LinkedHashSet<String>();
         if (!citation.isBlank()) entries.add(citation);
         for (String line : trim(note).lines().toList()) {
             String clean = withoutWebAddresses(line).replaceFirst("^(?:补充出处|资料来源|来源|出处)[：:]\\s*", "");
             if (clean.isBlank()) continue;
-            boolean sameTitle = !trim(material.title()).isBlank() && clean.contains(material.title());
+            boolean sameTitle = !materialTitle.isBlank() && clean.contains(materialTitle);
             if (sameTitle && !citation.isBlank()) {
-                String remaining = clean.replace(material.title(), "").replaceAll("[《》<>]", " ")
+                String remaining = (clean.startsWith(citedTitle) ? clean.substring(citedTitle.length())
+                        : clean.replace(materialTitle, "")).replaceAll("[《》<>]", " ")
                         .replaceAll("^[\\p{P}\\p{Z}\\s]+|[\\p{P}\\p{Z}\\s]+$", "").strip();
                 if (!remaining.isBlank() && !citation.contains(remaining)) entries.add(remaining);
                 continue;

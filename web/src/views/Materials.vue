@@ -1,8 +1,8 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Download, ExternalLink, FileText, Search, Sparkles, Upload } from '@lucide/vue'
-import { api, list, original, send } from '../api'
-import { date, dateRange, knowledgeStates, materialStates, modes, selection, size } from '../labels'
+import { api, categoryOptions, list, original, send } from '../api'
+import { date, dateRange, knowledgeStates, materialStates, modes, relations, selection, size } from '../labels'
 import PdfReader from '../components/PdfReader.vue'
 import DirectoryTree from '../components/DirectoryTree.vue'
 import UploadOriginal from '../components/UploadOriginal.vue'
@@ -12,6 +12,10 @@ import Events from '../components/Events.vue'
 import Pagination from '../components/Pagination.vue'
 import StateBadge from '../components/StateBadge.vue'
 import OriginalLink from '../components/OriginalLink.vue'
+import PageHeader from '../components/PageHeader.vue'
+import ProcessingMode from '../components/ProcessingMode.vue'
+import BusinessRelation from '../components/BusinessRelation.vue'
+import Knowledge from './Knowledge.vue'
 
 const props = defineProps({ session: Object, detail: String, parseOnly: Boolean, directory: Array, subjectId: String })
 const emit = defineEmits(['navigate', 'notice', 'scope', 'directory-changed'])
@@ -40,6 +44,22 @@ const parseStates = { UNPARSED:'未解析', RUNNING:'处理中', COMPLETED:'已�
 const filters = ref(freshFilters())
 const pageSize = ref(10)
 const detailMode = ref('original')
+const flow = ref('single'), resultId = ref(''), forceNew=ref(false)
+const targetRelation=ref(''), targetValues=ref([]), targetNames=ref({})
+const targetKeys=computed(()=>category.value?.relations || [])
+function resetTargets() {
+  targetRelation.value=targetKeys.value[0] || ''
+  targetValues.value=[]; targetNames.value={}
+}
+function chooseStep(key) {
+  if (key==='original') { detailMode.value='original';return }
+  if (item.value.knowledge.total) showResult(item.value.knowledge.rows[0].id,key==='review')
+  else openMaterial(item.value.material.id,'append')
+}
+const startReview=ref(false)
+function showResult(id,review=false) {
+  resultId.value=id; startReview.value=review; detailMode.value='results'
+}
 const parseFocus = computed(() => ['parse','results','progress'].includes(detailMode.value))
 const actionLabels = { progress:'查看进度', results:'查看解析结果', review:'审核原文', check:'核对原文', retry:'重试解析', parse:'AI解析' }
 function parseAction(state, count, status) {
@@ -50,7 +70,7 @@ function parseAction(state, count, status) {
 }
 const rowAction = row => parseAction(row.parseState, row.knowledgeCount, row.status)
 let detailRequest = 0, poll
-let request = 0
+let request = 0, listController
 const groups = { SUBJECT: '学科病种', DOMAIN: '知识类别', MATERIAL: '资料类型' }
 const formats = ['PDF', 'HTML', 'DOCX', 'TXT', 'CSV', 'XLS', 'XLSX', 'METADATA']
 const classifications = computed(() => props.directory || [])
@@ -74,13 +94,17 @@ function requestId() {
 function addTemplate() {
   if (!canAdd.value) return
   const { typeCode, knowledgeClass } = chosen.value
-  if (!queue.value.some(row => row.typeCode === typeCode && row.knowledgeClass === knowledgeClass)) {
+  for (const value of targetValues.value.length ? targetValues.value : [null]) {
+    const target=value ? {relation:targetRelation.value,value} : null
+    if (queue.value.some(row=>row.typeCode===typeCode && row.knowledgeClass===knowledgeClass
+       && row.target?.relation===target?.relation && row.target?.value===target?.value)) continue
     const sub = classes.value.find(c => c.code === knowledgeClass)?.name
-    queue.value.push({ typeCode, knowledgeClass, label:[category.value.name,sub].filter(Boolean).join(' / '),
+    queue.value.push({ typeCode, knowledgeClass, target, label:[category.value.name,sub,target && (targetNames.value[value] || value)].filter(Boolean).join(' / '),
       requestId:requestId(), id:'', error:'', useAi:null })
   }
   chosen.value = { typeCode:'', knowledgeClass:'' }
   classes.value = []
+  resetTargets()
 }
 const item = ref(null)
 const uploadForm = ref(null)
@@ -140,18 +164,21 @@ async function showUnlinked() {
 
 async function load(page = 1) {
   const seq = ++request
+  listController?.abort()
+  listController=new AbortController()
   loading.value = true
   try {
     const { from, until, ...rest } = filters.value
     const result = await list('/materials', { ...rest, ...dateRange(from,until), subjectId: props.subjectId,
-      originalsOnly: props.parseOnly || rest.originalsOnly, page, size: pageSize.value })
+      originalsOnly: props.parseOnly || rest.originalsOnly, page, size: pageSize.value },{signal:listController.signal})
     if (seq === request) { table.value = result; selectedRows.value = []; error.value = '' }
-  } catch (e) { if (seq === request) error.value = e.message }
+  } catch (e) { if (seq === request && e.name!=='AbortError') error.value = e.message }
   finally { if (seq === request) loading.value = false }
 }
 
 async function openMaterial(id, purpose = '') {
   const seq = ++detailRequest
+  if (!item.value || item.value.material.id!==id) flow.value=props.parseOnly && !props.detail?.startsWith('parse:') ? 'single':'guided'
   try {
     const detail = await api('/materials/' + id)
     if (seq !== detailRequest) return
@@ -163,14 +190,17 @@ async function openMaterial(id, purpose = '') {
     removalReason.value = ''
     const action = parseAction(detail.parseState, detail.knowledge.total, detail.material.status)
     if (detail.material.archivedAt) detailMode.value = 'original'
-    else if (purpose === 'append' && detail.material.status === 'APPROVED' && action !== 'progress') detailMode.value = 'parse'
+    else if (['append','reparse'].includes(purpose) && detail.material.status === 'APPROVED' && action !== 'progress') detailMode.value = 'parse'
     else if (purpose === 'preview') detailMode.value = 'original'
     else if (purpose || props.parseOnly) detailMode.value = action === 'retry' ? 'parse' : action
     else detailMode.value = 'original'
+    forceNew.value=purpose==='reparse'
+    if (detailMode.value==='results' && detail.knowledge.rows.length) showResult(detail.knowledge.rows[0].id)
     preview.value = purpose === 'preview' && item.value.material.formatCode === 'PDF'
     showExtract.value = purpose === 'preview' && !preview.value
     chosen.value = { typeCode: '', knowledgeClass: '' }
     classes.value = []
+    resetTargets()
     panelError.value = ''
     if (detailMode.value === 'parse') {
       const material=item.value.material
@@ -193,10 +223,11 @@ async function chooseType() {
   const code = chosen.value.typeCode
   chosen.value.knowledgeClass = ''
   classes.value = []
+  resetTargets()
   panelError.value = ''
   if (!code) return
   try {
-    const options = await api('/categories/' + code + '/classes')
+    const options = await categoryOptions('/categories/' + code + '/classes')
     if (chosen.value.typeCode === code) {
       classes.value = options
       const category = categories.value.find(c=>c.code===code)
@@ -226,7 +257,7 @@ async function review(approved) {
     await send('/materials/' + id + '/decision', {
       approved, revision, note: notes.value, sourceAbstract: summary.value,
     })
-    await openMaterial(id, props.parseOnly && approved ? 'parse' : '')
+    await openMaterial(id, approved && (props.parseOnly || flow.value==='guided') ? 'parse' : '')
     await load(table.value.page)
     emit('notice', approved ? '原文审核通过，可以解析知识' : '原文已退回')
   } catch (e) { panelError.value = e.message }
@@ -246,14 +277,17 @@ async function draft(useAi) {
       row.useAi ??= useAi
       try {
         const result = await send('/materials/' + materialId + '/drafts', {
-          typeCode:row.typeCode, knowledgeClass:row.knowledgeClass, useAi:row.useAi, requestId:row.requestId, reuseExisting:true,
+          typeCode:row.typeCode, knowledgeClass:row.knowledgeClass, target:row.target, useAi:row.useAi, requestId:row.requestId, reuseExisting:!forceNew.value,
         })
         row.id = result.id
       } catch (e) { row.error = e.message }
     }
     if (queue.value.some(r => !r.id)) { panelError.value = '部分模板尚未完成，可核对错误后重试。'; await load(table.value.page); return }
     emit('notice', '已打开 ' + queue.value.length + ' 条知识结果')
-    emit('navigate', 'knowledge', queue.value.length === 1 ? queue.value[0].id : 'material:' + materialId)
+    const first=queue.value[0].id
+    await openMaterial(materialId,'results')
+    showResult(first)
+    await load(table.value.page)
   } catch (e) { panelError.value = e.message }
   finally {
     busy.value = false
@@ -261,25 +295,23 @@ async function draft(useAi) {
   }
 }
 
-async function applyDetail(detail) {
+function listFilter(detail) {
   if (detail === 'pending' || detail === 'approved') {
     filters.value.status = detail.toUpperCase()
-    await load()
   } else if (detail === 'ready') {
-    filters.value.status='APPROVED'; filters.value.parsed='false'; await load()
+    filters.value.status='APPROVED'; filters.value.parsed='false'
   } else if (detail === 'unparsed') {
     filters.value.parsed = 'false'
-    await load()
-  } else if (detail?.startsWith('upload') && props.session.admin) {
+  } else if (detail?.startsWith('class:')) filters.value.classId=detail.slice(6)
+  else if (detail==='originals') filters.value.originalsOnly=true
+  else return false
+  return true
+}
+async function openRoute(detail) {
+  if (detail?.startsWith('upload') && props.session.admin) {
     openUpload(detail.split(':')[1])
   } else if (detail?.startsWith('parse:')) {
     await openMaterial(detail.slice(6),'parse')
-  } else if (detail?.startsWith('class:')) {
-    filters.value.classId = detail.slice(6)
-    await load()
-  } else if (detail === 'originals') {
-    filters.value.originalsOnly = true
-    await load()
   } else if (detail) await openMaterial(detail)
 }
 
@@ -291,31 +323,32 @@ onMounted(async () => {
       await load(table.value.page)
     } else if (!item.value && table.value.rows.some(row => row.parseState === 'RUNNING')) await load(table.value.page)
   }, 5000)
-  await Promise.all([load(), api('/categories').then(value => { categories.value = value }).catch(e => { error.value = e.message })])
-  await applyDetail(props.detail)
+  const filtered=listFilter(props.detail)
+  const detail=props.detail
+  await Promise.all([load(), categoryOptions().then(value => { categories.value = value }).catch(e => { error.value = e.message })])
+  if (!filtered && detail===props.detail) await openRoute(detail)
 })
-onUnmounted(() => { clearInterval(poll); detailRequest++ })
-function closeMaterial() { detailRequest++; item.value = null }
+onUnmounted(() => { clearInterval(poll); detailRequest++; listController?.abort() })
+function closeMaterial() { detailRequest++; item.value = null; resultId.value='' }
 watch(() => props.detail, async detail => {
   closeMaterial()
   uploadForm.value = null
   classificationForm.value = null
   filters.value = freshFilters()
-  if (detail) await applyDetail(detail)
-  else await load()
+  if (listFilter(detail) || !detail) await load()
+  else await Promise.all([load(),openRoute(detail)])
 })
 watch(() => props.subjectId, () => { filters.value.classId = ''; load() })
 </script>
 
 <template>
-  <section class="page-head">
-    <h1>{{ parseOnly ? '静态知识解析' : '文献原文管理' }}</h1>
+  <PageHeader :title="parseOnly ? '静态知识解析' : '文献原文管理'">
     <div v-if="!parseOnly" class="actions"><button class="button secondary" :disabled="!selectedRows.length" @click="editClassifications(selectedRows)">批量分类</button>
       <button v-if="session.admin" class="button primary" @click="openUpload()"><Upload :size="16" /> 手工上传</button></div>
-  </section>
+  </PageHeader>
   <p v-if="error" class="message error" role="alert">{{ error }}</p>
   <div :class="{ 'directory-layout': !parseOnly }">
-    <DirectoryTree v-if="!parseOnly" title="学科与疾病" all-label="全部原文" :nodes="groupNodes('SUBJECT')" :selected="filters.classId==='unlinked' ? 'unlinked' : subjectId" unassigned @select="filters.classId=''; emit('scope',$event); load()">
+    <DirectoryTree v-if="!parseOnly" title="学科与疾病" all-label="全部原文" :nodes="groupNodes('SUBJECT')" :selected="filters.classId==='unlinked' ? 'unlinked' : subjectId" unassigned @select="filters.classId=''; $event===subjectId ? load() : emit('scope',$event)">
       <button class="link" @click="emit('navigate','classifications','from-originals')">目录维护</button>
       <template #footer><button class="tree-entry" :class="{chosen:filters.classId==='unlinked'}" @click="showUnlinked">未关联病种</button></template>
     </DirectoryTree>
@@ -340,7 +373,7 @@ watch(() => props.subjectId, () => { filters.value.classId = ''; load() })
           :indeterminate="selectedRows.length > 0 && selectedRows.length < table.rows.length"
           @change="selectedRows = $event.target.checked ? table.rows.map(r => r.id) : []" /></th>
           <th>序号</th><th>{{ parseOnly ? '原文资料' : '资料名称' }}</th>
-          <template v-if="parseOnly"><th>解析意图 / 已生成</th><th>解析状态</th><th>生成知识</th><th>更新时间</th></template>
+          <template v-if="parseOnly"><th>解析意图 / 已生成</th><th>解析状态</th><th>生成知识</th><th>创建时间</th><th>更新时间</th></template>
           <template v-else><th>资料类型</th><th>知识类别</th><th>文件格式</th><th>获取方式</th><th>采集时间</th></template><th class="actions-cell">操作</th></tr></thead>
           <tbody><tr v-for="(row,i) in table.rows" :key="row.id">
             <td v-if="!parseOnly"><input type="checkbox" v-model="selectedRows" :value="row.id" :aria-label="'选择 ' + row.title" /></td>
@@ -349,8 +382,8 @@ watch(() => props.subjectId, () => { filters.value.classId = ''; load() })
               <small class="subline">{{ parseOnly ? row.formatCode : (row.sourceName || '') }}</small></td>
             <template v-if="parseOnly"><td>解析意图：{{ namesOf(row,'DOMAIN') }}<small class="subline">已生成：{{ row.generatedTypes.map(code=>categories.find(c=>c.code===code)?.name || code).join('、') || '暂无' }}</small></td><td>{{ parseStates[row.parseState] }}
               <small v-if="row.status !== 'APPROVED'" class="subline">{{ materialStates[row.status] }}原文</small></td>
-              <td><button v-if="row.knowledgeCount" class="link" @click="emit('navigate','knowledge','material:' + row.id)">{{ row.knowledgeCount }} 条</button><span v-else>0 条</span></td>
-              <td>{{ date(row.lastParsedAt) }}</td></template>
+              <td><button v-if="row.knowledgeCount" class="link" @click="openMaterial(row.id,'results')">{{ row.knowledgeCount }} 条</button><span v-else>0 条</span></td>
+              <td>{{ date(row.capturedAt) }}</td><td>{{ date(row.lastParsedAt) }}</td></template>
             <template v-else><td>{{ namesOf(row,'MATERIAL') }}</td><td>{{ namesOf(row,'DOMAIN') }}</td>
               <td>{{ row.formatCode === 'METADATA' ? '来源记录' : row.formatCode }}</td><td>{{ modes[row.acquireMode] || '—' }}</td><td>{{ date(row.capturedAt) }}</td></template>
             <td class="actions-cell"><div class="table-actions">
@@ -365,7 +398,13 @@ watch(() => props.subjectId, () => { filters.value.classId = ''; load() })
   </div>
   <UploadOriginal v-if="uploadForm" :task-id="uploadForm.taskId" :directory="directory" @close="uploadForm = null" @notice="emit('notice',$event)" @complete="uploaded" />
 
-  <Drawer v-if="item" :title="item.material.title" :subtitle="({parse:'AI解析 · 选择知识模板',results:'解析结果',progress:'解析进度'})[detailMode] || '原文详情'" wide :busy="busy" @close="closeMaterial">
+  <Knowledge v-if="item && detailMode==='results' && resultId" :session="session" :detail="resultId" :material-data="item"
+    :initial-flow="flow" :start-review="startReview" :back-label="parseOnly?'返回解析列表':'返回原文列表'" :directory="directory"
+    @flow="flow=$event" @reparse="openMaterial(item.material.id,'reparse')" @close="closeMaterial"
+    @changed="load(table.page)" @notice="emit('notice',$event)" @navigate="(view,id)=>emit('navigate',view,id)" />
+  <Drawer v-else-if="item" :title="item.material.title" :subtitle="({parse:'AI解析 · 选择知识模板',results:'解析结果',progress:'解析进度'})[detailMode] || '原文详情'" wide :busy="busy" @close="closeMaterial">
+    <ProcessingMode v-if="!item.material.archivedAt" v-model="flow" :stage="parseFocus?'results':'original'" :busy="busy || detailMode==='progress'"
+      :approved="item.material.status==='APPROVED'" :has-results="!!item.knowledge.total" :results="item.knowledge.total" @step="chooseStep" />
     <div class="toolbar">
       <StateBadge :state="item.material.archivedAt ? 'ARCHIVED' : item.material.status" :labels="{...materialStates,ARCHIVED:'已移除'}" />
       <div class="actions">
@@ -406,7 +445,7 @@ watch(() => props.subjectId, () => { filters.value.classId = ''; load() })
       <div class="toolbar"><h3>已生成的知识 · {{ item.knowledge.total }} 条</h3>
         <button v-if="!item.material.archivedAt && item.material.status === 'APPROVED' && item.parseState !== 'RUNNING'" class="link" @click="openMaterial(item.material.id,'append')">{{ item.parseState === 'FAILED' ? '重试其他模板' : '追加解析模板' }}</button></div>
       <ul class="simple-list"><li v-for="entry in item.knowledge.rows" :key="entry.id">
-        <button class="link" @click="emit('navigate', 'knowledge', entry.id)">{{ entry.title }}</button>
+        <button class="link" @click="showResult(entry.id)">{{ entry.title }}</button>
         <span>{{ categories.find(c => c.code === entry.typeCode)?.name || entry.typeCode }} · {{ knowledgeStates[entry.status] }} · {{ date(entry.updatedAt) }}</span>
         <button v-if="parseOnly" class="link" @click="emit('navigate','templates',entry.typeCode + ':' + (entry.knowledgeClass || ''))">查看模板</button>
       </li></ul>
@@ -418,7 +457,7 @@ watch(() => props.subjectId, () => { filters.value.classId = ''; load() })
     </section>
     <section v-else-if="detailMode === 'parse'" class="form-section form-grid">
       <h3><Sparkles :size="18" /> 生成设置</h3>
-      <p v-if="item.knowledge.total" class="muted">选择其他知识类型或子类可追加解析。选择已有模板将直接打开保存的结果。</p>
+      <p v-if="item.knowledge.total" class="muted">{{ forceNew?'重新解析将生成独立待审稿，已有结果可继续查看。':'已解析的模板和对象将直接打开保存的结果。' }}</p>
       <div class="two-fields">
         <label>知识类型<select v-model="chosen.typeCode" :disabled="busy" @change="chooseType">
           <option value="">选择 4.23 知识类型</option><option v-for="entry in categories" :key="entry.code" :value="entry.code">{{ entry.name }}</option>
@@ -427,6 +466,13 @@ watch(() => props.subjectId, () => { filters.value.classId = ''; load() })
           <option value="">选择知识子类</option><option v-for="entry in classes" :key="entry.code" :value="entry.code">{{ entry.name }}（{{ entry.code }}）</option>
         </select></label>
       </div>
+      <fieldset v-if="canAdd && targetKeys.length" class="form-choice"><legend>解析对象</legend>
+        <label v-if="targetKeys.length>1">关联字典<select v-model="targetRelation" :disabled="busy" @change="targetValues=[];targetNames={}">
+          <option v-for="key in targetKeys" :key="key" :value="key">{{ relations[key] || key }}</option></select></label>
+        <BusinessRelation :key="chosen.typeCode+'/'+targetRelation" :type="chosen.typeCode" :relation="targetRelation"
+          :label="relations[targetRelation] || targetRelation" v-model="targetValues" :editable="!busy" @choose="o=>targetNames[o.value]=o.name"/>
+        <small class="muted">每个选中的项目单独建稿。未选对象时按整篇原文建稿。</small>
+      </fieldset>
       <ul v-if="queue.length" class="simple-list"><li v-for="row in queue" :key="row.requestId">
         <strong>{{ row.label }}</strong><span>{{ row.error || (row.id ? '已生成' : '待生成') }}</span>
         <button v-if="row.id" class="link" :disabled="busy" @click="emit('navigate','knowledge',row.id)">查看知识</button>

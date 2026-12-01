@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { ArrowRight } from '@lucide/vue'
 import { list } from '../api'
 import { modes, scheduleText, taskState } from '../labels'
+import PageHeader from '../components/PageHeader.vue'
 
 const props = defineProps({ subjectId: String, directory: Array })
 const emit = defineEmits(['navigate'])
@@ -13,7 +14,7 @@ const steps = [
   ['知识采集管理','取得文件和网页正文','tasks','个任务','tasks',''],
   ['文献原文管理','查看原文、分类和来源','materials','份原文','materials','originals'],
   ['静态知识解析','按知识模板整理内容','unparsed','份未解析','production','unparsed'],
-  ['知识审核管理','跟踪提交、审核与发布','pendingKnowledge','条待审核','knowledge','pending'],
+  ['知识审核管理','审核生成内容并同步至 4.23','pendingKnowledge','条待审核','knowledge','pending'],
 ]
 const configuration = [
   ['知识来源配置','维护采集网址、授权和启用状态','sources'],
@@ -36,8 +37,9 @@ watch(() => props.subjectId, async (subjectId, _, cleanup) => {
 }, {immediate:true})
 </script>
 <template>
-  <p class="scope-caption">{{ scope }}</p>
-  <section class="page-head overview-heading"><h1>知识采集概览</h1></section>
+  <PageHeader title="知识采集概览">
+    <template #context><p class="scope-caption">{{ scope }}</p></template>
+  </PageHeader>
   <p v-if="error" class="message error" role="alert">{{ error }}</p>
   <section class="desk-panel flow-panel">
     <header><h2>知识采集与处理</h2><span>{{ scope }}</span></header>

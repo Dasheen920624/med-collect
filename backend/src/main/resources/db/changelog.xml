@@ -14,4 +14,5 @@
   <include file="010-review-publication.sql" relativeToChangelogFile="true"/>
   <include file="011-parse-template.sql" relativeToChangelogFile="true"/>
   <include file="012-material-archive.sql" relativeToChangelogFile="true"/>
+  <include file="013-parse-target.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

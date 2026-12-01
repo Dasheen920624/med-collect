@@ -299,7 +299,7 @@ class KnowledgeTemplates {
         String pdfSummaryKey = material.pdf() ? summaryKey : null;
         for (Field field : fields(layout)) {
             if (KnowledgeText.SOURCE.equals(field.id())) {
-                String citation = KnowledgeText.contentCitation(material, fields.get(KnowledgeText.SOURCE));
+                String citation = KnowledgeText.businessCitation(material, fields.get(KnowledgeText.SOURCE));
                 if (!citation.isBlank()) content.put(field.id(), "<p>" + HtmlUtils.htmlEscape(citation) + "</p>");
                 continue;
             }
@@ -307,7 +307,7 @@ class KnowledgeTemplates {
                 case "guideType" -> material.pdf() ? null : schema.category().name();
                 case "guideAuthor" -> material.pdf() ? null : material.authors();
                 case "publishTime" -> material.pdf() ? null : material.published();
-                case "organ" -> material.pdf() ? null : material.publisher();
+                case "organ" -> material.pdf() ? null : KnowledgeText.businessSource(material, fields.get(KnowledgeText.SOURCE));
                 default -> null;
             };
             if (!material.pdf() && !trim(fields.get(field.id())).isBlank()) value = fields.get(field.id());

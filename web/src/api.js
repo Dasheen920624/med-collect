@@ -1,4 +1,15 @@
 let csrf
+const catalog = new Map()
+
+// Only the shared 4.23 category names and class lists are cached. Reviews and drafts are live.
+export function categoryOptions(path = '/categories') {
+  const previous = catalog.get(path)
+  if (previous && previous.until > Date.now()) return previous.read
+  const entry = { until: Date.now() + 60000, read: api(path) }
+  catalog.set(path, entry)
+  entry.read.catch(() => { if (catalog.get(path) === entry) catalog.delete(path) })
+  return entry.read
+}
 
 export async function api(path, options = {}) {
   const method = options.method || 'GET'
@@ -12,7 +23,8 @@ export async function api(path, options = {}) {
     headers.set('Content-Type', 'application/json')
     body = JSON.stringify(body)
   }
-  const response = await fetch('/api' + path, { method, headers, body, credentials: 'same-origin' })
+  const response = await fetch('/api' + path, { method, headers, body, signal:options.signal, credentials: 'same-origin' })
+  if ((response.ok && ['/business-catalog/refresh','/login','/logout'].includes(path)) || response.status === 401) catalog.clear()
   if (response.status === 204) return null
   const result = response.headers.get('content-type')?.includes('json') ? await response.json() : null
   if (!response.ok) {
@@ -28,12 +40,12 @@ export async function api(path, options = {}) {
   return result
 }
 
-export function list(path, filters) {
+export function list(path, filters, options) {
   const query = new URLSearchParams()
   for (const [key, value] of Object.entries(filters)) {
     if (value !== '' && value !== undefined && value !== null) query.set(key, value)
   }
-  return api(path + '?' + query)
+  return api(path + '?' + query, options)
 }
 
 export async function login(username, password) {

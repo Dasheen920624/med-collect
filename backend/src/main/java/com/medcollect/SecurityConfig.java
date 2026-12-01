@@ -41,7 +41,8 @@ class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, "/api/sources/**", "/api/tasks/**", "/api/classifications",
                                 "/api/business-catalog/refresh", "/api/business-literature/*/collect", "/api/plans/**",
                                 "/api/materials/upload", "/api/materials/*/archive", "/api/runs/*/capture",
-                                "/api/knowledge/*/guide-revision", "/api/knowledge/*/content-revision").hasRole("ADMIN")
+                                "/api/knowledge/*/guide-revision", "/api/knowledge/*/content-revision",
+                                "/api/knowledge/*/metadata-revision").hasRole("ADMIN")
                         .requestMatchers(HttpMethod.PUT, "/api/sources/**", "/api/tasks/**",
                                 "/api/classifications/**", "/api/template-profiles/**").hasRole("ADMIN")
                         .anyRequest().authenticated())

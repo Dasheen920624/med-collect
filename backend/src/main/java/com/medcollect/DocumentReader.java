@@ -119,8 +119,45 @@ class DocumentReader {
     }
 
     String pdfForAnalysis(byte[] data) {
+        return pdfForAnalysis(data,null);
+    }
+
+    static String compactText(String text) {
+        return text.replaceAll("(?U)\\s+", "");
+    }
+
+    // For a selected dictionary item, search the whole text layer before applying the model input limit.
+    String pdfForAnalysis(byte[] data, String target) {
         try (var pdf = Loader.loadPDF(data)) {
-            return limit(pdfText(pdf, 40), 42_000);
+            if (target==null) return limit(pdfText(pdf, 40), 42_000);
+            record Passage(int page,int hits,String text) {}
+            var heading = compactText(target).toLowerCase(Locale.ROOT);
+            if (heading.isBlank()) return limit(pdfText(pdf,40),42_000);
+            var order = java.util.Comparator.comparingInt(Passage::hits).reversed().thenComparingInt(Passage::page);
+            var selected = new java.util.TreeSet<>(order);
+            var lead = new StringBuilder();
+            var stripper = new PDFTextStripper() {
+                @Override protected void writePage() throws IOException {
+                    var destination=output;
+                    var page=new StringWriter();
+                    output=page;
+                    try { super.writePage(); } finally { output=destination; }
+                    String text=page.toString();
+                    if (lead.length()<42_000) lead.append(limit(text+"\f",42_000-lead.length()));
+                    String compact=compactText(text).toLowerCase(Locale.ROOT);
+                    int hits=0;
+                    for (int at=compact.indexOf(heading);at>=0;at=compact.indexOf(heading,at+heading.length())) hits++;
+                    if (hits>0) {
+                        selected.add(new Passage(getCurrentPageNo(),hits,limit(text,5000)));
+                        if (selected.size()>8) selected.pollLast();
+                    }
+                }
+            };
+            stripper.setSortByPosition(true);
+            stripper.writeText(pdf,java.io.Writer.nullWriter());
+            if (selected.isEmpty()) return lead.toString();
+            return limit(limit(lead.toString(),1800)+"\f"+selected.stream().sorted(java.util.Comparator.comparingInt(Passage::page))
+                    .map(Passage::text).collect(java.util.stream.Collectors.joining("\f")),42_000);
         } catch (IOException e) {
             return "";
         }

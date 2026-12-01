@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { Plus, RefreshCw, Search } from '@lucide/vue'
 import { list, send } from '../api'
 import { date } from '../labels'
@@ -7,6 +7,7 @@ import Drawer from '../components/Drawer.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Pagination from '../components/Pagination.vue'
 import StateBadge from '../components/StateBadge.vue'
+import PageHeader from '../components/PageHeader.vue'
 
 const emit = defineEmits(['notice'])
 const roles = { ADMIN: '管理员', REVIEWER: '审核员' }
@@ -17,15 +18,20 @@ const loading = ref(false)
 const busy = ref(false)
 const error = ref('')
 const formError = ref('')
+let request
 
 async function load(page = 1) {
+  request?.abort()
+  const controller = request = new AbortController()
   loading.value = true
   error.value = ''
   try {
-    table.value = await list('/users', { query: query.value, page, size: 20 })
-  } catch (e) { error.value = e.message }
-  finally { loading.value = false }
+    const data=await list('/users', { query: query.value, page, size:20 },{signal:controller.signal})
+    if (request===controller) table.value=data
+  } catch (e) { if (e.name!=='AbortError' && request===controller) error.value = e.message }
+  finally { if (request===controller) loading.value = false }
 }
+onUnmounted(()=>request?.abort())
 
 function edit(account) {
   form.value = account ? { ...account, password: '' } : { username: '', password: '', role: 'REVIEWER' }
@@ -53,10 +59,10 @@ onMounted(() => load())
 </script>
 
 <template>
-  <section class="page-head">
-    <div><h1>用户管理</h1><p>添加账号、调整角色和状态，或重置密码。</p></div>
+  <PageHeader title="用户管理">
+    <template #description><p>添加账号、调整角色和状态，或重置密码。</p></template>
     <button class="button primary" @click="edit()"><Plus :size="18" /> 新建账号</button>
-  </section>
+  </PageHeader>
   <p v-if="error" class="message error" role="alert">{{ error }}</p>
   <section class="panel">
     <div class="panel-head">

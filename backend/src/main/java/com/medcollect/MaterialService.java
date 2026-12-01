@@ -153,6 +153,18 @@ class MaterialService {
     record LibraryRow(@com.fasterxml.jackson.annotation.JsonUnwrapped LibraryItem material, List<String> classIds, List<String> generatedTypes) {}
     private record Assignment(String materialId, String classId) {}
 
+    record Choice(String id, String title) {}
+    Page<Choice> choices(String query, String subjectId, int page, int size) {
+        var params = new HashMap<String,Object>();
+        String from = "FROM mc_material m WHERE m.archived_at IS NULL AND EXISTS (SELECT 1 FROM mc_knowledge k WHERE k.material_id=m.id)";
+        if (!trim(query).isBlank()) {
+            from += " AND INSTR(LOWER(m.title),:q)>0";
+            params.put("q",query.strip().toLowerCase(Locale.ROOT));
+        }
+        from += Classifications.subjectScope("m.id",subjectId,params);
+        return store.page("m.id,m.title",from,"m.captured_at DESC,m.id",params,page,size,Choice.class);
+    }
+
     static final long PARSE_TIMEOUT = java.time.Duration.ofMinutes(30).toMillis();
     private static final String LIBRARY_FROM = """
                 FROM (SELECT s.*,
