@@ -250,6 +250,7 @@ onUnmounted(() => {
             @navigate="go" @notice="announce" />
         </div>
       </main>
+      <div id="workspace-page-pagination"></div>
       <div id="workspace-reader"></div>
       </div>
     </div>

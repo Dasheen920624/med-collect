@@ -185,9 +185,11 @@ class Store {
         int current = Math.clamp(page, 1, 10_000);
         int limit = Math.clamp(size, 1, 100);
         long total = db.sql("SELECT COUNT(*) " + from).params(filters).query(Long.class).single();
+        long offset = (long) (current - 1) * limit;
+        if (offset >= total) return new Page<>(List.of(), total, current, limit);
         List<T> rows = db.sql("SELECT " + columns + " " + from + " ORDER BY " + order
                         + " OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY")
-                .params(filters).param("offset", (long) (current - 1) * limit).param("limit", limit)
+                .params(filters).param("offset", offset).param("limit", limit)
                 .query(rowType).list();
         return new Page<>(rows, total, current, limit);
     }
@@ -202,7 +204,7 @@ class Store {
                 SELECT task_counts.tasks, material_counts.materials, material_counts.pending_materials,
                        knowledge_counts.pending_knowledge, knowledge_counts.synced, material_counts.metadata,
                        material_counts.unparsed, knowledge_counts.ready_to_sync, knowledge_counts.sync_failed,
-                       knowledge_counts.written, knowledge_counts.skipped
+                       knowledge_counts.written, knowledge_counts.skipped, knowledge_counts.business_records
                 FROM (SELECT COUNT(*) tasks FROM %s) task_counts
                 CROSS JOIN (SELECT COUNT(CASE WHEN m.format_code <> 'METADATA' THEN 1 END) materials,
                        COUNT(CASE WHEN m.status = 'PENDING' THEN 1 END) pending_materials,
@@ -215,6 +217,7 @@ class Store {
                        COUNT(CASE WHEN k.status = 'APPROVED' THEN 1 END) ready_to_sync,
                        COUNT(CASE WHEN k.status = 'SYNC_FAILED' THEN 1 END) sync_failed,
                        COUNT(CASE WHEN k.status = 'SYNCED' AND COALESCE(k.sync_phase, '-') <> 'SKIPPED' THEN 1 END) written,
+                       COUNT(DISTINCT CASE WHEN k.status = 'SYNCED' AND COALESCE(k.sync_phase, '-') <> 'SKIPPED' THEN k.remote_id END) business_records,
                        COUNT(CASE WHEN k.status = 'SYNCED' AND k.sync_phase = 'SKIPPED' THEN 1 END) skipped
                     FROM %s) knowledge_counts
                 """.formatted(tasks, materials, knowledge)).params(params).query(Dashboard.class).single();

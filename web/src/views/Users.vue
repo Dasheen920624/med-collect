@@ -1,37 +1,24 @@
 <script setup>
-import { onMounted, onUnmounted, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { Plus, RefreshCw, Search } from '@lucide/vue'
-import { list, send } from '../api'
+import { send } from '../api'
+import { usePagedList } from '../usePagedList'
 import { date } from '../labels'
 import Drawer from '../components/Drawer.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Pagination from '../components/Pagination.vue'
+import ListViewport from '../components/ListViewport.vue'
 import StateBadge from '../components/StateBadge.vue'
 import PageHeader from '../components/PageHeader.vue'
 
 const emit = defineEmits(['notice'])
 const roles = { ADMIN: '管理员', REVIEWER: '审核员' }
-const table = ref({ rows: [], total: 0, page: 1, size: 20 })
 const query = ref('')
 const form = ref(null)
-const loading = ref(false)
 const busy = ref(false)
 const error = ref('')
 const formError = ref('')
-let request
-
-async function load(page = 1) {
-  request?.abort()
-  const controller = request = new AbortController()
-  loading.value = true
-  error.value = ''
-  try {
-    const data=await list('/users', { query: query.value, page, size:20 },{signal:controller.signal})
-    if (request===controller) table.value=data
-  } catch (e) { if (e.name!=='AbortError' && request===controller) error.value = e.message }
-  finally { if (request===controller) loading.value = false }
-}
-onUnmounted(()=>request?.abort())
+const { table, loading, scrollKey, load, search } = usePagedList('/users', 20, error)
 
 function edit(account) {
   form.value = account ? { ...account, password: '' } : { username: '', password: '', role: 'REVIEWER' }
@@ -64,16 +51,16 @@ onMounted(() => load())
     <button class="button primary" @click="edit()"><Plus :size="18" /> 新建账号</button>
   </PageHeader>
   <p v-if="error" class="message error" role="alert">{{ error }}</p>
-  <section class="panel">
+  <section class="panel list-panel">
     <div class="panel-head">
       <h2>用户列表</h2>
       <button class="icon-button" aria-label="刷新用户" :disabled="loading" @click="load(table.page)"><RefreshCw :size="17" /></button>
     </div>
-    <form class="filters" @submit.prevent="load()">
+    <form class="filters" @submit.prevent="search({query})">
       <label class="search"><Search :size="17" /><input v-model.trim="query" aria-label="搜索账号" maxlength="80" placeholder="搜索账号" /></label>
       <button class="button secondary" :disabled="loading">搜索</button>
     </form>
-    <div v-if="table.rows.length" class="table-wrap">
+    <ListViewport v-if="table.rows.length" label="用户列表" :reset-key="scrollKey" :busy="loading">
       <table>
         <thead><tr><th>账号</th><th>角色</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
         <tbody><tr v-for="account in table.rows" :key="account.id">
@@ -83,9 +70,9 @@ onMounted(() => load())
           <td><button class="link" @click="edit(account)">编辑</button></td>
         </tr></tbody>
       </table>
-    </div>
+    </ListViewport>
     <EmptyState v-else :title="loading ? '正在读取用户' : '暂无匹配的用户'" />
-    <Pagination v-bind="table" @change="load" />
+    <Pagination v-bind="table" pinned :busy="loading" @change="load" />
   </section>
 
   <Drawer v-if="form" :title="form.id ? '编辑账号' : '新建账号'" :busy="busy" @close="form = null">

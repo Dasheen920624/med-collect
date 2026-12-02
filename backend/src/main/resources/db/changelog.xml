@@ -16,4 +16,5 @@
   <include file="012-material-archive.sql" relativeToChangelogFile="true"/>
   <include file="013-parse-target.sql" relativeToChangelogFile="true"/>
   <include file="014-parse-queue.sql" relativeToChangelogFile="true"/>
+  <include file="015-review-lists.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

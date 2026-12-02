@@ -4,6 +4,7 @@ import { Plus, RefreshCw, Search } from '@lucide/vue'
 import { api, send } from '../api'
 import DirectoryTree from '../components/DirectoryTree.vue'
 import Pagination from '../components/Pagination.vue'
+import ListViewport from '../components/ListViewport.vue'
 import Drawer from '../components/Drawer.vue'
 import EmptyState from '../components/EmptyState.vue'
 import StateBadge from '../components/StateBadge.vue'
@@ -46,8 +47,10 @@ const rows = computed(() => {
   return groupNodes.value.filter(n => n.parentId === current.value.id)
 })
 const visible = computed(() => rows.value.slice((page.value-1)*size.value,page.value*size.value))
+const scrollKey = computed(() => JSON.stringify([group.value, selected.value, query.value, page.value, size.value]))
 watch(group, () => { selected.value = ''; query.value = ''; page.value = 1 })
 watch([selected,query], () => { page.value = 1 })
+watch(() => rows.value.length, count => { page.value = Math.min(page.value, Math.max(1, Math.ceil(count / size.value))) })
 function adjacent(node, offset) {
   const siblings = siblingsOf(node).filter(n=>!n.remoteKey)
   return siblings[siblings.findIndex(n => n.id === node.id)+offset]
@@ -126,10 +129,10 @@ onMounted(load)
   <div class="directory-layout">
     <DirectoryTree :key="group" :title="groups[group]" :nodes="groupNodes" :all-label="group === 'SUBJECT' ? '全部学科' : '全部分类'"
       :selected="selected" @select="selected=$event;query=''" />
-    <section class="panel"><div class="panel-head"><h2>{{ current?.name || groups[group] }}</h2>
+    <section class="panel list-panel"><div class="panel-head"><h2>{{ current?.name || groups[group] }}</h2>
       <button v-if="props.session.admin" class="button primary" @click="edit()"><Plus :size="16" />{{ addLabel }}</button></div>
       <div class="filters"><label class="search"><Search :size="15" /><input v-model.trim="query" placeholder="搜索分类名称或编码" aria-label="搜索分类" /></label></div>
-      <div v-if="rows.length" class="table-wrap"><table class="classification-list"><thead><tr><th>序号</th><th>名称</th><th v-if="group!=='MATERIAL'">{{ group==='SUBJECT' && !selected ? '病种数量' : '直属下级' }}</th><th>对应编码</th><th>状态</th><th class="usage-cell">使用情况</th><th class="actions-cell">操作</th></tr></thead>
+      <ListViewport v-if="visible.length" label="分类列表" :reset-key="scrollKey"><table class="classification-list"><thead><tr><th>序号</th><th>名称</th><th v-if="group!=='MATERIAL'">{{ group==='SUBJECT' && !selected ? '病种数量' : '直属下级' }}</th><th>对应编码</th><th>状态</th><th class="usage-cell">使用情况</th><th class="actions-cell">操作</th></tr></thead>
         <tbody><tr v-for="(node,i) in visible" :key="node.id"><td>{{ (page-1)*size+i+1 }}</td>
           <td><button class="link" @click="selected=node.id;query=''">{{ node.name }}</button></td>
           <td v-if="group!=='MATERIAL'">{{ groupNodes.filter(n => n.parentId === node.id).length }}</td><td>{{ node.businessCode || '—' }}<small class="subline">{{ node.remoteKey ? '4.23 业务目录' : '采集端维护' }}</small></td>
@@ -138,9 +141,9 @@ onMounted(load)
           <td class="actions-cell"><span v-if="node.remoteKey" class="muted">随业务同步</span><div v-else-if="props.session.admin" class="table-actions"><button class="link" @click="edit(node)">编辑</button>
             <button class="link" :disabled="busy" @click="toggle(node)">{{ node.enabled ? '停用' : '启用' }}</button>
             <button v-if="adjacent(node,-1)" class="link" :disabled="busy" @click="move(node,-1)">上移</button><button v-if="adjacent(node,1)" class="link" :disabled="busy" @click="move(node,1)">下移</button></div><span v-else>—</span></td>
-        </tr></tbody></table></div>
+        </tr></tbody></table></ListViewport>
       <EmptyState v-else title="暂无匹配分类" />
-      <Pagination :page="page" :size="size" :total="rows.length" resizable @change="page=$event" @resize="size=$event;page=1" />
+      <Pagination :page="page" :size="size" :total="rows.length" pinned resizable @change="page=$event" @resize="size=$event;page=1" />
     </section>
   </div>
   <Drawer v-if="form" :title="form.id ? '编辑' + classificationName(form.groupCode,form.parentId) : addLabel" :busy="busy" @close="form = null">

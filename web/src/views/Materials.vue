@@ -1,7 +1,8 @@
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Download, ExternalLink, FileText, Search, Sparkles, Upload } from '@lucide/vue'
-import { api, categoryOptions, list, original, send } from '../api'
+import { api, categoryOptions, original, send } from '../api'
+import { usePagedList } from '../usePagedList'
 import { date, dateRange, knowledgeStates, materialStates, modes, relations, selection, size } from '../labels'
 import PdfReader from '../components/PdfReader.vue'
 import DirectoryTree from '../components/DirectoryTree.vue'
@@ -10,6 +11,7 @@ import Drawer from '../components/Drawer.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Events from '../components/Events.vue'
 import Pagination from '../components/Pagination.vue'
+import ListViewport from '../components/ListViewport.vue'
 import StateBadge from '../components/StateBadge.vue'
 import OriginalLink from '../components/OriginalLink.vue'
 import PageHeader from '../components/PageHeader.vue'
@@ -37,12 +39,10 @@ async function removeMaterial() {
   } catch (e) { panelError.value = e.message }
   finally { busy.value = false }
 }
-const table = ref({ rows: [], total: 0, page: 1, size: 10 })
 const freshFilters = () => ({ query: '', status: '', format: '', classId: '', originalsOnly: false,
   domainId: '', materialTypeId: '', acquireMode: '', parsed: '', parseState:'', from: '', until: '' })
 const parseStates = { UNPARSED:'未解析', RUNNING:'处理中', COMPLETED:'已完成', CHECK:'需核对', FAILED:'失败' }
 const filters = ref(freshFilters())
-const pageSize = ref(10)
 const detailMode = ref('original')
 const flow = ref('single'), resultId = ref(''), forceNew=ref(false)
 const targetRelation=ref(''), targetValues=ref([]), targetNames=ref({})
@@ -74,7 +74,7 @@ const rowAction = row => parseAction(row.parseState, row.knowledgeCount, row.sta
 const jobStates = { QUEUED:'排队中', RUNNING:'解析中', COMPLETED:'已完成', FAILED:'失败' }
 const refreshingProgress = ref(false)
 let detailRequest = 0, poll
-let request = 0, listController
+let nextScopeClass = ''
 const groups = { SUBJECT: '学科病种', DOMAIN: '知识类别', MATERIAL: '资料类型' }
 const formats = ['PDF', 'HTML', 'DOCX', 'TXT', 'CSV', 'XLS', 'XLSX', 'METADATA']
 const classifications = computed(() => props.directory || [])
@@ -126,7 +126,9 @@ const preview = ref(false)
 const showExtract = ref(false)
 const error = ref('')
 const panelError = ref('')
-const loading = ref(false)
+const { table, loading, scrollKey, search, load, resize } = usePagedList('/materials', 10, error, (result, replaced) => {
+  selectedRows.value = replaced ? [] : selectedRows.value.filter(id => result.rows.some(row => row.id === id))
+})
 const busy = ref(false)
 const category = computed(() => categories.value.find(entry => entry.code === chosen.value.typeCode))
 const currentClassOptions = computed(() => classifications.value.filter(node => node.groupCode === classificationForm.value?.groupCode
@@ -163,28 +165,20 @@ async function saveClassifications() {
   finally { busy.value = false }
 }
 
-async function showUnlinked() {
+function showUnlinked() {
   const parent = groupNodes('SUBJECT').find(n=>n.id===props.subjectId)?.parentId
   if (parent || props.subjectId==='unassigned') {
+    nextScopeClass = 'unlinked'
     emit('scope',parent || '')
-    await nextTick()
+    return
   }
   filters.value.classId='unlinked'
-  await load()
+  searchMaterials()
 }
 
-async function load(page = 1) {
-  const seq = ++request
-  listController?.abort()
-  listController=new AbortController()
-  loading.value = true
-  try {
-    const { from, until, ...rest } = filters.value
-    const result = await list('/materials', { ...rest, ...dateRange(from,until), subjectId: props.subjectId,
-      originalsOnly: props.parseOnly || rest.originalsOnly, page, size: pageSize.value },{signal:listController.signal})
-    if (seq === request) { table.value = result; selectedRows.value = []; error.value = '' }
-  } catch (e) { if (seq === request && e.name!=='AbortError') error.value = e.message }
-  finally { if (seq === request) loading.value = false }
+function searchMaterials() {
+  const { from, until, ...rest } = filters.value
+  return search({ ...rest, ...dateRange(from,until), subjectId: props.subjectId, originalsOnly: props.parseOnly || rest.originalsOnly })
 }
 
 async function openMaterial(id, purpose = '') {
@@ -255,7 +249,7 @@ function openUpload(taskId = '') { uploadForm.value = { taskId } }
 
 async function uploaded(result) {
   uploadForm.value = null
-  await load()
+  await load(1)
   if (result.receipts.length === 1) await openMaterial(result.receipts[0].materialId)
 }
 
@@ -365,20 +359,24 @@ onMounted(async () => {
   }, 5000)
   const filtered=listFilter(props.detail)
   const detail=props.detail
-  await Promise.all([load(), categoryOptions().then(value => { categories.value = value }).catch(e => { error.value = e.message })])
+  await Promise.all([searchMaterials(), categoryOptions().then(value => { categories.value = value }).catch(e => { error.value = e.message })])
   if (!filtered && detail===props.detail) await openRoute(detail)
 })
-onUnmounted(() => { clearInterval(poll); detailRequest++; listController?.abort() })
+onUnmounted(() => { clearInterval(poll); detailRequest++ })
 function closeMaterial() { detailRequest++; item.value = null; resultId.value='' }
 watch(() => props.detail, async detail => {
   closeMaterial()
   uploadForm.value = null
   classificationForm.value = null
   filters.value = freshFilters()
-  if (listFilter(detail) || !detail) await load()
-  else await Promise.all([load(),openRoute(detail)])
+  if (listFilter(detail) || !detail) await searchMaterials()
+  else await Promise.all([searchMaterials(),openRoute(detail)])
 })
-watch(() => props.subjectId, () => { filters.value.classId = ''; load() })
+watch(() => props.subjectId, () => {
+  filters.value.classId = nextScopeClass
+  nextScopeClass = ''
+  searchMaterials()
+})
 </script>
 
 <template>
@@ -387,13 +385,13 @@ watch(() => props.subjectId, () => { filters.value.classId = ''; load() })
       <button v-if="session.admin" class="button primary" @click="openUpload()"><Upload :size="16" /> 手工上传</button></div>
   </PageHeader>
   <p v-if="error" class="message error" role="alert">{{ error }}</p>
-  <div :class="{ 'directory-layout': !parseOnly }">
-    <DirectoryTree v-if="!parseOnly" title="学科与疾病" all-label="全部原文" :nodes="groupNodes('SUBJECT')" :selected="filters.classId==='unlinked' ? 'unlinked' : subjectId" unassigned @select="filters.classId=''; $event===subjectId ? load() : emit('scope',$event)">
+  <div :class="parseOnly ? 'single-list-layout' : 'directory-layout'">
+    <DirectoryTree v-if="!parseOnly" title="学科与疾病" all-label="全部原文" :nodes="groupNodes('SUBJECT')" :selected="filters.classId==='unlinked' ? 'unlinked' : subjectId" unassigned @select="filters.classId=''; $event===subjectId ? searchMaterials() : emit('scope',$event)">
       <button class="link" @click="emit('navigate','classifications','from-originals')">目录维护</button>
       <template #footer><button class="tree-entry" :class="{chosen:filters.classId==='unlinked'}" @click="showUnlinked">未关联病种</button></template>
     </DirectoryTree>
-    <section class="panel">
-      <form class="filters" @submit.prevent="load()">
+    <section class="panel list-panel">
+      <form class="filters" @submit.prevent="searchMaterials">
         <label class="search"><Search :size="15" /><input v-model.trim="filters.query" maxlength="400" aria-label="检索原文" placeholder="搜索资料名称、来源或 DOI" /></label>
         <select v-model="filters.materialTypeId" aria-label="资料类型"><option value="">全部资料类型</option><option v-for="n in groupNodes('MATERIAL')" :key="n.id" :value="n.id">{{ n.name }}</option></select>
         <select v-model="filters.domainId" aria-label="知识类别"><option value="">全部知识类别</option><option v-for="n in groupNodes('DOMAIN')" :key="n.id" :value="n.id">{{ classPath(n) }}</option></select>
@@ -405,10 +403,10 @@ watch(() => props.subjectId, () => { filters.value.classId = ''; load() })
         </template>
         <select v-model="filters.status" aria-label="原文审核状态"><option value="">全部原文审核状态</option><option v-for="s in selection(materialStates)" :key="s.value" :value="s.value">{{ s.label }}</option></select>
         <label v-if="!parseOnly" class="check"><input v-model="filters.originalsOnly" type="checkbox" /> 仅含原件</label>
-        <button class="button primary" :disabled="loading">查询</button><button type="button" class="button secondary" @click="filters = freshFilters(); load()">重置</button>
-        <button v-if="filters.classId" type="button" class="link" @click="filters.classId = ''; load()">清除分类筛选</button>
+        <button class="button primary" :disabled="loading">查询</button><button type="button" class="button secondary" @click="filters = freshFilters(); searchMaterials()">重置</button>
+        <button v-if="filters.classId" type="button" class="link" @click="filters.classId = ''; searchMaterials()">清除分类筛选</button>
       </form>
-      <div v-if="table.rows.length" class="table-wrap">
+      <ListViewport v-if="table.rows.length" :label="parseOnly ? '解析列表' : '原文列表'" :reset-key="scrollKey" :busy="loading">
         <table :class="parseOnly ? 'production-list' : 'materials-list'"><thead><tr><th v-if="!parseOnly"><input type="checkbox" aria-label="选择当前页资料" :checked="selectedRows.length === table.rows.length"
           :indeterminate="selectedRows.length > 0 && selectedRows.length < table.rows.length"
           @change="selectedRows = $event.target.checked ? table.rows.map(r => r.id) : []" /></th>
@@ -431,9 +429,9 @@ watch(() => props.subjectId, () => { filters.value.classId = ''; load() })
                 <a :href="original(row.id)" :aria-label="'下载原件：'+row.title">下载</a></template>
               <button class="link" @click="openMaterial(row.id,rowAction(row))">{{ actionLabels[rowAction(row)] }}</button>
             </div></td>
-          </tr></tbody></table></div>
+          </tr></tbody></table></ListViewport>
       <EmptyState v-else :title="loading ? '正在查询原文' : '暂无匹配原文'" />
-      <Pagination v-bind="table" resizable @change="load" @resize="pageSize = $event; load()" />
+      <Pagination v-bind="table" pinned resizable :busy="loading" @change="load" @resize="resize" />
     </section>
   </div>
   <UploadOriginal v-if="uploadForm" :task-id="uploadForm.taskId" :directory="directory" @close="uploadForm = null" @notice="emit('notice',$event)" @complete="uploaded" />

@@ -1,25 +1,25 @@
 <script setup>
 import BusinessLibrary from '../components/BusinessLibrary.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { History, Play, RefreshCw, Sparkles, Upload } from '@lucide/vue'
+import { History, Play, RefreshCw, Search, Sparkles, Upload } from '@lucide/vue'
 import { api, list, send } from '../api'
+import { usePagedList } from '../usePagedList'
 import { date, dateRange, modes, resultStates, runStates, scheduleText } from '../labels'
 import Drawer from '../components/Drawer.vue'
 import EmptyState from '../components/EmptyState.vue'
 import UploadOriginal from '../components/UploadOriginal.vue'
 import Events from '../components/Events.vue'
 import Pagination from '../components/Pagination.vue'
+import ListViewport from '../components/ListViewport.vue'
 import StateBadge from '../components/StateBadge.vue'
 import PageHeader from '../components/PageHeader.vue'
 
 const props = defineProps({ session: Object, detail: String, subjectId: String, directory: Array })
 const emit = defineEmits(['navigate', 'notice'])
-const table = ref({ rows: [], total: 0, page: 1, size: 10 })
 const initialFilters = () => ({ query: '', mode: '', sourceId: '', enabled: '', state: '', from: '', until: '' })
 const filters = ref(initialFilters())
-const pageSize = ref(10)
 const uploadTask = ref(null)
-let request = 0, listController, sourceRead
+let sourceRead
 const sources = ref([])
 function loadSources() {
   sourceRead ||= api('/sources/choices').then(items=>{sources.value=items}).catch(e=>{error.value=e.message;sourceRead=null})
@@ -36,7 +36,7 @@ const suggestions = ref([])
 const error = ref('')
 const drawerError = ref('')
 const busy = ref(false)
-const loading = ref(false)
+const { table, loading, scrollKey, search, load, resize } = usePagedList('/tasks', 10, error)
 let poll
 const scheduleModes = { MANUAL: '手动执行', INTERVAL: '按间隔执行', ONCE: '单次定时', DAILY: '每日定时' }
 
@@ -50,17 +50,9 @@ function taskInput(mode = 'URL') {
     resultLimit: 8, intervalMinutes: 0, enabled: true }
 }
 
-async function load(page = table.value.page) {
-  const seq = ++request
-  listController?.abort()
-  listController = new AbortController()
-  loading.value = true
-  try {
-    const { from, until, ...rest } = filters.value
-    const result = await list('/tasks', { ...rest, ...dateRange(from, until), subjectId: props.subjectId, page, size: pageSize.value },{signal:listController.signal})
-    if (seq === request) { table.value = result; error.value = '' }
-  } catch (e) { if (seq === request && e.name!=='AbortError') error.value = e.message }
-  finally { if (seq === request) loading.value = false }
+function searchTasks() {
+  const { from, until, ...rest } = filters.value
+  return search({ ...rest, ...dateRange(from, until), subjectId: props.subjectId })
 }
 
 async function edit(task, quick = '') {
@@ -225,13 +217,13 @@ async function applyDetail(detail) {
   else if (detail?.startsWith('source:')) {
     filters.value.sourceId = detail.slice(7)
     loadSources()
-    await load(1)
+    await searchTasks()
   }
   else if (detail) await openTask(detail)
 }
 
 onMounted(() => {
-  if (!props.detail?.startsWith('source:')) load()
+  if (!props.detail?.startsWith('source:')) searchTasks()
   applyDetail(props.detail)
   poll = setInterval(async () => {
     if (document.hidden || busy.value || loading.value) return
@@ -242,17 +234,17 @@ onMounted(() => {
     if (selectedTask.value?.runs.some(run => run.status === 'RUNNING')) await openTask(selectedTask.value.task.id)
   }, 2800)
 })
-onUnmounted(() => { clearInterval(poll); listController?.abort() })
+onUnmounted(() => clearInterval(poll))
 watch(() => props.detail, async detail => {
   selectedTask.value = null
   selectedRun.value = null
   history.value = null
   editing.value = null
   filters.value = initialFilters()
-  if (detail) await applyDetail(detail)
-  else await load(1)
+  if (!detail?.startsWith('source:')) searchTasks()
+  await applyDetail(detail)
 })
-watch(() => props.subjectId, () => load(1))
+watch(() => props.subjectId, searchTasks)
 
 function resultText(r) {
   if (!r) return '—'
@@ -270,14 +262,15 @@ function resultText(r) {
     </div>
   </PageHeader>
   <p v-if="error" class="message error" role="alert">{{ error }}</p>
-  <section class="panel">
+  <section class="panel list-panel">
     <div class="panel-head"><h2>采集任务列表</h2><div class="actions">
       <button class="link" @click="showHistory()"><History :size="15" /> 执行记录</button>
       <button v-if="session.admin" class="link" @click="edit(null,'EUROPE_PMC')">文献检索</button>
       <button v-if="session.cdssConfigured" class="link" @click="businessLibrary=true">从 4.23 导入文献</button>
       <button v-if="session.admin" class="link" @click="openPlanner"><Sparkles :size="15" /> 智能规划</button>
       <button class="icon-button" aria-label="刷新任务" :disabled="loading" @click="load()"><RefreshCw :size="15" /></button></div></div>
-    <form class="filters" @submit.prevent="load(1)">
+    <form class="filters" @submit.prevent="searchTasks">
+      <label class="search"><Search :size="15" /><input v-model.trim="filters.query" aria-label="搜索任务" placeholder="搜索任务或采集内容" maxlength="400" /></label>
       <label class="filter-field">任务状态<select v-model="filters.state"><option value="">全部状态</option>
         <option value="WAITING">待执行</option><option v-for="(name,k) in runStates" :key="k" :value="k">{{ name }}</option></select></label>
       <label class="filter-field">采集方式<select v-model="filters.mode"><option value="">全部方式</option>
@@ -285,15 +278,14 @@ function resultText(r) {
       <label class="filter-field">创建时间<input v-model="filters.from" aria-label="创建开始日期" type="date" :max="filters.until" /></label>
       <span>至</span><input v-model="filters.until" aria-label="创建结束日期" type="date" :min="filters.from" />
       <button class="button primary" :disabled="loading">查询</button>
-      <button type="button" class="button secondary" @click="filters = initialFilters(); load(1)">重置</button>
+      <button type="button" class="button secondary" @click="filters = initialFilters(); searchTasks()">重置</button>
       <details class="extra-filters"><summary>更多筛选</summary><div class="actions">
-        <input v-model.trim="filters.query" aria-label="搜索任务" placeholder="搜索任务或采集内容" maxlength="400" />
         <select v-model="filters.sourceId" aria-label="资料来源" @focus="loadSources"><option value="">全部资料来源</option>
           <option v-for="s in sources" :key="s.id" :value="s.id">{{ s.name }}</option></select>
         <select v-model="filters.enabled" aria-label="计划状态"><option value="">全部计划状态</option><option value="true">已启用</option><option value="false">已暂停</option></select>
       </div></details>
     </form>
-    <div v-if="table.rows.length" class="table-wrap">
+    <ListViewport v-if="table.rows.length" label="采集任务列表" :reset-key="scrollKey" :busy="loading">
       <table class="task-list"><thead><tr><th>序号</th><th>任务标题</th><th>创建者</th><th>采集方式</th><th>创建时间</th><th>执行计划</th><th>采集结果</th><th>状态</th><th class="actions-cell">操作</th></tr></thead>
         <tbody><tr v-for="(task,i) in table.rows" :key="task.id">
           <td>{{ (table.page - 1) * table.size + i + 1 }}</td><td><button class="link" @click="openTask(task.id)">{{ task.name }}</button></td>
@@ -307,9 +299,9 @@ function resultText(r) {
           </div></td>
         </tr></tbody>
       </table>
-    </div>
+    </ListViewport>
     <EmptyState v-else :title="loading ? '正在读取任务' : '暂无匹配任务'" />
-    <Pagination v-bind="table" resizable @change="load" @resize="pageSize = $event; load(1)" />
+    <Pagination v-bind="table" pinned resizable :busy="loading" @change="load" @resize="resize" />
   </section>
   <UploadOriginal v-if="uploadTask !== null" :task-id="uploadTask" :directory="directory" @notice="emit('notice',$event)" @close="uploadTask = null"
     @complete="uploadTask = null; load(1); openTask($event.taskId)" />

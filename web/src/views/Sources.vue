@@ -2,8 +2,10 @@
 import { onMounted, ref } from 'vue'
 import { Plus } from '@lucide/vue'
 import { list, send } from '../api'
+import { usePagedList } from '../usePagedList'
 import Events from '../components/Events.vue'
 import Pagination from '../components/Pagination.vue'
+import ListViewport from '../components/ListViewport.vue'
 import Drawer from '../components/Drawer.vue'
 import EmptyState from '../components/EmptyState.vue'
 import StateBadge from '../components/StateBadge.vue'
@@ -12,17 +14,14 @@ import PageHeader from '../components/PageHeader.vue'
 defineProps({ session: Object })
 const emit = defineEmits(['notice', 'navigate'])
 const accessLabels = { PUBLIC: '公开', PENDING: '待授权', AUTHORIZED: '已授权' }
-const table = ref({ rows:[], total:0, page:1, size:10 })
 const query = ref('')
-const loading = ref(false)
-let sequence = 0
 const form = ref(null)
 const issue = ref('')
 const formIssue = ref('')
 const busy = ref(false)
 const usage = ref(null)
 const logs = ref(null)
-const size = ref(10)
+const { table, loading, scrollKey, load, search, resize } = usePagedList('/sources/page', 10, issue)
 async function history(p = 1) {
   try { logs.value = await list('/sources/events',{page:p,size:20}) } catch (e) { issue.value = e.message }
 }
@@ -31,16 +30,6 @@ async function toggle(source) {
   try { await send('/sources/'+source.id+'/state',{enabled:!source.enabled},'PUT'); await load() }
   catch (e) { issue.value = e.message }
   finally { busy.value = false }
-}
-
-async function load(page = table.value.page) {
-  const current = ++sequence
-  loading.value = true
-  try {
-    const data = await list('/sources/page',{query:query.value,page,size:size.value})
-    if (current === sequence) { table.value = data; issue.value = '' }
-  } catch (e) { if (current === sequence) issue.value = e.message }
-  finally { if (current === sequence) loading.value = false }
 }
 
 function edit(source) {
@@ -77,19 +66,19 @@ onMounted(load)
       <button class="button secondary" @click="history()">操作日志</button></div>
   </PageHeader>
   <p v-if="issue" class="message error" role="alert">{{ issue }}</p>
-  <section class="panel"><form class="filters" @submit.prevent="load(1)">
+  <section class="panel list-panel"><form class="filters" @submit.prevent="search({query})">
     <input v-model.trim="query" type="search" maxlength="400" aria-label="搜索来源" placeholder="搜索来源名称、地址或备注" />
-    <button class="button primary" :disabled="loading">查询</button><button type="button" class="button secondary" @click="query='';load(1)">重置</button>
-  </form><div v-if="table.rows.length" class="table-wrap">
+    <button class="button primary" :disabled="loading">查询</button><button type="button" class="button secondary" @click="query='';search({query})">重置</button>
+  </form><ListViewport v-if="table.rows.length" label="来源列表" :reset-key="scrollKey" :busy="loading">
     <table class="source-list"><thead><tr><th>序号</th><th>来源名称</th><th>采集地址</th><th>授权状态</th><th>状态</th><th>备注</th><th class="usage-cell">使用情况</th><th v-if="session.admin" class="actions-cell">操作</th></tr></thead>
       <tbody><tr v-for="(item,i) in table.rows" :key="item.id">
         <td>{{ (table.page-1)*table.size+i+1 }}</td><td>{{ item.name }}</td><td><a class="table-url" :href="item.url" :title="item.url" target="_blank" rel="noopener noreferrer">{{ item.url }}</a></td>
         <td>{{ accessLabels[item.accessState] }}</td><td><StateBadge :state="item.enabled ? 'ACTIVE' : 'OFF'" :labels="{ ACTIVE: '启用', OFF: '停用' }" /></td>
         <td>{{ item.note || '—' }}</td><td class="usage-cell"><button v-if="item.taskCount" class="link" @click="showUsage(item)">{{ item.taskCount }} 个任务</button><span v-else>0 个任务</span></td>
         <td v-if="session.admin" class="actions-cell"><div class="table-actions"><button class="link" @click="edit(item)">编辑</button><button class="link" :disabled="busy" @click="toggle(item)">{{ item.enabled ? '停用' : '启用' }}</button></div></td>
-      </tr></tbody></table></div>
+      </tr></tbody></table></ListViewport>
     <EmptyState v-else :title="loading ? '正在查询来源' : '暂无匹配的资料来源'" />
-    <Pagination v-bind="table" resizable @change="load" @resize="size=$event;load(1)" />
+    <Pagination v-bind="table" pinned resizable :busy="loading" @change="load" @resize="resize" />
   </section>
   <Drawer v-if="logs" title="来源配置操作日志" @close="logs=null"><Events :events="logs.rows" /><Pagination v-bind="logs" @change="history" /></Drawer>
   <Drawer v-if="form" :title="form.id ? '编辑知识来源' : '新增知识来源'" :busy="busy" @close="form = null">

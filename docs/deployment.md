@@ -1,5 +1,13 @@
 # 医疗文献采集系统 Docker 部署与更新
 
+## 2026-12-02 固定分页与审核队列
+
+3.27 现网发行 `0.1.36-20261202-175029-f4b69742c918`，JAR SHA-256 为 `f4b69742c918b79a90af5e85bdad0c4e8a91b2147c8376b446b7365c179ee774`。容器使用 Oracle 配置，部署目录为 `/zoesoft/med-collect`。`previous.env` 指向本轮中间发行 `0.1.36-20261202-174531-47b03c06a517`，本轮变更前的发行是 `0.1.36-20261202-170023-ca4da9c5d2bd`。[知识审核管理](http://192.168.3.27:18085/#knowledge)
+
+沿用下文的 JDK 21、Node 24 构建和发行切换步骤。Liquibase 的 `db/015-review-lists.sql` 给知识业务 ID 与同步版本追加两个索引，回退应用时可保留索引。API 的 `queue` 和 `includeHistory` 是审核列表的可选参数。沿用已有 API 参数仍可检索完整的活动稿件记录。
+
+验收快照、现网接口耗时和浏览器记录位于 `/zoesoft/med-collect/operations/list-review-20261202/`。通过 `sha256sum -c handoff.SHA256SUMS` 校验本轮快照。回归时打开「知识审核管理」，检查默认待审数、办理记录的历史版本开关，再切换每页条数、翻页和跳页。核查原文列表、解析状态、来源、分类和账号的搜索时，按部署前后的同一条件比较条数及接口耗时。[核查记录](collection-audit.md#2026-12-02-列表分页与审核条数)
+
 ## 2026-12-02 后台解析与审批质控
 
 现网发行 `0.1.36-20261202-170023-ca4da9c5d2bd`。JAR SHA-256 为 `ca4da9c5d2bde576da397d9c745bab70ad50bcad72491f78cca5ec511343e0ec`，`previous.env` 指向 `0.1.36-20261201-191557-b91dbefdbca8`。应用使用 3.27 的 `/zoesoft/med-collect` Docker 服务和 Oracle。[工作台](http://192.168.3.27:18085/)

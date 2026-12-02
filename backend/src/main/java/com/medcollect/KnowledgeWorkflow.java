@@ -51,14 +51,17 @@ class KnowledgeWorkflow {
                 .map(s -> s.toLowerCase(Locale.ROOT)).toList();
     }
 
+    enum ReviewQueue { REVIEW, DELIVERY, EDIT, RECORDS }
+
     Page<KnowledgeList> list(String query, KnowledgeStatus status, String materialId, String human, String sync,
                              String subjectId, String submission, String publication, String classificationId,
-                             String typeCode, String knowledgeClass, int page, int size) {
-        return list(query, status, materialId, human, sync, subjectId, submission, publication, classificationId, typeCode, knowledgeClass, page, size, false);
+                             String typeCode, String knowledgeClass, ReviewQueue queue, boolean includeHistory, int page, int size) {
+        return list(query, status, materialId, human, sync, subjectId, submission, publication, classificationId,
+                typeCode, knowledgeClass, queue, includeHistory, page, size, false);
     }
 
     Page<KnowledgeList> forMaterial(String materialId, boolean archived) {
-        return list(null, null, materialId, null, null, null, null, null, null, null, null, 1, 20, archived);
+        return list(null, null, materialId, null, null, null, null, null, null, null, null, null, true, 1, 20, archived);
     }
 
     record Sibling(String id, String title, KnowledgeStatus status, int revision) {}
@@ -76,10 +79,25 @@ class KnowledgeWorkflow {
 
     private Page<KnowledgeList> list(String query, KnowledgeStatus status, String materialId, String human, String sync,
                                      String subjectId, String submission, String publication, String classificationId,
-                                     String typeCode, String knowledgeClass, int page, int size, boolean archived) {
+                                     String typeCode, String knowledgeClass, ReviewQueue queue, boolean includeHistory,
+                                     int page, int size, boolean archived) {
         Map<String, Object> filters = new HashMap<>();
         String from = "FROM mc_knowledge k JOIN mc_material m ON m.id = k.material_id WHERE m.archived_at "
                 + (archived ? "IS NOT NULL" : "IS NULL");
+        if (queue != null) from += switch (queue) {
+            case REVIEW -> " AND k.status='PENDING'";
+            case DELIVERY -> " AND k.status IN ('APPROVED','SYNCING','SYNC_FAILED')";
+            case EDIT -> " AND k.status IN ('DRAFT','RETURNED')";
+            case RECORDS -> " AND k.status IN ('SYNCED','REFERENCE_ONLY','SYNC_DECLINED')";
+        };
+        if (queue == ReviewQueue.RECORDS && !includeHistory) from += """
+                 AND (k.status <> 'SYNCED' OR k.remote_id IS NULL OR k.sync_phase='SKIPPED' OR NOT EXISTS (
+                    SELECT 1 FROM mc_knowledge newer JOIN mc_material original ON original.id=newer.material_id
+                    WHERE newer.remote_id=k.remote_id AND newer.status='SYNCED' AND original.archived_at IS NULL
+                      AND COALESCE(newer.sync_phase, '-') <> 'SKIPPED'
+                      AND (newer.updated_at>k.updated_at OR (newer.updated_at=k.updated_at AND newer.id<k.id))
+                 ))
+                """;
         if (!trim(query).isBlank()) {
             from += " AND (INSTR(LOWER(k.title), :q) > 0 OR INSTR(LOWER(m.title), :q) > 0)";
             filters.put("q", query.strip().toLowerCase(Locale.ROOT));
@@ -130,6 +148,9 @@ class KnowledgeWorkflow {
                     + " ('SYNCING','SYNCED','SYNC_FAILED','REFERENCE_ONLY','SYNC_DECLINED') THEN k.status ELSE 'UNSYNCED' END) = :sync";
             filters.put("sync", sync);
         }
+        String order = "k.updated_at DESC, k.id";
+        var selected = store.page("k.id", from, order, filters, page, size, String.class);
+        if (selected.rows().isEmpty()) return new Page<>(List.of(), selected.total(), selected.page(), selected.size());
         String columns = """
                 k.id, k.material_id, m.title material_title, k.title, k.type_code, k.knowledge_class, k.status, k.updated_at, k.remote_id, k.sync_phase, k.business_release,
                 (SELECT MAX(v.version_no) FROM mc_sync_version v WHERE v.knowledge_id = k.id) version_no,
@@ -140,12 +161,16 @@ class KnowledgeWorkflow {
                 (SELECT MAX(e.occurred_at) FROM mc_event e WHERE e.entity_type = 'KNOWLEDGE' AND e.entity_id = k.id
                   AND e.action = 'AI_REVIEW') ai_reviewed_at,
                 CASE WHEN k.status <> 'SYNCED' THEN NULL WHEN k.sync_phase = 'SKIPPED' THEN 'SKIP'
-                  ELSE COALESCE((SELECT MAX(v.operation) FROM mc_sync_version v WHERE v.knowledge_id = k.id),
+                  ELSE COALESCE((SELECT v.operation FROM mc_sync_version v WHERE v.knowledge_id = k.id
+                          ORDER BY v.version_no DESC, v.id DESC FETCH FIRST 1 ROW ONLY),
                     (SELECT MAX('CREATE') FROM mc_event e WHERE e.entity_type = 'KNOWLEDGE' AND e.entity_id = k.id AND e.action = 'SYNC_CREATED'))
                   END delivered_operation
                 """;
-        return store.page(columns,
-                from, "k.updated_at DESC, k.id", filters, page, size, KnowledgeList.class);
+        // Read version and review information only for the selected page.
+        var rows = store.db().sql("SELECT " + columns + """
+                 FROM mc_knowledge k JOIN mc_material m ON m.id=k.material_id WHERE k.id IN (:ids) ORDER BY
+                """ + order).param("ids",selected.rows()).query(KnowledgeList.class).list();
+        return new Page<>(rows, selected.total(), selected.page(), selected.size());
     }
 
     record ParsePlan(Material material, DraftInput request, KnowledgeTemplates.Schema schema) {

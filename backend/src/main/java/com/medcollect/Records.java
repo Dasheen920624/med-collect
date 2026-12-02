@@ -96,5 +96,5 @@ final class Records {
                      Map<String, List<String>> relations, @Size(max=60) String knowledgeClass) {}
     record Event(String id, String entityType, String entityId, String action, String actor, long occurredAt, String note) {}
     record Dashboard(long tasks, long materials, long pendingMaterials, long pendingKnowledge, long synced, long metadata,
-                     long unparsed, long readyToSync, long syncFailed, long written, long skipped) {}
+                     long unparsed, long readyToSync, long syncFailed, long written, long skipped, long businessRecords) {}
 }

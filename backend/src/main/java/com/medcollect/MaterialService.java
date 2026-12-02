@@ -151,7 +151,7 @@ class MaterialService {
     record LibraryItem(String id, String title, String formatCode, String fileName, String sourceUrl, String sourceName,
                        long capturedAt, MaterialStatus status, String acquireMode, int knowledgeCount, Long lastParsedAt, String parseState) {}
     record LibraryRow(@com.fasterxml.jackson.annotation.JsonUnwrapped LibraryItem material, List<String> classIds, List<String> generatedTypes) {}
-    private record Assignment(String materialId, String classId) {}
+    private record Assignment(String materialId, String classId, String kind) {}
 
     record Choice(String id, String title) {}
     Page<Choice> choices(String query, String subjectId, int page, int size) {
@@ -227,18 +227,19 @@ class MaterialService {
         }
         from += classFilter("domainId", domainId, filters) + classFilter("materialTypeId", materialTypeId, filters);
         var result = store.page("m.*", from, "m.captured_at DESC, m.id", filters, page, size, LibraryItem.class);
+        if (result.rows().isEmpty()) return new Page<>(List.of(), result.total(), result.page(), result.size());
+        var ids = result.rows().stream().map(LibraryItem::id).toList();
         var assigned = new HashMap<String, List<String>>();
         var generated = new HashMap<String, List<String>>();
-        if (!result.rows().isEmpty()) {
-            var ids = result.rows().stream().map(LibraryItem::id).toList();
-            for (var type : store.db().sql("SELECT DISTINCT material_id, type_code class_id FROM mc_knowledge WHERE material_id IN (:ids) ORDER BY class_id")
-                    .param("ids",ids).query(Assignment.class).list()) {
-                generated.computeIfAbsent(type.materialId(), key -> new java.util.ArrayList<>()).add(type.classId());
-            }
-            for (var relation : store.db().sql("SELECT material_id, class_id FROM mc_material_class WHERE material_id IN (:ids)"
-                    + " ORDER BY class_id").param("ids", ids).query(Assignment.class).list()) {
-                assigned.computeIfAbsent(relation.materialId(), key -> new java.util.ArrayList<>()).add(relation.classId());
-            }
+        var assignments = store.db().sql("""
+                SELECT material_id, class_id, 'CLASS' kind FROM mc_material_class WHERE material_id IN (:ids)
+                UNION ALL
+                SELECT DISTINCT material_id, type_code class_id, 'TYPE' kind FROM mc_knowledge WHERE material_id IN (:ids)
+                ORDER BY class_id
+                """).param("ids",ids).query(Assignment.class).list();
+        for (var relation : assignments) {
+            var index = "CLASS".equals(relation.kind()) ? assigned : generated;
+            index.computeIfAbsent(relation.materialId(), key -> new java.util.ArrayList<>()).add(relation.classId());
         }
         return new Page<>(result.rows().stream().map(m -> new LibraryRow(m, assigned.getOrDefault(m.id(), List.of()), generated.getOrDefault(m.id(),List.of()))).toList(),
                 result.total(), result.page(), result.size());

@@ -77,9 +77,11 @@ class KnowledgeController {
                              @RequestParam(required = false) @Size(max = 36) String classificationId,
                              @RequestParam(required = false) @Size(max = 20) String typeCode,
                              @RequestParam(required = false) @Size(max = 60) String knowledgeClass,
+                             @RequestParam(required = false) KnowledgeWorkflow.ReviewQueue queue,
+                             @RequestParam(defaultValue = "false") boolean includeHistory,
                              @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "20") int size) {
         return workflow.list(query, status, materialId, human, sync, subjectId, submission, publication,
-                classificationId, typeCode, knowledgeClass, page, size);
+                classificationId, typeCode, knowledgeClass, queue, includeHistory, page, size);
     }
 
     @GetMapping("/knowledge/{id}")

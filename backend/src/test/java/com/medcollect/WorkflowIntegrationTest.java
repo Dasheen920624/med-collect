@@ -1453,6 +1453,45 @@ class WorkflowIntegrationTest {
     }
 
     @Test
+    void separatesReviewWorkAndKeepsOnlyTheCurrentBusinessVersionByDefault() throws Exception {
+        var upload = body(mvc.perform(multipart("/api/materials/upload").file(new MockMultipartFile("file", "queues.txt",
+                "text/plain", "同一业务记录的办理版本。".getBytes(StandardCharsets.UTF_8)))
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        var materialId = upload.path("materialId").asText();
+        String material = "/api/materials/" + materialId;
+        postBody(material + "/decision", Map.of("revision",1,"approved",true));
+        String businessId = "work-queue-" + materialId;
+        String older = queueRow(material, "SYNCED", businessId, "CREATED", 100);
+        String latest = queueRow(material, "SYNCED", businessId, "UPDATED", 200);
+        String skipped = queueRow(material, "SYNCED", businessId, "SKIPPED", 300);
+        String reference = queueRow(material, "REFERENCE_ONLY", null, null, 400);
+        String pending = queueRow(material, "PENDING", null, null, 500);
+        String failed = queueRow(material, "SYNC_FAILED", null, null, 600);
+        String returned = queueRow(material, "RETURNED", null, null, 700);
+
+        String list = "/api/knowledge?materialId=" + materialId;
+        assertThat(getBody(list).path("total").asInt()).isEqualTo(7);
+        assertThat(getBody(list + "&queue=REVIEW").path("rows").findValuesAsText("id")).containsExactly(pending);
+        assertThat(getBody(list + "&queue=DELIVERY").path("rows").findValuesAsText("id")).containsExactly(failed);
+        assertThat(getBody(list + "&queue=EDIT").path("rows").findValuesAsText("id")).containsExactly(returned);
+        var records = getBody(list + "&queue=RECORDS&size=2&page=2");
+        assertThat(records.path("total").asInt()).isEqualTo(3);
+        assertThat(records.path("rows").findValuesAsText("id")).containsExactly(latest);
+        assertThat(getBody(list + "&queue=RECORDS").path("rows").findValuesAsText("id")).containsExactly(reference,skipped,latest);
+        assertThat(getBody(list + "&queue=RECORDS&includeHistory=true").path("rows").findValuesAsText("id"))
+                .containsExactly(reference,skipped,latest,older);
+        assertThat(getBody(list + "&queue=RECORDS&sync=SYNCED").path("rows").findValuesAsText("id")).containsExactly(latest);
+    }
+
+    private String queueRow(String material, String status, String remote, String phase, long date) throws Exception {
+        String id = postBody(material + "/drafts",Map.of("typeCode","31","knowledgeClass","17")).path("id").asText();
+        store.db().sql("UPDATE mc_knowledge SET status=:status,updated_at=:date,remote_id=:remote,sync_phase=:phase WHERE id=:id")
+                .param("status",status).param("date",date).param("remote",remote,java.sql.Types.VARCHAR)
+                .param("phase",phase,java.sql.Types.VARCHAR).param("id",id).update();
+        return id;
+    }
+
+    @Test
     void savesParseQueueAndRetriesOnlyTheFailedTarget() throws Exception {
         var upload = body(mvc.perform(multipart("/api/materials/upload").file(new MockMultipartFile("file", "queued.txt",
                 "text/plain", "独立核对两项解析结果和原文证据。".getBytes(StandardCharsets.UTF_8)))

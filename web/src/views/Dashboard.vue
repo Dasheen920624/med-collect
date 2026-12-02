@@ -23,7 +23,7 @@ const configuration = [
 ]
 const delivery = [
   ['审核通过待同步','readyToSync','ready'],['同步异常','syncFailed','failed'],
-  ['相同已跳过','skipped','skipped'],['已写入 4.23','written','synced'],
+  ['已跳过','skipped','skipped'],['已写入 4.23','businessRecords','synced'],
 ]
 watch(() => props.subjectId, async (subjectId, _, cleanup) => {
   let active = true
