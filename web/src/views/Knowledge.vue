@@ -21,7 +21,7 @@ import ProcessingMode from '../components/ProcessingMode.vue'
 
 const props = defineProps({ session: Object, detail: String, subjectId: String, directory: Array, materialData:Object,
   initialFlow:{type:String,default:'single'}, startReview:Boolean, backLabel:{type:String,default:'返回审核列表'} })
-const emit = defineEmits(['navigate', 'notice','close','reparse','flow','changed'])
+const emit = defineEmits(['navigate', 'notice','close','reparse','parse-history','flow','changed'])
 const flow = ref(props.initialFlow)
 const resultsView = ref(!!props.materialData && !props.startReview)
 const expanded = ref(false)
@@ -182,8 +182,24 @@ const canReopen = computed(() => canSync.value && draft.value?.status !== 'SYNCI
 const canCompare = computed(() => !archived.value && props.session.cdssConfigured && !draft.value?.remoteId && !draft.value?.syncPhase
   && ['PENDING', 'APPROVED', 'SYNC_FAILED', 'REFERENCE_ONLY','SYNC_DECLINED'].includes(draft.value?.status))
 const needsReview = computed(() => !review.value?.approved && !draft.value?.remoteId && !draft.value?.syncPhase)
-const approveReady = computed(() => !props.session.cdssConfigured
-  || ['UPDATE','SKIP'].includes(review.value?.operation) || (review.value?.operation === 'CREATE' && review.value.similarityChecked))
+const approveReady = computed(() => !props.session.cdssConfigured || (!review.value?.qualityIssues?.length
+  && (['UPDATE','SKIP'].includes(review.value?.operation) || (review.value?.operation === 'CREATE' && review.value.similarityChecked))))
+const citationLinks = computed(() => {
+  const value = form.value?.fields?.laiyuan || ''
+  const links = new Map()
+  for (const line of value.split(/\r?\n/)) {
+    const title = line.match(/《([^》]+)》/)?.[1]
+    for (const match of line.matchAll(/https?:\/\/[^\s<>"'，。；、]+/gi)) {
+      try {
+        const url = new URL(match[0].replace(/[）)；;。]+$/, ''))
+        if (['http:','https:'].includes(url.protocol) && !url.username && !url.password) links.set(url.href, title || url.hostname)
+      } catch { /* Unusable citations remain visible in the original note. */ }
+    }
+    const doi = line.match(/\b10\.\d{4,9}\/[-._;()/:a-z0-9]+/i)?.[0].replace(/[.;]+$/, '')
+    if (doi && ![...links.keys()].some(url => url.includes(doi))) links.set('https://doi.org/' + doi, title || ('DOI ' + doi))
+  }
+  return [...links].map(([href, label]) => ({ href, label }))
+})
 const similar = computed(() => review.value?.related || [])
 const canDecline = computed(() => canCompare.value && ['PENDING','REFERENCE_ONLY'].includes(draft.value?.status)
   && (review.value?.target || review.value?.candidates?.length || similar.value.length))
@@ -508,7 +524,11 @@ watch(() => props.detail, applyDetail)
   <Drawer :title="resultsView?'解析结果':'知识审核'" :subtitle="content.material.title" workbench :class="{'expanded-reader':expanded}"
     :embedded="!expanded && !busy && (resultsView || (!editable && !pending && !canSync && !canDecline))" :busy="busy || switchBusy" @close="closeDraft">
     <template #back><button class="link" :disabled="busy || switchBusy" @click="closeDraft">← {{ backLabel }}</button></template>
-    <template #tools><button v-if="materialData && resultsView && !archived && content.material.status==='APPROVED'" class="link" :disabled="busy || switchBusy" @click="emit('reparse')">重新解析</button></template>
+    <template #tools>
+      <button v-if="materialData?.parseJobs?.length && resultsView" class="link" :disabled="busy || switchBusy" @click="emit('parse-history')">解析记录</button>
+      <button v-if="materialData && resultsView && !archived && content.material.status==='APPROVED' && materialData.parseState!=='RUNNING'"
+        class="link" :disabled="busy || switchBusy" @click="emit('reparse')">重新解析</button>
+    </template>
     <ProcessingMode :model-value="flow" :stage="reading==='source'?'original':resultsView?'results':'review'" :busy="busy || switchBusy || changedFields"
       has-results :results="siblings?.total" :review-label="knowledgeStates[draft.status]" :approved="content.material.status==='APPROVED'" @update:model-value="chooseFlow" @step="step" />
     <div class="reader-bar">
@@ -592,12 +612,18 @@ watch(() => props.detail, applyDetail)
         <div><dt>采集原件</dt><dd><OriginalLink :material="content.material" /></dd></div>
         <div v-if="content.material.sourceUrl"><dt>原始来源</dt><dd><a :href="content.material.sourceUrl" :title="content.material.sourceUrl" target="_blank" rel="noopener noreferrer">查看原发布页</a></dd></div>
         <div v-if="content.material.fetchedUrl && content.material.fetchedUrl!==content.material.sourceUrl"><dt>获取来源</dt><dd><a :href="content.material.fetchedUrl" :title="content.material.fetchedUrl" target="_blank" rel="noopener noreferrer">查看实际获取页面</a></dd></div>
+        <div v-if="content.material.citation"><dt>原件题录</dt><dd>{{ content.material.citation }}</dd></div>
       </dl>
       <h3>知识出处</h3>
-      <p class="reading-text">{{ content.material.citation }}</p>
+      <p v-if="content.deliveryCitation" class="reading-text">{{ content.deliveryCitation }}</p>
+      <p v-else class="muted">待核对权威出处</p>
       <label v-if="editable || form.fields.laiyuan">出处补充<textarea v-model="form.fields.laiyuan" rows="2" maxlength="12000" :readonly="!editable"></textarea>
         <small v-if="editable" class="muted">填写已核对的权威机构《题名》，附 DOI 或原文网址。原文网址保留在采集系统。</small>
       </label>
+      <ul v-if="citationLinks.length" class="simple-list" aria-label="待核对的出处原文">
+        <li v-for="link in citationLinks" :key="link.href"><a :href="link.href" :title="link.href" target="_blank"
+          rel="noopener noreferrer">{{ link.label }} <ExternalLink :size="14" /></a></li>
+      </ul>
       <label v-if="content.material.formatCode!=='PDF' && (editable || form.fields.references)">参考文献<textarea v-model="form.fields.references" rows="2" maxlength="12000" :readonly="!editable"></textarea></label>
       <h3>知识正文</h3>
       <label v-if="editable && !draft.updateTargetId && classOptions.length">目标知识类别<select v-model="form.knowledgeClass">
@@ -642,6 +668,10 @@ watch(() => props.detail, applyDetail)
           4.23 可能按业务权限重置原记录的审核或发布状态，并停用该知识。
         </p>
         <p v-if="review.doi" class="muted">DOI {{ review.doi }}</p>
+        <div v-if="pending && review.qualityIssues?.length" class="message error" role="alert">
+          <strong>审批前需补正</strong>
+          <ul><li v-for="problem in review.qualityIssues" :key="problem">{{ problem }}</li></ul>
+        </div>
         <ul v-if="review.operation === 'CHOOSE'" class="business-references">
           <li v-for="candidate in review.candidates" :key="review.id + '/' + candidate.id">
             <BusinessReference :draft-id="draft.id" :candidate="candidate" />

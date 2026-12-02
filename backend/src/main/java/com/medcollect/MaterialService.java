@@ -166,9 +166,10 @@ class MaterialService {
     }
 
     static final long PARSE_TIMEOUT = java.time.Duration.ofMinutes(30).toMillis();
+    static final String ACTIVE_PARSE = "(state='QUEUED' OR (state='RUNNING' AND started_at>:activeSince))";
     private static final String LIBRARY_FROM = """
                 FROM (SELECT s.*,
-                    CASE WHEN active_count > 0 THEN 'RUNNING' WHEN last_state IN ('FAILED','RUNNING') THEN 'FAILED'
+                    CASE WHEN active_count > 0 THEN 'RUNNING' WHEN failed_count > 0 OR last_state IN ('FAILED','RUNNING') THEN 'FAILED'
                       WHEN status='RETURNED' THEN 'CHECK' WHEN knowledge_count>0 THEN 'COMPLETED' ELSE 'UNPARSED' END parse_state,
                     CASE WHEN last_attempt_at IS NULL OR last_attempt_at < generated_at THEN generated_at ELSE last_attempt_at END last_parsed_at
                   FROM (SELECT m.id, m.title, m.format_code, m.file_name, m.source_url, m.source_name, m.captured_at,
@@ -179,11 +180,17 @@ class MaterialService {
                       CASE WHEN m.source_name = '手工上传' THEN 'UPLOAD' END) acquire_mode,
                     (SELECT COUNT(*) FROM mc_knowledge k WHERE k.material_id = m.id) knowledge_count,
                     (SELECT MAX(k.created_at) FROM mc_knowledge k WHERE k.material_id = m.id) generated_at,
-                    (SELECT COUNT(*) FROM mc_parse_attempt p WHERE p.material_id=m.id AND p.state='RUNNING' AND p.started_at>:activeSince) active_count,
+                    (SELECT COUNT(*) FROM mc_parse_attempt WHERE material_id=m.id AND %s) active_count,
+                    (SELECT COUNT(*) FROM mc_parse_attempt p WHERE p.material_id=m.id AND p.queued_at IS NOT NULL
+                      AND (p.state='FAILED' OR (p.state='RUNNING' AND p.started_at<=:activeSince))
+                      AND NOT EXISTS (SELECT 1 FROM mc_parse_attempt a WHERE a.material_id=p.material_id
+                        AND a.type_code=p.type_code AND COALESCE(a.class_code,'~')=COALESCE(p.class_code,'~')
+                        AND COALESCE(a.parse_target_key,'~')=COALESCE(p.parse_target_key,'~')
+                        AND a.started_at>=p.started_at AND a.state='COMPLETED')) failed_count,
                     (SELECT MAX(COALESCE(p.finished_at,p.started_at)) FROM mc_parse_attempt p WHERE p.material_id=m.id) last_attempt_at,
                     (SELECT p.state FROM mc_parse_attempt p WHERE p.material_id=m.id ORDER BY COALESCE(p.finished_at,p.started_at) DESC, p.id DESC FETCH FIRST 1 ROW ONLY) last_state
                   FROM mc_material m) s) m WHERE 1=1
-                """;
+                """.formatted(ACTIVE_PARSE);
     String parseState(String id) {
         return store.db().sql("SELECT parse_state " + LIBRARY_FROM + " AND m.id=:id")
                 .param("id", id).param("activeSince", store.now() - PARSE_TIMEOUT).query(String.class).single();
@@ -251,11 +258,13 @@ class MaterialService {
         String note = decision.approved() ? trim(decision.note()) : requireText(decision.note(), "退回时请填写原因");
         MaterialStatus status = decision.approved() ? MaterialStatus.APPROVED : MaterialStatus.RETURNED;
         String summary = decision.sourceAbstract() == null ? material.sourceAbstract() : trim(decision.sourceAbstract());
+        String title = decision.title() == null ? material.title() : requireText(decision.title(), "请填写原件名称");
         changed(store.db().sql("""
-                UPDATE mc_material SET status = :next, source_abstract = :abstract, revision = revision + 1
+                UPDATE mc_material SET status = :next, title = :title, source_abstract = :abstract, revision = revision + 1
                 WHERE id = :id AND revision = :revision AND status IN ('PENDING', 'RETURNED')
-                """).param("next", status.name()).param("abstract", summary, Types.CLOB)
+                """).param("next", status.name()).param("title", title).param("abstract", summary, Types.CLOB)
                 .param("id", id).param("revision", decision.revision()).update());
+        if (!title.equals(material.title())) store.event("MATERIAL", id, "TITLE_REVIEWED", actor, material.title() + " → " + title);
         store.event("MATERIAL", id, status.name(), actor, note);
         Material updated = store.material(id);
         return new MaterialDetail(updated, store.extractedText(updated), store.displayFileName(updated));

@@ -65,6 +65,10 @@ final class KnowledgeText {
 
     static String sourceLabel(Records.Material material) {
         String publisher = withoutWebAddresses(material.publisher());
+        if (!authority(publisher) && !commercial(publisher)) {
+            String recorded = fetchedAuthority(material.fetchedUrl());
+            if (!recorded.isEmpty()) return recorded;
+        }
         if (!publisher.isBlank()) return limit(publisher, 60);
 
         String source = trim(material.sourceName());
@@ -82,6 +86,22 @@ final class KnowledgeText {
 
         String label = withoutWebAddresses(material.sourceName());
         return label.isBlank() ? "" : limit(label, 60);
+    }
+
+    private static String fetchedAuthority(String url) {
+        if (trim(url).isEmpty()) return "";
+        try {
+            var host = Support.httpUri(url).getHost().toLowerCase(Locale.ROOT);
+            return switch (host) {
+                case "www.nhc.gov.cn", "wsbz.nhc.gov.cn" -> "国家卫生健康委员会";
+                case "www.nmpa.gov.cn" -> "国家药品监督管理局";
+                case "www.chinacdc.cn" -> "中国疾病预防控制中心";
+                case "chinanm.cma.org.cn" -> "中华医学会核医学分会";
+                default -> "";
+            };
+        } catch (org.springframework.web.server.ResponseStatusException e) {
+            return "";
+        }
     }
 
     static boolean commercial(String value) { return COMMERCIAL.matcher(trim(value)).find(); }
@@ -201,6 +221,8 @@ final class KnowledgeText {
         if (trim(m.publisher()).isEmpty() && !withoutWebAddresses(m.sourceName()).isEmpty()) {
             parts.add(withoutWebAddresses(m.sourceName()));
         }
+        String recorded = fetchedAuthority(m.fetchedUrl());
+        if (!recorded.isEmpty() && sourceLabel(m).equals(recorded)) parts.add(recorded);
         String doi = BusinessKnowledge.firstDoi(m.externalRef(), m.sourceUrl(), m.fetchedUrl());
         if (!doi.isEmpty() && BusinessKnowledge.firstDoi(m.externalRef()).isEmpty()) parts.add("DOI " + doi);
         return String.join(" · ", parts);

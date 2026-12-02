@@ -34,10 +34,11 @@ class CollectionController {
     private final Classifications classifications;
     private final KnowledgeWorkflow knowledge;
     private final MaterialRemoval removal;
+    private final ParseJobs parses;
 
     CollectionController(Store store, CollectionService collection, MaterialService materials,
                          ModelService model, CdssClient cdss, AppSettings settings,
-                         Classifications classifications, KnowledgeWorkflow knowledge, MaterialRemoval removal) {
+                         Classifications classifications, KnowledgeWorkflow knowledge, MaterialRemoval removal, ParseJobs parses) {
         this.store = store;
         this.collection = collection;
         this.materials = materials;
@@ -47,6 +48,7 @@ class CollectionController {
         this.classifications = classifications;
         this.knowledge = knowledge;
         this.removal = removal;
+        this.parses = parses;
     }
 
     @GetMapping("/csrf")
@@ -184,9 +186,10 @@ class CollectionController {
     @GetMapping("/materials/{id}")
     Map<String, Object> material(@PathVariable String id) {
         var material = store.material(id);
-        return Map.of("material", detail(material), "runs", materials.runs(id), "parseState", materials.parseState(id),
+        String parseState = materials.parseState(id);
+        return Map.of("material", detail(material), "runs", materials.runs(id), "parseState", parseState, "parseJobs", parses.list(id),
                 "events", store.events("MATERIAL", id), "classificationIds", classifications.materialClasses(id),
-                "knowledge", knowledge.forMaterial(id, material.archivedAt() != null), "removal", removal.options(material));
+                "knowledge", knowledge.forMaterial(id, material.archivedAt() != null), "removal", removal.options(material, "RUNNING".equals(parseState)));
     }
 
     @PostMapping(value = "/materials/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)

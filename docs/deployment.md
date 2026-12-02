@@ -1,5 +1,13 @@
 # 医疗文献采集系统 Docker 部署与更新
 
+## 2026-12-02 后台解析与审批质控
+
+现网发行 `0.1.36-20261202-170023-ca4da9c5d2bd`。JAR SHA-256 为 `ca4da9c5d2bde576da397d9c745bab70ad50bcad72491f78cca5ec511343e0ec`，`previous.env` 指向 `0.1.36-20261201-191557-b91dbefdbca8`。应用使用 3.27 的 `/zoesoft/med-collect` Docker 服务和 Oracle。[工作台](http://192.168.3.27:18085/)
+
+沿用下节的 JDK 21、Node 24 构建和发行检查。Liquibase 的 `db/014-parse-queue.sql` 增加后台解析状态、提交人、请求、结果 ID 与错误记录，以及队列索引。回退应用时保留迁移列。已排入的后台任务在恢复本版后继续办理。通过「静态知识解析 → 查看进度」查阅队列。异常重启时，已经开始的未完成请求在开始满 30 分钟后可按原设置重试。每次可提交 50 项，两个工作线程处理队列。旧的 `POST /api/materials/{id}/drafts` 继续供既有脚本使用。
+
+验收保存于 `/zoesoft/med-collect/operations/usability-20261202/`。其中 `stage-result.json` 记录国家卫生健康委员会 PDF 的入库指纹、真实模型正反样本、字典及定位结果。`deploy-before.json` 和 `deploy-after.json` 记录发行切换前后的 Oracle 计数。`authority-preflight.json`、`authority-result.json` 和 `native-after.json` 记录说明书专项字典、同步版本及独立回读。继续复核存量时使用本目录的 `authority-review-remaining.json`。
+
 ## 2026-12-01 原型核对与逐项目解析
 
 现网发行 `0.1.36-20261201-191557-b91dbefdbca8`，JAR SHA-256 为 `b91dbefdbca86154c24cc0a2771aa9c8999ad640ae1d5a571db1f8f88d797cff`。应用在 3.27 的 `/zoesoft/med-collect` 使用 Docker 和 Oracle 配置运行。该发行的 `previous.env` 指向 `0.1.36-20261201-190935-74252be6b51c`，包含本次两项数据库迁移。[正式工作台](http://192.168.3.27:18085/) [逐模块验收](collection-audit.md#2026-12-01-采集系统逐模块对照)

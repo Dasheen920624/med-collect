@@ -157,34 +157,40 @@ class ModelService {
                     : "\n将临床意义、检查方法、检查过程、检查前准备、正常值及注意事项分别放入对应字段。\n";
         }
         List<String> passages = List.of();
-        if (targetName != null) {
-            input.put("targetName",targetName);
+        if (targetName != null || manualKnowledge) {
             passages = evidencePassages(input.remove("sourceExcerpt").asText());
-            if (passages.isEmpty()) throw bad("原件缺少可核对的文字片段，请先核验原件");
+            if (passages.isEmpty()) throw bad("原件缺少可核对的正文，请补充可读原件后再解析");
             var candidates=input.putArray("sourcePassages");
             for (int i=0;i<passages.size();i++) candidates.addObject().put("id",i+1).put("text",passages.get(i));
             prompt += """
 
-                    targetName 是唯一的本稿对象。sourcePassages 按原文顺序列出编号与逐字原文。
-                    除上述字段外，返回布尔值 targetSupported 和整数 evidenceId。仅当具体段落能支持这个项目的医学内容时，
-                    设置 targetSupported 为 true，并从 sourcePassages 选择最直接支持摘要的一个段落 id（整数）。
+                    sourcePassages 按原文顺序提供编号和正文。返回整数 evidenceId，选出最直接支持摘要核心用途与对象的原文段落。
+                    只有题名、导航、宣传或背景时，填 0。不要用来源摘要替代原件正文作为证据。
+                    """;
+        }
+        if (targetName != null) {
+            input.put("targetName",targetName);
+            prompt += """
+
+                    targetName 是唯一的本稿对象。另返回布尔值 targetSupported。
+                    仅当具体段落能支持这个项目的医学内容时，设置 targetSupported 为 true。
                     若原文仅列名称、与该项目无关或依据不足，返回 targetSupported 为 false，evidenceId 为 0。
                     请保留原件的对象和限制，勿拼接其他项目。系统从所选段落取出原文，模型无需转抄引文。
                     """;
         }
         JsonNode data = analysisResponse(active, prompt, input.toString());
-        String evidence = null;
-        if (targetName != null) {
-            var chosen=data.path("evidenceId");
-            int index=chosen.asInt(0);
-            if (!data.path("targetSupported").isBoolean() || !data.path("targetSupported").asBoolean()
-                    || !chosen.isIntegralNumber() || !chosen.canConvertToInt() || index<1 || index>passages.size()) {
-                throw bad("模型未找到支持所选对象的原文段落，请核对项目与原件后重试");
-            }
-            evidence=passages.get(index-1);
-        }
         if (manualKnowledge && !"GENERAL".equalsIgnoreCase(trim(data.path("sourceScope").asText()))) {
             throw bad("原件仅支持机构专属操作或医学依据不足，未生成通用知识稿。请补充国家或行业规范、学会指南/共识等多机构依据后重试");
+        }
+        String evidence = null;
+        if (!passages.isEmpty()) {
+            var chosen=data.path("evidenceId");
+            int index=chosen.asInt(0);
+            boolean unsupportedTarget = targetName != null && (!data.path("targetSupported").isBoolean() || !data.path("targetSupported").asBoolean());
+            if (unsupportedTarget || !chosen.isIntegralNumber() || !chosen.canConvertToInt() || index<1 || index>passages.size()) {
+                throw bad("模型未返回可核对的原文依据，请核对选题与原件后重试");
+            }
+            evidence=passages.get(index-1);
         }
         String summary = data.path("summary").textValue().strip();
         var fields = new java.util.LinkedHashMap<String, String>();

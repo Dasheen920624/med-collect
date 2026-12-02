@@ -34,4 +34,15 @@ public class MedCollectApplication {
         executor.setAwaitTerminationSeconds(15);
         return executor;
     }
+
+    @Bean
+    Executor parseExecutor() {
+        var executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(2);
+        executor.setMaxPoolSize(2);
+        executor.setQueueCapacity(0);
+        executor.setThreadNamePrefix("medcollect-parse-");
+        executor.setAwaitTerminationSeconds(15);
+        return executor;
+    }
 }

@@ -10,6 +10,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.Consumer;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -147,30 +148,64 @@ class KnowledgeWorkflow {
                 from, "k.updated_at DESC, k.id", filters, page, size, KnowledgeList.class);
     }
 
-    Detail create(String materialId, DraftInput request, String actor) {
-        Material material = store.requireActive(store.material(materialId));
+    record ParsePlan(Material material, DraftInput request, KnowledgeTemplates.Schema schema) {
+        String targetKey() { return request.target() == null ? null : request.target().key(); }
+    }
+
+    ParsePlan prepareParse(Material material, DraftInput request) {
+        store.requireActive(material);
         requireSource(material,request.typeCode());
         if (material.status() != MaterialStatus.APPROVED) throw conflict("请先完成原文审核");
         templates.availableForCollection(request.typeCode());
         var schema = templates.draftSchema(request.typeCode(), request.knowledgeClass());
         var target = request.target();
-        String targetKey = target == null ? null : target.key();
+        if (target != null && !schema.category().relations().contains(target.relation())) {
+            throw bad("该知识模板不支持所选字典");
+        }
+        String classCode = trim(schema.knowledgeClass()).isEmpty() ? null : schema.knowledgeClass();
+        return new ParsePlan(material, new DraftInput(request.typeCode(), classCode, request.useAi(),
+                request.requestId(), request.reuseExisting(), target), schema);
+    }
+
+    Detail create(String materialId, DraftInput request, String actor) {
+        var plan = prepareParse(store.material(materialId), request);
         String id = request.requestId() == null ? id() : request.requestId().toString();
         if (request.requestId() != null) {
-            Detail existing = existingDraft(id, materialId, schema, request.useAi(), targetKey);
+            Detail existing = existingDraft(id, materialId, plan.schema(), request.useAi(), plan.targetKey());
             if (existing != null) return existing;
         }
         String attempt = id();
-        String targetName = resolveParseTarget(schema, target);
-        String reusable = claimParse(materialId, schema, attempt, request.reuseExisting(), targetKey);
+        String targetName = resolveParseTarget(plan.schema(), request.target());
+        String reusable = claimParse(plan, attempt);
         if (reusable != null) return detail(reusable);
         try {
-            Detail result = generate(material,request,schema,id,actor,targetName);
-            finishParse(attempt,"COMPLETED");
-            return result;
+            return generate(plan, id, actor, targetName, result -> {
+                changed(store.db().sql("""
+                        UPDATE mc_parse_attempt SET state='COMPLETED', finished_at=:now
+                        WHERE id=:id AND started_at>:since
+                        """).param("now",store.now()).param("id",attempt)
+                        .param("since",store.now() - MaterialService.PARSE_TIMEOUT).update());
+            });
         } catch (RuntimeException e) {
             finishParse(attempt,"FAILED");
             throw e;
+        }
+    }
+
+    void runQueuedParse(String materialId, DraftInput request, String actor, Consumer<String> finish) {
+        var plan = prepareParse(store.material(materialId), request);
+        String id = request.requestId().toString();
+        boolean recovered = transactions.execute(tx -> {
+            store.lockActiveMaterial(materialId);
+            Detail existing = existingDraft(id, materialId, plan.schema(), request.useAi(), plan.targetKey());
+            String result = existing == null ? reusableDraft(plan) : existing.id();
+            if (result == null) return false;
+            finish.accept(result);
+            return true;
+        });
+        if (!recovered) {
+            String targetName = resolveParseTarget(plan.schema(), request.target());
+            generate(plan, id, actor, targetName, finish);
         }
     }
 
@@ -218,31 +253,48 @@ class KnowledgeWorkflow {
         });
     }
 
-    private String claimParse(String materialId, KnowledgeTemplates.Schema schema, String attempt, boolean reuseExisting, String targetKey) {
+    private static final String SAME_PARSE_TARGET = """
+            type_code=:type AND (class_code=:category OR (class_code IS NULL AND :category IS NULL))
+            AND (parse_target_key=:target OR (parse_target_key IS NULL AND :target IS NULL))
+            """;
+
+    private MapSqlParameterSource parseKey(ParsePlan plan) {
+        return new MapSqlParameterSource().addValue("material", plan.material().id())
+                .addValue("type", plan.request().typeCode()).addValue("category", plan.request().knowledgeClass(), Types.VARCHAR)
+                .addValue("target", plan.targetKey(), Types.VARCHAR);
+    }
+
+    private String reusableDraft(ParsePlan plan) {
+        if (!plan.request().reuseExisting()) return null;
+        return store.db().sql("""
+                SELECT id FROM mc_knowledge WHERE material_id=:material AND type_code=:type
+                AND (knowledge_class=:category OR (knowledge_class IS NULL AND :category IS NULL))
+                AND (parse_target_key=:target OR (parse_target_key IS NULL AND :target IS NULL))
+                ORDER BY created_at DESC, id DESC FETCH FIRST 1 ROW ONLY
+                """).paramSource(parseKey(plan)).query(String.class).optional().orElse(null);
+    }
+
+    record ActiveParse(String id, Long queuedAt) {}
+    ActiveParse activeParse(ParsePlan plan) {
+        return store.db().sql("""
+                SELECT id, queued_at FROM mc_parse_attempt WHERE material_id=:material
+                AND (state='QUEUED' OR (state='RUNNING' AND started_at>:since))
+                AND (type_code IS NULL OR (%s)) ORDER BY started_at, id FETCH FIRST 1 ROW ONLY
+                """.formatted(SAME_PARSE_TARGET))
+                .paramSource(parseKey(plan).addValue("since", store.now() - MaterialService.PARSE_TIMEOUT))
+                .query(ActiveParse.class).optional().orElse(null);
+    }
+
+    private String claimParse(ParsePlan plan, String attempt) {
         return transactions.execute(tx -> {
-            store.lockActiveMaterial(materialId);
-            var params = new MapSqlParameterSource().addValue("material",materialId)
-                    .addValue("type",schema.category().code()).addValue("category",schema.knowledgeClass(),Types.VARCHAR)
-                    .addValue("target",targetKey,Types.VARCHAR);
-            if (reuseExisting) {
-                var result = store.db().sql("""
-                        SELECT id FROM mc_knowledge WHERE material_id=:material AND type_code=:type
-                        AND (knowledge_class=:category OR (knowledge_class IS NULL AND :category IS NULL))
-                        AND (parse_target_key=:target OR (parse_target_key IS NULL AND :target IS NULL))
-                        ORDER BY created_at DESC, id DESC FETCH FIRST 1 ROW ONLY
-                        """).paramSource(params).query(String.class).optional();
-                if (result.isPresent()) return result.get();
-            }
-            long active = store.db().sql("""
-                        SELECT COUNT(*) FROM mc_parse_attempt WHERE material_id=:material AND state='RUNNING' AND started_at>:since
-                        AND (type_code IS NULL OR (type_code=:type AND (class_code=:category OR (class_code IS NULL AND :category IS NULL))
-                        AND (parse_target_key=:target OR (parse_target_key IS NULL AND :target IS NULL))))
-                        """).paramSource(params.addValue("since",store.now() - MaterialService.PARSE_TIMEOUT)).query(Long.class).single();
-            if (active > 0) throw conflict("该解析对象正在处理，请稍后查看结果");
+            store.lockActiveMaterial(plan.material().id());
+            String reusable = reusableDraft(plan);
+            if (reusable != null) return reusable;
+            if (activeParse(plan) != null) throw conflict("该解析对象正在处理，请稍后查看结果");
             store.db().sql("""
                     INSERT INTO mc_parse_attempt (id, material_id, type_code, class_code, parse_target_key, state, started_at)
                     VALUES (:id, :material, :type, :category, :target, 'RUNNING', :now)
-                    """).paramSource(params.addValue("id",attempt).addValue("now",store.now())).update();
+                    """).paramSource(parseKey(plan).addValue("id",attempt).addValue("now",store.now())).update();
             return null;
         });
     }
@@ -252,7 +304,10 @@ class KnowledgeWorkflow {
                 .param("state",state).param("now",store.now()).param("id",attempt).update();
     }
 
-    private Detail generate(Material material,DraftInput request,KnowledgeTemplates.Schema schema,String id,String actor,String targetName) {
+    private Detail generate(ParsePlan plan, String id, String actor, String targetName, Consumer<String> finish) {
+        var material = plan.material();
+        var request = plan.request();
+        var schema = plan.schema();
         String materialId = material.id();
         String title = limit(targetName == null ? material.title() : targetName, 100);
         String summary = targetName == null ? material.sourceAbstract() : "";
@@ -296,12 +351,17 @@ class KnowledgeWorkflow {
                     """).paramSource(params).update();
                 store.event("KNOWLEDGE", id, usedModel == null ? "CREATED" : "PARSED", actor, usedModel);
                 if (sourceQuote != null) store.event("KNOWLEDGE",id,"PARSE_EVIDENCE",actor,sourceQuote);
+                finish.accept(id);
                 return detail(id);
             });
         } catch (org.springframework.dao.DuplicateKeyException e) {
-            Detail existing = existingDraft(id, materialId, schema, request.useAi(),targetKey);
-            if (existing != null) return existing;
-            throw e;
+            return transactions.execute(tx -> {
+                store.lockActiveMaterial(materialId);
+                Detail existing = existingDraft(id, materialId, schema, request.useAi(),targetKey);
+                if (existing == null) throw e;
+                finish.accept(id);
+                return existing;
+            });
         }
     }
 

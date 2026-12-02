@@ -66,6 +66,7 @@ class WorkflowIntegrationTest {
     private static final Map<String,byte[]> REMOTE_FILES = new ConcurrentHashMap<>();
     private static final AtomicReference<String> MODEL_REQUEST = new AtomicReference<>();
     private static final AtomicReference<String> MODEL_MANUAL_SCOPE = new AtomicReference<>("GENERAL");
+    private static volatile boolean allowTargetC;
     private static final AtomicInteger EMPTY_ANALYSIS = new AtomicInteger();
     private static final AtomicInteger SOURCE_ATTEMPTS = new AtomicInteger();
     private static final Map<String, String> AFFIXES = new ConcurrentHashMap<>();
@@ -95,6 +96,11 @@ class WorkflowIntegrationTest {
         String authorityCitation = "中华医学会《示例检验共识》 https://cma.org.cn/example";
         assertThat(KnowledgeText.businessSource(adicon, authorityCitation)).isEqualTo("中华医学会");
         assertThat(KnowledgeText.businessCitation(adicon, authorityCitation)).isEqualTo("中华医学会《示例检验共识》");
+        var published = new Records.Material("official-source", "fingerprint", "sha256", "输血相容性检测标准", "PDF", "standard.pdf",
+                "application/pdf", 1, "https://www.nhc.gov.cn/standard.pdf", "https://www.nhc.gov.cn/standard.pdf",
+                "www.nhc.gov.cn", null, null, null, null, null, Records.MaterialStatus.APPROVED, 0, 1, null, null, null);
+        assertThat(KnowledgeText.businessSource(published, "")).isEqualTo("国家卫生健康委员会");
+        assertThat(KnowledgeText.businessCitation(published, "")).contains("国家卫生健康委员会", "输血相容性检测标准").doesNotContain("nhc.gov.cn");
         assertThat(KnowledgeText.authority("国家超声医学质量控制中心等")).isTrue();
         assertThat(KnowledgeText.authority("黑龙江医药科学")).isTrue();
     }
@@ -206,6 +212,7 @@ class WorkflowIntegrationTest {
         BUSINESS_RECORDS.remove("guide-duplicate");
 
         var review = postBody(endpoint + "/sync-review", Map.of("revision", pending.path("revision").asInt()));
+        assertThat(review.path("qualityIssues").size()).isZero();
         assertThat(review.path("operation").asText()).isEqualTo("UPDATE");
         assertThat(review.path("differences").findValuesAsText("field")).contains("业务类别", "ICD-10 关联", "PDF 显示名称");
         approved = approve(endpoint, review);
@@ -1337,6 +1344,8 @@ class WorkflowIntegrationTest {
         store.db().sql("UPDATE mc_knowledge SET summary=:summary WHERE id=:id")
                 .param("summary", "历史短摘要").param("id", draft.path("id").asText()).update();
         var review = postBody(endpoint + "/sync-review", Map.of("revision", pending.path("revision").asInt()));
+        assertThat(review.path("qualityIssues").toString()).contains("医学摘要少于 80");
+        assertThat(getBody(endpoint).path("syncReview").path("qualityIssues")).isEqualTo(review.path("qualityIssues"));
         mvc.perform(post(endpoint + "/decision").contentType(MediaType.APPLICATION_JSON)
                 .content(json.writeValueAsBytes(Map.of("revision", currentRevision(endpoint), "approved", true,
                         "reviewId", review.path("id").asText(), "acceptSimilar", true)))
@@ -1351,9 +1360,11 @@ class WorkflowIntegrationTest {
                 .with(user("collector").roles("ADMIN")).with(csrf())));
         String material = "/api/materials/" + upload.path("materialId").asText();
         postBody(material + "/decision", Map.of("revision", 1, "approved", true, "sourceAbstract", "待模型分析的原件资料"));
-        postBody(material + "/drafts", Map.of("typeCode", "8-1", "knowledgeClass", "08", "useAi", true));
+        var draft = postBody(material + "/drafts", Map.of("typeCode", "8-1", "knowledgeClass", "08", "useAi", true));
         assertThat(MODEL_REQUEST.get()).contains("多家医院通用", "不能把单一机构的标本量", "sourceScope")
                 .doesNotContain("按本院已验证");
+        assertThat(getBody("/api/knowledge/"+draft.path("id").asText()).path("events").findValuesAsText("note"))
+                .contains("检验项目原件正文");
     }
 
     @Test
@@ -1439,6 +1450,88 @@ class WorkflowIntegrationTest {
         assertThat(last.path("page").asInt()).isEqualTo(2);
         assertThat(last.path("rows").get(0).path("id").asText()).isEqualTo(oldest);
         assertThat(getBody(source+"?page=1").path("rows").findValuesAsText("id")).hasSize(20).doesNotContain(oldest);
+    }
+
+    @Test
+    void savesParseQueueAndRetriesOnlyTheFailedTarget() throws Exception {
+        var upload = body(mvc.perform(multipart("/api/materials/upload").file(new MockMultipartFile("file", "queued.txt",
+                "text/plain", "独立核对两项解析结果和原文证据。".getBytes(StandardCharsets.UTF_8)))
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String material = "/api/materials/" + upload.path("materialId").asText();
+        String url = material + "/parse-jobs";
+        String first = java.util.UUID.randomUUID().toString();
+        String second = java.util.UUID.randomUUID().toString();
+        var batch = Map.of("entries", List.of(parseEntry(first,"lab-B"),parseEntry(second,"lab-C")));
+        expectConflict(url, batch);
+        var verified = postBody(material + "/decision", Map.of("revision", 1, "approved", true, "title", "已核对的原文题名"));
+        assertThat(verified.path("displayFileName").asText()).isEqualTo("已核对的原文题名.txt");
+        enqueue(url,batch);
+        JsonNode done = awaitParse(url, first, "COMPLETED");
+        assertThat(done.path("resultId").asText()).isEqualTo(first);
+        JsonNode failed = awaitParse(url, second, "FAILED");
+        assertThat(failed.path("error").asText()).contains("原文依据");
+        assertThat(getBody(material).path("parseState").asText()).isEqualTo("FAILED");
+        enqueue(url,batch);
+        assertThat(awaitParse(url, second, "FAILED").path("error")).isEqualTo(failed.path("error"));
+        expectConflict(url + "/" + first + "/retry", Map.of());
+        try {
+            allowTargetC = true;
+            enqueue(url + "/" + second + "/retry", Map.of());
+            assertThat(awaitParse(url, second, "COMPLETED").path("resultId").asText()).isEqualTo(second);
+            assertThat(getBody(material).path("parseState").asText()).isEqualTo("COMPLETED");
+            assertThat(getBody(material).path("knowledge").path("total").asInt()).isEqualTo(2);
+            assertThat(getBody("/api/knowledge/" + second).path("events").findValuesAsText("note"))
+                    .contains("独立核对两项解析结果和原文证据。");
+        } finally { allowTargetC = false; }
+    }
+
+    @Test
+    void letsAnInterruptedParseUseTheSameRequestAndDoesNotUnblockSync() throws Exception {
+        var upload = body(mvc.perform(multipart("/api/materials/upload").file(new MockMultipartFile("file", "interrupted.txt",
+                "text/plain", "待恢复的解析对象。".getBytes(StandardCharsets.UTF_8)))
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String materialId = upload.path("materialId").asText();
+        String material = "/api/materials/" + materialId;
+        postBody(material + "/decision", Map.of("revision",1,"approved",true));
+        String request = java.util.UUID.randomUUID().toString();
+        long old = store.now() - MaterialService.PARSE_TIMEOUT - 1000;
+        store.db().sql("""
+                INSERT INTO mc_parse_attempt(id,material_id,state,started_at,queued_at,actor,
+                  type_code,class_code,parse_target_key,request_json)
+                VALUES(:id,:material,'RUNNING',:old,:old,'reviewer','8-1','08','itemIds:lab-B',:entry)
+                """).param("id",request).param("material",materialId).param("old",old)
+                .param("entry",json.writeValueAsString(parseEntry(request,"lab-B")),java.sql.Types.CLOB).update();
+        String url = material + "/parse-jobs";
+        assertThat(awaitParse(url,request,"FAILED").path("error").asText()).contains("中断或超时");
+        enqueue(url + "/" + request + "/retry",Map.of());
+        JsonNode completed = awaitParse(url,request,"COMPLETED");
+        assertThat(completed.path("resultId").asText()).isEqualTo(request);
+        String draft = "/api/knowledge/" + request;
+        assertThat(getBody(draft).path("knowledge").path("status").asText()).isEqualTo("DRAFT");
+        expectConflict(draft + "/sync",Map.of("revision",1));
+    }
+
+    private Map<String, Object> parseEntry(String request, String target) {
+        return Map.of("label",target,"draft",Map.of("typeCode","8-1","knowledgeClass","08","useAi",true,
+                "requestId",request,"reuseExisting",true,"target",Map.of("relation","itemIds","value",target)));
+    }
+
+    private void enqueue(String endpoint, Object payload) throws Exception {
+        mvc.perform(post(endpoint).contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(payload))
+                .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isAccepted());
+    }
+
+    private JsonNode awaitParse(String endpoint, String id, String state) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(12).toNanos();
+        JsonNode progress;
+        do {
+            progress = getBody(endpoint);
+            for (var job : progress.path("jobs")) {
+                if (id.equals(job.path("id").asText()) && state.equals(job.path("state").asText())) return job;
+            }
+            Thread.sleep(50);
+        } while (System.nanoTime() < deadline);
+        throw new AssertionError("Expected " + state + " for " + id + ", received " + progress);
     }
 
     @Test
@@ -1687,7 +1780,7 @@ class WorkflowIntegrationTest {
                                         Map.of("content", "{\"findings\":[\"核对原文所述研究对象和限定条件\"]}"))));
                             }
                             if (MODEL_REQUEST.get().contains("sourceScope")) {
-                                int evidence = MODEL_REQUEST.get().contains("项目 B") ? 1 : 999;
+                                int evidence = MODEL_REQUEST.get().contains("项目 C") && !allowTargetC ? 999 : 1;
                                 String content = "{\"title\":\"Synthetic manual\",\"sourceScope\":\"" + MODEL_MANUAL_SCOPE.get()
                                         + "\",\"targetSupported\":true,\"evidenceId\":" + evidence + ",\"summary\":\"本示例检验用于临床评估，结果应结合原件所述适用对象、方法和限制综合解释。具体参数应按多机构依据及本院验证流程判读。\","
                                         + "\"fields\":{\"sampleGather\":\"血清标本\",\"clinicalMean\":\"结果用于辅助临床评估，不能脱离病史和其他检查单独解释。\"}}";

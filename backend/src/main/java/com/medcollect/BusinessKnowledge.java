@@ -272,18 +272,26 @@ class BusinessKnowledge {
     }
 
     void requirePublishableForm(Map<String, String> form, Material material) {
+        var issues = publishableIssues(form, material);
+        if (!issues.isEmpty()) throw bad(issues.getFirst());
+    }
+
+    List<String> publishableIssues(Map<String, String> form, Material material) {
+        var issues = new ArrayList<String>();
         if (!KnowledgeText.authority(form.get("source"))) {
-            throw bad("请核对权威出处。可在资料出处填写已核验的机构、题名及 DOI 或原文网址");
+            issues.add("请在资料出处登记已核验的权威机构、题名及 DOI 或原文网址");
         }
         var body = parseLayout(form.get("content"));
         boolean containsProcessOrCompany = KnowledgeText.commercial(form.get("name")) || KnowledgeText.collectorNote(form.get("name"))
                 || (body != null && body.path("content").valueStream().map(this::display)
                         .anyMatch(s -> KnowledgeText.commercial(s) || KnowledgeText.collectorNote(s)));
-        if (containsProcessOrCompany) throw bad("业务知识的标题、正文和出处请使用通用表述，移除公司名与采集过程文字");
+        if (containsProcessOrCompany) issues.add("业务知识的标题、正文和出处请使用通用表述，移除公司名与采集过程文字");
+        if (KnowledgeText.hasWebAddress(form.get("name"))) issues.add("请将标题中的来源网址移到「出处补充」");
         if (material.pdf() && (KnowledgeText.commercial(KnowledgeText.sourceLabel(material))
                 || KnowledgeText.commercial(material.title()) || KnowledgeText.commercial(store.displayFileName(material)))) {
-            throw bad("公司发布的 PDF 留存在采集端，请使用权威机构发布的 PDF 原件同步");
+            issues.add("请使用权威机构发布、与当前稿件相符的 PDF 原件");
         }
+        return List.copyOf(issues);
     }
 
     private List<Candidate> related(Knowledge draft, Material material, KnowledgeTemplates.Category category, String doi) {

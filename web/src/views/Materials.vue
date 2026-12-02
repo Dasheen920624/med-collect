@@ -53,6 +53,7 @@ function resetTargets() {
 }
 function chooseStep(key) {
   if (key==='original') { detailMode.value='original';return }
+  if (key==='results' && item.value.parseState==='RUNNING') { detailMode.value='progress';return }
   if (item.value.knowledge.total) showResult(item.value.knowledge.rows[0].id,key==='review')
   else openMaterial(item.value.material.id,'append')
 }
@@ -64,11 +65,14 @@ const parseFocus = computed(() => ['parse','results','progress'].includes(detail
 const actionLabels = { progress:'查看进度', results:'查看解析结果', review:'审核原文', check:'核对原文', retry:'重试解析', parse:'AI解析' }
 function parseAction(state, count, status) {
   if (state === 'RUNNING') return 'progress'
+  if (state === 'FAILED' && status === 'APPROVED') return 'retry'
   if (count) return 'results'
   if (status !== 'APPROVED') return status === 'RETURNED' ? 'check' : 'review'
-  return state === 'FAILED' ? 'retry' : 'parse'
+  return 'parse'
 }
 const rowAction = row => parseAction(row.parseState, row.knowledgeCount, row.status)
+const jobStates = { QUEUED:'排队中', RUNNING:'解析中', COMPLETED:'已完成', FAILED:'失败' }
+const refreshingProgress = ref(false)
 let detailRequest = 0, poll
 let request = 0, listController
 const groups = { SUBJECT: '学科病种', DOMAIN: '知识类别', MATERIAL: '资料类型' }
@@ -92,31 +96,38 @@ function requestId() {
   return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-')
 }
 function addTemplate() {
-  if (!canAdd.value) return
+  if (!canAdd.value) return true
   const { typeCode, knowledgeClass } = chosen.value
+  const additions = []
   for (const value of targetValues.value.length ? targetValues.value : [null]) {
     const target=value ? {relation:targetRelation.value,value} : null
     if (queue.value.some(row=>row.typeCode===typeCode && row.knowledgeClass===knowledgeClass
        && row.target?.relation===target?.relation && row.target?.value===target?.value)) continue
     const sub = classes.value.find(c => c.code === knowledgeClass)?.name
-    queue.value.push({ typeCode, knowledgeClass, target, label:[category.value.name,sub,target && (targetNames.value[value] || value)].filter(Boolean).join(' / '),
-      requestId:requestId(), id:'', error:'', useAi:null })
+    additions.push({ typeCode, knowledgeClass, target, label:[category.value.name,sub,target && (targetNames.value[value] || value)].filter(Boolean).join(' / '),
+      requestId:requestId() })
   }
+  if (queue.value.length + additions.length > 50) {
+    panelError.value = '每次可提交 50 个解析项，已选项目可以分批提交'
+    return false
+  }
+  queue.value.push(...additions)
   chosen.value = { typeCode:'', knowledgeClass:'' }
   classes.value = []
   resetTargets()
+  return true
 }
 const item = ref(null)
 const uploadForm = ref(null)
 const notes = ref('')
 const summary = ref('')
+const reviewedTitle = ref('')
 const preview = ref(false)
 const showExtract = ref(false)
 const error = ref('')
 const panelError = ref('')
 const loading = ref(false)
 const busy = ref(false)
-const parseMode = ref('')
 const category = computed(() => categories.value.find(entry => entry.code === chosen.value.typeCode))
 const currentClassOptions = computed(() => classifications.value.filter(node => node.groupCode === classificationForm.value?.groupCode
   && node.enabled && (!node.parentId || classifications.value.some(parent => parent.id === node.parentId && parent.enabled))))
@@ -183,6 +194,7 @@ async function openMaterial(id, purpose = '') {
     const detail = await api('/materials/' + id)
     if (seq !== detailRequest) return
     item.value = detail
+    reviewedTitle.value = detail.material.title
     summary.value = item.value.material.sourceAbstract || ''
     notes.value = ''
     queue.value = []
@@ -190,9 +202,11 @@ async function openMaterial(id, purpose = '') {
     removalReason.value = ''
     const action = parseAction(detail.parseState, detail.knowledge.total, detail.material.status)
     if (detail.material.archivedAt) detailMode.value = 'original'
+    else if (purpose === 'results' && detail.knowledge.total) detailMode.value = 'results'
+    else if (purpose === 'history') detailMode.value = 'progress'
     else if (['append','reparse'].includes(purpose) && detail.material.status === 'APPROVED' && action !== 'progress') detailMode.value = 'parse'
     else if (purpose === 'preview') detailMode.value = 'original'
-    else if (purpose || props.parseOnly) detailMode.value = action === 'retry' ? 'parse' : action
+    else if (purpose || props.parseOnly) detailMode.value = action === 'retry' ? (detail.parseJobs.length ? 'progress' : 'parse') : action
     else detailMode.value = 'original'
     forceNew.value=purpose==='reparse'
     if (detailMode.value==='results' && detail.knowledge.rows.length) showResult(detail.knowledge.rows[0].id)
@@ -246,6 +260,10 @@ async function uploaded(result) {
 }
 
 async function review(approved) {
+  if (!reviewedTitle.value.trim()) {
+    panelError.value = '请填写原件名称'
+    return
+  }
   if (!approved && !notes.value.trim()) {
     panelError.value = '退回时请填写审核意见'
     return
@@ -255,7 +273,7 @@ async function review(approved) {
   try {
     const { id, revision } = item.value.material
     await send('/materials/' + id + '/decision', {
-      approved, revision, note: notes.value, sourceAbstract: summary.value,
+      approved, revision, note: notes.value, sourceAbstract: summary.value, title: reviewedTitle.value,
     })
     await openMaterial(id, approved && (props.parseOnly || flow.value==='guided') ? 'parse' : '')
     await load(table.value.page)
@@ -265,34 +283,57 @@ async function review(approved) {
 }
 
 async function draft(useAi) {
+  if (!addTemplate() || !queue.value.length) return
   busy.value = true
-  parseMode.value = useAi ? 'AI' : 'manual'
+  panelError.value = ''
+  const materialId = item.value.material.id
+  try {
+    const entries = queue.value.map(({ label, ...draft }) => ({ label, draft:{ ...draft, useAi, reuseExisting:!forceNew.value } }))
+    const progress = await send('/materials/' + materialId + '/parse-jobs', { entries })
+    if (item.value?.material.id !== materialId) return
+    applyProgress(progress)
+    queue.value = []
+    detailMode.value = 'progress'
+    emit('notice', '解析任务已保存，可关闭窗口继续处理其他资料')
+    load(table.value.page)
+  } catch (e) { panelError.value = e.message }
+  finally { busy.value = false }
+}
+
+function applyProgress(progress) {
+  item.value.parseJobs = progress.jobs
+  item.value.parseState = progress.parseState
+}
+
+async function refreshProgress() {
+  if (refreshingProgress.value || busy.value) return
+  const seq = detailRequest
+  const id = item.value.material.id
+  refreshingProgress.value = true
+  try {
+    const progress = await api('/materials/' + id + '/parse-jobs')
+    if (seq !== detailRequest || detailMode.value !== 'progress') return
+    const finished = item.value.parseState === 'RUNNING' && progress.parseState !== 'RUNNING'
+    applyProgress(progress)
+    panelError.value = ''
+    if (finished) {
+      await openMaterial(id, progress.jobs.length ? 'history' : 'parse')
+      load(table.value.page)
+    }
+  } catch (e) { if (seq === detailRequest) panelError.value = e.message }
+  finally { refreshingProgress.value = false }
+}
+
+async function retryJob(job) {
+  const id = item.value.material.id
+  const seq = ++detailRequest
+  busy.value = true
   panelError.value = ''
   try {
-    addTemplate()
-    if (!queue.value.length) return
-    const materialId = item.value.material.id
-    for (const row of queue.value.filter(r => !r.id)) {
-      row.error = ''
-      row.useAi ??= useAi
-      try {
-        const result = await send('/materials/' + materialId + '/drafts', {
-          typeCode:row.typeCode, knowledgeClass:row.knowledgeClass, target:row.target, useAi:row.useAi, requestId:row.requestId, reuseExisting:!forceNew.value,
-        })
-        row.id = result.id
-      } catch (e) { row.error = e.message }
-    }
-    if (queue.value.some(r => !r.id)) { panelError.value = '部分模板尚未完成，可核对错误后重试。'; await load(table.value.page); return }
-    emit('notice', '已打开 ' + queue.value.length + ' 条知识结果')
-    const first=queue.value[0].id
-    await openMaterial(materialId,'results')
-    showResult(first)
-    await load(table.value.page)
-  } catch (e) { panelError.value = e.message }
-  finally {
-    busy.value = false
-    parseMode.value = ''
-  }
+    const progress = await send('/materials/' + id + '/parse-jobs/' + job.id + '/retry', {})
+    if (seq === detailRequest) { applyProgress(progress); load(table.value.page) }
+  } catch (e) { if (seq === detailRequest) panelError.value = e.message }
+  finally { busy.value = false }
 }
 
 function listFilter(detail) {
@@ -317,10 +358,9 @@ async function openRoute(detail) {
 
 onMounted(async () => {
   poll = window.setInterval(async () => {
-    if (document.hidden || busy.value || loading.value || !props.parseOnly) return
-    if (item.value && detailMode.value === 'progress') {
-      await openMaterial(item.value.material.id, 'progress')
-      await load(table.value.page)
+    if (document.hidden || busy.value || loading.value) return
+    if (item.value && detailMode.value === 'progress' && item.value.parseState === 'RUNNING') {
+      await refreshProgress()
     } else if (!item.value && table.value.rows.some(row => row.parseState === 'RUNNING')) await load(table.value.page)
   }, 5000)
   const filtered=listFilter(props.detail)
@@ -400,10 +440,10 @@ watch(() => props.subjectId, () => { filters.value.classId = ''; load() })
 
   <Knowledge v-if="item && detailMode==='results' && resultId" :session="session" :detail="resultId" :material-data="item"
     :initial-flow="flow" :start-review="startReview" :back-label="parseOnly?'返回解析列表':'返回原文列表'" :directory="directory"
-    @flow="flow=$event" @reparse="openMaterial(item.material.id,'reparse')" @close="closeMaterial"
+    @flow="flow=$event" @reparse="openMaterial(item.material.id,'reparse')" @parse-history="openMaterial(item.material.id,'history')" @close="closeMaterial"
     @changed="load(table.page)" @notice="emit('notice',$event)" @navigate="(view,id)=>emit('navigate',view,id)" />
   <Drawer v-else-if="item" :title="item.material.title" :subtitle="({parse:'AI解析 · 选择知识模板',results:'解析结果',progress:'解析进度'})[detailMode] || '原文详情'" wide :busy="busy" @close="closeMaterial">
-    <ProcessingMode v-if="!item.material.archivedAt" v-model="flow" :stage="parseFocus?'results':'original'" :busy="busy || detailMode==='progress'"
+    <ProcessingMode v-if="!item.material.archivedAt" v-model="flow" :stage="parseFocus?'results':'original'" :busy="busy"
       :approved="item.material.status==='APPROVED'" :has-results="!!item.knowledge.total" :results="item.knowledge.total" @step="chooseStep" />
     <div class="toolbar">
       <StateBadge :state="item.material.archivedAt ? 'ARCHIVED' : item.material.status" :labels="{...materialStates,ARCHIVED:'已移除'}" />
@@ -438,12 +478,34 @@ watch(() => props.subjectId, () => { filters.value.classId = ''; load() })
       <textarea v-else v-model="summary" aria-label="原文摘要" rows="5" maxlength="12000" placeholder="可根据已核验的原件补充摘要"></textarea>
       <details v-if="item.material.rawText" class="raw-text" :open="showExtract"><summary>查看提取文本</summary><pre>{{ item.material.rawText }}</pre></details>
     </section>
-    <section v-if="detailMode === 'progress'" class="form-section" role="status">
-      <h3>正在解析</h3><p>完成后将自动显示解析结果。关闭窗口后可从列表查看。</p>
+    <section v-if="detailMode === 'progress'" class="form-section" aria-label="解析记录">
+      <div class="toolbar"><h3>解析记录</h3>
+        <button class="link" :disabled="refreshingProgress || busy" @click="refreshProgress">刷新进度</button></div>
+      <p v-if="item.parseState === 'RUNNING'" class="muted" role="status">解析在后台进行，关闭窗口后可从列表继续查看。</p>
+      <ul v-if="item.parseJobs.length" class="simple-list parse-jobs">
+        <li v-for="job in item.parseJobs" :key="job.id">
+          <div><strong>{{ job.label }}</strong><small class="subline">{{ date(job.queuedAt, true) }} · {{ job.actor }}</small>
+            <p v-if="job.error" class="message error">{{ job.error }}</p></div>
+          <div class="actions">
+            <StateBadge :state="job.state" :labels="jobStates" />
+            <button v-if="job.resultId" class="link" :disabled="busy" @click="showResult(job.resultId)">查看知识</button>
+            <button v-else-if="job.state === 'FAILED' && !item.material.archivedAt" class="link" :disabled="busy"
+              @click="retryJob(job)">重试此项</button>
+            <span v-else-if="job.state === 'COMPLETED'" class="muted">稿件已移除</span>
+          </div>
+        </li>
+      </ul>
+      <p v-else-if="item.parseState === 'RUNNING'" class="muted">正在处理本次解析请求。</p>
+      <button v-if="!item.material.archivedAt && item.parseState !== 'RUNNING' && !item.knowledge.total"
+        class="button secondary" @click="openMaterial(item.material.id,'append')">选择解析模板</button>
     </section>
     <section v-if="item.knowledge.total && detailMode !== 'parse'" class="form-section" aria-label="已生成的知识">
       <div class="toolbar"><h3>已生成的知识 · {{ item.knowledge.total }} 条</h3>
-        <button v-if="!item.material.archivedAt && item.material.status === 'APPROVED' && item.parseState !== 'RUNNING'" class="link" @click="openMaterial(item.material.id,'append')">{{ item.parseState === 'FAILED' ? '重试其他模板' : '追加解析模板' }}</button></div>
+        <div class="actions">
+          <button v-if="item.parseJobs.length && detailMode !== 'progress'" class="link" @click="detailMode='progress'">解析记录</button>
+          <button v-if="!item.material.archivedAt && item.material.status === 'APPROVED' && item.parseState !== 'RUNNING'"
+            class="link" @click="openMaterial(item.material.id,'append')">追加解析模板</button>
+        </div></div>
       <ul class="simple-list"><li v-for="entry in item.knowledge.rows" :key="entry.id">
         <button class="link" @click="showResult(entry.id)">{{ entry.title }}</button>
         <span>{{ categories.find(c => c.code === entry.typeCode)?.name || entry.typeCode }} · {{ knowledgeStates[entry.status] }} · {{ date(entry.updatedAt) }}</span>
@@ -453,6 +515,7 @@ watch(() => props.subjectId, () => { filters.value.classId = ''; load() })
     </section>
     <section v-if="!item.material.archivedAt && item.material.status !== 'APPROVED'" class="form-section form-grid">
       <h3>原文审核</h3>
+      <label>原件显示名称<input v-model.trim="reviewedTitle" maxlength="400" :disabled="busy" /></label>
       <label>审核意见<textarea v-model.trim="notes" rows="3" maxlength="1000" placeholder="退回时需填写原因"></textarea></label>
     </section>
     <section v-else-if="detailMode === 'parse'" class="form-section form-grid">
@@ -474,16 +537,15 @@ watch(() => props.subjectId, () => { filters.value.classId = ''; load() })
         <small class="muted">每个选中的项目单独建稿。未选对象时按整篇原文建稿。</small>
       </fieldset>
       <ul v-if="queue.length" class="simple-list"><li v-for="row in queue" :key="row.requestId">
-        <strong>{{ row.label }}</strong><span>{{ row.error || (row.id ? '已生成' : '待生成') }}</span>
-        <button v-if="row.id" class="link" :disabled="busy" @click="emit('navigate','knowledge',row.id)">查看知识</button>
-        <button v-else class="link" :disabled="busy" @click="queue=queue.filter(r => r !== row)">移除</button>
+        <strong>{{ row.label }}</strong><span>待提交</span>
+        <button class="link" :disabled="busy" @click="queue=queue.filter(r => r !== row)">移除</button>
       </li></ul>
       <div class="actions">
         <button class="button secondary" :disabled="busy || !canAdd" @click="addTemplate">加入解析列表</button>
         <button v-if="canAdd" class="link" :disabled="busy" @click="emit('navigate','templates',chosen.typeCode + ':' + chosen.knowledgeClass)">查看模板</button>
-        <button class="button secondary" :disabled="busy || (!canAdd && !queue.length) || queue.some(r => r.useAi === true)" @click="draft(false)">手工建稿</button>
-        <button class="button primary" :disabled="busy || (!canAdd && !queue.length) || queue.some(r => r.useAi === false)" @click="draft(true)">
-          <Sparkles :size="17" /> {{ parseMode === 'AI' ? '正在解析…' : '模型解析' }}
+        <button class="button secondary" :disabled="busy || (!canAdd && !queue.length)" @click="draft(false)">手工建稿</button>
+        <button class="button primary" :disabled="busy || (!canAdd && !queue.length)" @click="draft(true)">
+          <Sparkles :size="17" /> {{ busy ? '正在提交…' : '模型解析' }}
         </button>
         <button v-if="item.knowledge.total" class="link" :disabled="busy" @click="openMaterial(item.material.id,'results')">返回已有结果</button>
       </div>

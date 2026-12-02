@@ -65,7 +65,7 @@ final class Records {
     record Decision(@Positive int revision, boolean approved, @Size(max = 1000) String note,
                     @Size(max = 36) String reviewId, boolean acceptSimilar) {}
     record MaterialDecision(@Positive int revision, boolean approved, @Size(max = 1000) String note,
-                            @Size(max = 12000) String sourceAbstract) {}
+                            @Size(max = 12000) String sourceAbstract, @Size(max = 400) String title) {}
 
     record KnowledgeList(String id, String materialId, String materialTitle, String title, String typeCode, String knowledgeClass,
                          KnowledgeStatus status, long updatedAt, String remoteId, String syncPhase,

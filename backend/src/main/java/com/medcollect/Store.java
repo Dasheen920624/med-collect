@@ -63,6 +63,12 @@ class Store {
         return material;
     }
 
+    boolean parseInProgress(String materialId) {
+        return db.sql("SELECT COUNT(*) FROM mc_parse_attempt WHERE material_id=:material AND " + MaterialService.ACTIVE_PARSE)
+                .param("material",materialId).param("activeSince",now() - MaterialService.PARSE_TIMEOUT)
+                .query(Long.class).single() > 0;
+    }
+
     String displayFileName(Material material) {
         String extension = switch (material.formatCode()) {
             case "METADATA" -> ".json";

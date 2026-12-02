@@ -30,7 +30,7 @@ class SyncReviews {
     record Preview(String id, boolean approved, BusinessKnowledge.Operation operation, String doi, boolean mayResetBusinessReview,
                    BusinessKnowledge.Candidate target, List<BusinessKnowledge.Candidate> candidates,
                    List<BusinessKnowledge.Difference> differences, List<BusinessKnowledge.Candidate> related,
-                   boolean similarityChecked) {}
+                   boolean similarityChecked, List<String> qualityIssues) {}
     record Version(String id, String knowledgeId, String remoteId, int versionNo, BusinessKnowledge.Operation operation,
                    String reviewer, long approvedAt, long syncedAt) {}
     private record Recorded(String beforeJson, String afterJson, String changesJson) {}
@@ -146,7 +146,7 @@ class SyncReviews {
                     .param("plan", write(plan), Types.CLOB).update();
             store.event("KNOWLEDGE", id, plan.operation() == REFERENCE_ONLY ? "SYNC_PROTECTED" : "SYNC_REVIEWED",
                     actor, plan.target() == null ? plan.operation().name() : plan.target().basis()+" · "+plan.target().id());
-            return view(review, false, plan, false);
+            return view(review, false, plan, false, qualityIssues(proposed, material, plan));
         });
     }
 
@@ -220,8 +220,12 @@ class SyncReviews {
             case PENDING, REFERENCE_ONLY, SYNC_DECLINED -> row.draftRevision() == draft.revision();
             case APPROVED, SYNCING, SYNC_FAILED, SYNCED -> row.approvedAt() != null;
             default -> false;
-        }).map(row -> view(row.reviewId(), row.approvedAt() != null, readPlan(row.planJson()),
-                draft.status() == KnowledgeStatus.SYNCED)).orElse(null);
+        }).map(row -> {
+            var plan = readPlan(row.planJson());
+            var issues = draft.status() == KnowledgeStatus.PENDING ? qualityIssues(draft, store.material(draft.materialId()), plan)
+                    : List.<String>of();
+            return view(row.reviewId(), row.approvedAt() != null, plan, draft.status() == KnowledgeStatus.SYNCED, issues);
+        }).orElse(null);
     }
 
     Optional<Approved> approved(String draftId) {
@@ -422,7 +426,15 @@ class SyncReviews {
         return new BusinessKnowledge.Candidate(c.id(), c.title(), c.knowledgeClass(), c.doi(), c.basis(), c.url(), origins.owns(c.id()));
     }
 
-    private Preview view(String id, boolean approved, BusinessKnowledge.Plan plan, boolean completed) {
+    private List<String> qualityIssues(Knowledge draft, Material material, BusinessKnowledge.Plan plan) {
+        if (plan.metadataCorrection() || (plan.operation() != CREATE && plan.operation() != UPDATE)) return List.of();
+        var issues = new java.util.ArrayList<>(workflow.manualQualityIssues(draft.typeCode(), material, draft.summary(), workflow.fields(draft)));
+        var form = plan.operation() == UPDATE ? plan.form() : business.createForm(draft, material, workflow.schema(draft));
+        issues.addAll(business.publishableIssues(form, material));
+        return List.copyOf(issues);
+    }
+
+    private Preview view(String id, boolean approved, BusinessKnowledge.Plan plan, boolean completed, List<String> qualityIssues) {
         var candidates = plan.candidates().stream().map(this::withCurrentOrigin).toList();
         var target = plan.target() == null ? null : candidates.stream().filter(c -> c.id().equals(plan.target().id()))
                 .findFirst().orElseGet(() -> withCurrentOrigin(plan.target()));
@@ -432,7 +444,7 @@ class SyncReviews {
                 || plan.before().path("auditStatus").asInt() != 0 || plan.before().path("releaseStatus").asInt() != 0);
         var related = plan.related().stream().map(this::withCurrentOrigin).toList();
         return new Preview(id, approved && operation != REFERENCE_ONLY, operation, plan.doi(), mayReset,
-                target, candidates, plan.differences(), related, plan.similarityChecked());
+                target, candidates, plan.differences(), related, plan.similarityChecked(), qualityIssues);
     }
 
     private BusinessKnowledge.Plan readPlan(String raw) {

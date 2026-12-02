@@ -23,6 +23,7 @@ class KnowledgeController {
     private final SyncService sync;
     private final SyncReviews reviews;
     private final ModelService model;
+    private final ParseJobs parses;
 
     record Change(@Positive int revision, @Size(max = 1000) String note) {}
     record GuideRevision(@Positive int revision, @jakarta.validation.constraints.NotBlank @Size(max = 60) String knowledgeClass) {}
@@ -46,13 +47,14 @@ class KnowledgeController {
     }
 
     KnowledgeController(KnowledgeWorkflow workflow, KnowledgeTemplates templates,
-                        Store store, SyncService sync, SyncReviews reviews, ModelService model) {
+                        Store store, SyncService sync, SyncReviews reviews, ModelService model, ParseJobs parses) {
         this.workflow = workflow;
         this.templates = templates;
         this.store = store;
         this.sync = sync;
         this.reviews = reviews;
         this.model = model;
+        this.parses = parses;
     }
 
     @GetMapping("/categories")
@@ -92,6 +94,9 @@ class KnowledgeController {
                         original.archivedAt(), original.archivedBy(), original.archiveReason(), store.displayFileName(original)));
         result.put("events", store.events("KNOWLEDGE", id));
         var draft = store.knowledge(id);
+        String note = knowledge.fields().get(KnowledgeText.SOURCE);
+        result.put("deliverySource", KnowledgeText.businessSource(original, note));
+        result.put("deliveryCitation", KnowledgeText.businessCitation(original, note));
         result.put("syncReview", reviews.preview(draft));
         result.put("canRevise", reviews.canRevise(draft));
         return result;
@@ -100,6 +105,21 @@ class KnowledgeController {
     @PostMapping("/materials/{id}/drafts")
     KnowledgeWorkflow.Detail parse(@PathVariable String id, @Valid @RequestBody DraftInput input, Principal actor) {
         return workflow.create(id, input, actor.getName());
+    }
+
+    @GetMapping("/materials/{id}/parse-jobs")
+    ParseJobs.Progress progress(@PathVariable String id) { return parses.progress(id); }
+
+    @PostMapping("/materials/{id}/parse-jobs")
+    @ResponseStatus(org.springframework.http.HttpStatus.ACCEPTED)
+    ParseJobs.Progress enqueue(@PathVariable String id, @Valid @RequestBody ParseJobs.Batch input, Principal actor) {
+        return parses.enqueue(id, input, actor.getName());
+    }
+
+    @PostMapping("/materials/{id}/parse-jobs/{jobId}/retry")
+    @ResponseStatus(org.springframework.http.HttpStatus.ACCEPTED)
+    ParseJobs.Progress retry(@PathVariable String id, @PathVariable String jobId, Principal actor) {
+        return parses.retry(id, jobId, actor.getName());
     }
 
     @PutMapping("/knowledge/{id}")

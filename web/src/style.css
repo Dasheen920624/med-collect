@@ -606,3 +606,6 @@ th.usage-cell,th.actions-cell { width: 1%; }
 .business-id { font-variant-numeric: tabular-nums; }
 @media (max-width:1050px) { :root { --sidebar-width:192px; } .desk-masthead { padding:22px; } .paper-cover { width:54px;height:71px; } }
 @media (max-width:650px) { .desk-masthead { display:block; } .featured-paper { width:100%; padding:15px 0 0; margin-top:17px; border:0; border-top:1px solid #cbdff5; } .paper-cover { width:44px; height:57px; } .desk-metrics button { min-height:64px; } }
+.parse-jobs li { align-items: flex-start; }
+.parse-jobs li > div:first-child { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
+.parse-jobs .message { margin: 6px 0 0; }

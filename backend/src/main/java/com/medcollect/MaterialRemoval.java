@@ -26,8 +26,8 @@ class MaterialRemoval {
     record PendingFile(String materialId,String pendingPath) {}
     record Options(boolean archive, boolean purge) {}
 
-    Options options(Material material) {
-        if (material.archivedAt() != null) return new Options(false,false);
+    Options options(Material material, boolean parsing) {
+        if (material.archivedAt() != null || parsing) return new Options(false,false);
         return new Options(!syncing(material.id()), !hasRetainedHistory(material.id()) && !externallyReferenced(material));
     }
 
@@ -62,6 +62,7 @@ class MaterialRemoval {
             var material = store.material(id);
             if (material.archivedAt() != null) return;
             if (material.revision() != revision) throw conflict("原文已变更，请刷新后核对");
+            if (store.parseInProgress(id)) throw conflict("原文正在解析，完成后可移除");
             if (syncing(id)) throw conflict("关联稿件正在同步，请核对同步回执后再移除");
             changed(store.db().sql("""
                     UPDATE mc_material SET archived_at=:now, archived_by=:actor, archive_reason=:note, revision=revision+1
@@ -81,6 +82,7 @@ class MaterialRemoval {
             }
             var material=store.requireActive(store.material(id));
             if (material.revision()!=revision) throw conflict("原文已变更，请刷新后核对");
+            if (store.parseInProgress(id)) throw conflict("原文正在解析，完成后可移除");
             var db=store.db();
             List<String> drafts=db.sql("SELECT id FROM mc_knowledge WHERE material_id=:id ORDER BY id FOR UPDATE")
                     .param("id",id).query(String.class).list();
