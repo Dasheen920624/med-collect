@@ -295,6 +295,9 @@ class KnowledgeTemplates {
         if (!summaryKey.equals(schema.summaryKey())) {
             ensureSection((ArrayNode) layout.path("catalog"), schema.fields(), summaryKey, "摘要");
         }
+        if (material.pdf()) {
+            ensureSection((ArrayNode) layout.path("catalog"), schema.fields(), "references", "参考文献与原件");
+        }
         var content = layout.putObject("content");
         String pdfSummaryKey = material.pdf() ? summaryKey : null;
         for (Field field : fields(layout)) {

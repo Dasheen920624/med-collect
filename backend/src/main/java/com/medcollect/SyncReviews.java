@@ -411,18 +411,30 @@ class SyncReviews {
     }
 
     void recordVersion(String knowledgeId, String remoteId, Approved approval, JsonNode actual) {
+        var plan = approval.plan();
+        recordVersion(knowledgeId,remoteId,approval.id(),plan.operation(),plan.before(),actual,plan.differences(),
+                approval.reviewer(),approval.approvedAt());
+    }
+
+    void recordPdfLinkVersion(Knowledge draft, JsonNode before, JsonNode actual, String oldPath, String path, String actor) {
+        recordVersion(draft.id(),draft.remoteId(),id(),UPDATE,before,actual,
+                List.of(new BusinessKnowledge.Difference("PDF 原件链接",oldPath,path + "（新标签页）")),actor,store.now());
+    }
+
+    private void recordVersion(String knowledgeId, String remoteId, String versionId, BusinessKnowledge.Operation operation,
+                               JsonNode before, JsonNode actual, List<BusinessKnowledge.Difference> differences, String actor,
+                               long approvedAt) {
         int sequence = store.db().sql("SELECT COALESCE(MAX(version_no), 0) + 1 FROM mc_sync_version WHERE remote_id = :remote")
                 .param("remote", remoteId).query(Integer.class).single();
-        var plan = approval.plan();
         store.db().sql("""
                 INSERT INTO mc_sync_version (id, knowledge_id, remote_id, version_no, operation,
                     before_json, after_json, changes_json, reviewer, approved_at, synced_at)
                 VALUES (:id, :knowledge, :remote, :version, :operation, :before, :after, :changes, :reviewer, :approved, :now)
-                """).param("id", approval.id()).param("knowledge", knowledgeId).param("remote", remoteId)
-                .param("version", sequence).param("operation", plan.operation().name())
-                .param("before", plan.before() == null ? null : write(plan.before()), Types.CLOB)
-                .param("after", write(actual), Types.CLOB).param("changes", write(plan.differences()), Types.CLOB)
-                .param("reviewer", approval.reviewer()).param("approved", approval.approvedAt()).param("now", store.now()).update();
+                """).param("id", versionId).param("knowledge", knowledgeId).param("remote", remoteId)
+                .param("version", sequence).param("operation", operation.name())
+                .param("before", before == null ? null : write(before), Types.CLOB)
+                .param("after", write(actual), Types.CLOB).param("changes", write(differences), Types.CLOB)
+                .param("reviewer", actor).param("approved", approvedAt).param("now", store.now()).update();
     }
 
     boolean claimWriter(String token, long duration) {

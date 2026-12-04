@@ -1032,6 +1032,57 @@ class BusinessKnowledge {
         return document.toString();
     }
 
+    boolean nativePdfPreview(ObjectNode snapshot, String path, String name) {
+        var document = layout(snapshot);
+        return document != null && document.path("catalog").findValuesAsText("id").contains(REFERENCES)
+                && Jsoup.parseBodyFragment(valueText(document.path("content").path(REFERENCES)))
+                .select("a[href]").stream().anyMatch(link -> pdfPreviewHref(path).equals(link.attr("href"))
+                        && "_blank".equals(link.attr("target")) && name.equals(link.text()));
+    }
+
+    boolean attachmentReferencesOnly(ObjectNode snapshot, boolean requireStoredNames) {
+        var document = layout(snapshot);
+        if (document == null) return false;
+        var references = document.path("content").path(REFERENCES);
+        if (!references.isTextual()) return false;
+        var remaining = new LinkedHashMap<String, String>();
+        for (var file : snapshot.path("attachments")) {
+            String path = file.path("path").asText();
+            if (path.isBlank() || remaining.put(pdfPreviewHref(path),CdssClient.pdfFileName(path)) != null) return false;
+        }
+        var body = Jsoup.parseBodyFragment(references.asText()).body();
+        if (!body.ownText().isBlank() || remaining.isEmpty()) return false;
+        for (var child : body.children()) {
+            if (!"p".equals(child.normalName()) || child.attributesSize()!=0 || child.childrenSize()!=1
+                    || !child.ownText().isBlank()) return false;
+            var link = child.child(0);
+            String name = remaining.remove(link.attr("href"));
+            if (!"a".equals(link.normalName()) || link.childrenSize()!=0 || name==null
+                    || (requireStoredNames && !name.equals(link.text()))) return false;
+        }
+        return remaining.isEmpty();
+    }
+
+    private static String pdfPreviewHref(String path) {
+        return "/api/upload/view/" + path + "?preview=1";
+    }
+
+    boolean sameOutsidePdfLinks(ObjectNode before, ObjectNode after) {
+        var previous = layout(before);
+        var current = layout(after);
+        if (previous == null || current == null) return false;
+        previous = previous.deepCopy();
+        current = current.deepCopy();
+        previous.withObjectProperty("content").remove(REFERENCES);
+        current.withObjectProperty("content").remove(REFERENCES);
+        var priorState = before.deepCopy();
+        var currentState = after.deepCopy();
+        var mutable = List.of("content", "attachments", "modifyTime");
+        priorState.remove(mutable);
+        currentState.remove(mutable);
+        return priorState.equals(currentState) && previous.equals(current);
+    }
+
     Map<String, String> attachmentReferenceForm(ObjectNode current, KnowledgeTemplates.Category category, String content) {
         var form = new LinkedHashMap<String, String>();
         form.put("name", current.path("name").asText());

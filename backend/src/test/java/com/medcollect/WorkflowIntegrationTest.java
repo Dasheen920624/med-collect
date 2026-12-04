@@ -75,6 +75,7 @@ class WorkflowIntegrationTest {
     private static final AtomicReference<String> INTERRUPT_UPDATE = new AtomicReference<>();
     private static final Map<String, List<String>> BUSINESS_AFFIXES = new ConcurrentHashMap<>();
     private static final Map<String, String> BUSINESS_AFFIX_IDS = new ConcurrentHashMap<>();
+    private static final Map<String, String> BUSINESS_AFFIX_NAMES = new ConcurrentHashMap<>();
     private static final String OLD_VERSION_FILE = "knowledgeAffix/MedCollect/synthetic.pdf";
     private static volatile boolean referenceFailure;
     private static final String LIBRARY_ARTICLE = "fixture-literature-paper";
@@ -190,7 +191,7 @@ class WorkflowIntegrationTest {
         row.put("isStart", "0");
         row.put("releaseStatus", "0");
         row.put("lockStatus", "0");
-        row.put("content", row.get("content").replace("评估指南.pdf", "CMA-83.pdf"));
+        row.put("content", row.get("content").replace(">评估指南.pdf<", ">CMA-83.pdf<"));
 
         int revision = synced.path("revision").asInt();
         var revisionInput = Map.of("revision", revision, "knowledgeClass", "170506");
@@ -291,6 +292,35 @@ class WorkflowIntegrationTest {
         var live = adminPost(revised+"/business-publication",Map.of("revision",currentRevision(revised),"action","PUBLISH","note","内容已核对"));
         assertThat(live.path("publication").asInt()).isEqualTo(1);
         assertThat(getBody(revised+"/sync-receipt").path("versionNo").asInt()).isEqualTo(2);
+
+        String namedPath = BUSINESS_AFFIXES.get(remote).getFirst();
+        String legacyPath = "knowledgeAffix/MedCollect/legacy-guide-name.pdf";
+        String attachmentId = BUSINESS_AFFIX_IDS.get(namedPath);
+        REMOTE_FILES.put(legacyPath,REMOTE_FILES.get(namedPath));
+        BUSINESS_AFFIX_IDS.put(legacyPath,attachmentId);
+        BUSINESS_AFFIX_NAMES.put(legacyPath,CdssClient.pdfFileName(namedPath));
+        BUSINESS_AFFIXES.put(remote,List.of(legacyPath));
+        var legacyContent = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(businessRow.get("content"));
+        legacyContent.withObjectProperty("content").put("references", "<p><a href=\"/api/upload/view/"+legacyPath+
+                "?preview=1\">"+CdssClient.pdfFileName(namedPath)+"</a></p>");
+        businessRow.put("content",legacyContent.toString());
+        var legacyVersion = (com.fasterxml.jackson.databind.node.ObjectNode) getBody(revised+"/sync-versions/"+
+                review.path("id").asText()).path("after");
+        legacyVersion.put("content",legacyContent.toString());
+        ((com.fasterxml.jackson.databind.node.ObjectNode) legacyVersion.path("attachments").path(0)).put("path",legacyPath);
+        store.db().sql("UPDATE mc_sync_version SET after_json=:body WHERE id=:id")
+                .param("body",legacyVersion.toString(),java.sql.Types.CLOB).param("id",review.path("id").asText()).update();
+
+        var repaired = adminPost(revised+"/pdf-preview-link",Map.of("revision",currentRevision(revised)));
+        assertThat(repaired.path("versionNo").asInt()).isEqualTo(3);
+        assertThat(repaired.path("enabled").asText()).isEqualTo("1");
+        assertThat(repaired.path("publication").asText()).isEqualTo("1");
+        assertThat(BUSINESS_AFFIXES.get(remote)).containsExactly(namedPath);
+        assertThat(BUSINESS_AFFIX_IDS.get(namedPath)).isEqualTo(attachmentId);
+        assertThat(businessRow.get("content")).contains("target=\\\"_blank\\\"");
+        assertThat(getBody(revised+"/sync-receipt").path("fieldsMatch").asBoolean()).isTrue();
+        assertThat(adminPost(revised+"/pdf-preview-link",Map.of("revision",currentRevision(revised)))
+                .path("versionNo").asInt()).isEqualTo(3);
 
         String comparison = "protected-guide-for-duplicate-review";
         var protectedRow = new ConcurrentHashMap<>(businessRow);
@@ -522,12 +552,13 @@ class WorkflowIntegrationTest {
         assertThat(synced.path("remoteId").asText()).isEqualTo(TARGET_ID);
         assertThat(CREATES.get()).isEqualTo(1);
         assertThat(FILE_WRITES.get(uploadPath).get()).isOne();
-        assertThat(uploadPath).endsWith(Support.sha(pdf) + ".pdf");
+        assertThat(uploadPath).contains("/" + knowledge + "-" + Support.sha(pdf) + "/").endsWith(".pdf");
         assertThat(BINDS.get()).isEqualTo(1);
         assertThat(REMOTE_FILES.get(uploadPath)).isEqualTo(pdf);
         assertThat(getBody(endpoint + "/sync-receipt").path("pdfMatches").asBoolean()).isTrue();
         assertThat(SAVED_FORM.get()).containsEntry("type", "31").containsEntry("knowledgeClass", "17");
         JsonNode syncedContent = json.readTree(SAVED_FORM.get().get("content"));
+        assertThat(syncedContent.path("content").path("references").asText()).contains("target=\"_blank\"");
         assertThat(syncedContent.path("content").path("abstract").asText()).contains("Synthetic reviewed abstract");
         assertThat(syncedContent.path("content").fieldNames()).toIterable()
                 .containsExactlyInAnyOrder("abstract", "laiyuan", "references");
@@ -752,7 +783,8 @@ class WorkflowIntegrationTest {
         var synced = await(endpoint, "knowledge", "SYNCED");
         assertThat(synced.path("remoteId").asText()).isEqualTo(target);
         String versionFile = store.knowledge(draft.path("id").asText()).attachmentUrl();
-        assertThat(versionFile).endsWith(Support.sha(originalBytes) + ".pdf");
+        assertThat(versionFile).contains("/" + draft.path("id").asText() + "-" + Support.sha(originalBytes) + "/")
+                .endsWith("/PDF version target.pdf");
         assertThat(BUSINESS_AFFIXES.get(target)).containsExactly(OLD_VERSION_FILE, versionFile);
         assertThat(REMOTE_FILES.get(OLD_VERSION_FILE)).isEqualTo(previousBytes);
         assertThat(original.get("content")).contains("Keep existing reference citation", versionFile,
@@ -1920,6 +1952,12 @@ class WorkflowIntegrationTest {
                         }
                         case "/api/knowledge/save" -> {
                             var fields = form(request);
+                            var layout = (com.fasterxml.jackson.databind.node.ObjectNode) WIRE.readTree(fields.get("content"));
+                            if (layout.path("content").path("references").isTextual()) {
+                                layout.withObjectProperty("content").put("references",
+                                        layout.path("content").path("references").asText().replace(" target=\"_blank\"", ""));
+                                fields.put("content",layout.toString());
+                            }
                             String id = fields.get("id");
                             if (id != null) {
                                 var target = TARGET_ID.equals(id) ? SAVED_FORM.get() : BUSINESS_RECORDS.get(id);
@@ -2004,7 +2042,10 @@ class WorkflowIntegrationTest {
                             String multipart = new String(request,StandardCharsets.ISO_8859_1);
                             var name = java.util.regex.Pattern.compile("filename=\\\"([^\\\"]+)\\\"").matcher(multipart);
                             if (!name.find()) throw new AssertionError("Missing original filename");
-                            String storage = "knowledgeAffix/MedCollect/" + name.group(1);
+                            var folder = java.util.regex.Pattern.compile("name=\"knowledgeClassName\"\r\n\r\n([^\r\n]+)").matcher(multipart);
+                            if (!folder.find()) throw new AssertionError("Missing attachment directory");
+                            String fileName = new String(name.group(1).getBytes(StandardCharsets.ISO_8859_1),StandardCharsets.UTF_8);
+                            String storage = "knowledgeAffix/" + folder.group(1) + "/" + fileName;
                             int start = multipart.indexOf("\r\n\r\n",name.end()) + 4;
                             int end = multipart.lastIndexOf("\r\n--");
                             REMOTE_FILES.put(storage, Arrays.copyOfRange(request,start,end));
@@ -2017,28 +2058,25 @@ class WorkflowIntegrationTest {
                             var urls = TARGET_ID.equals(id) ? List.copyOf(AFFIXES.values()) : BUSINESS_AFFIXES.getOrDefault(id, List.of());
                             yield ok(urls.stream().map(url -> Map.of("knowledgeAffix",url,"id",
                                     BUSINESS_AFFIX_IDS.getOrDefault(url,url.substring(url.lastIndexOf('/')+1)),
-                                    "affixName","指南原件.pdf")).toList());
+                                    "affixName",BUSINESS_AFFIX_NAMES.getOrDefault(url,"指南原件.pdf"))).toList());
                         }
                         case "/api/knowledge/save-affix" -> {
                             var fields = form(request);
                             String id = fields.get("knowledgeId");
+                            String attachment = fields.get("knowledgeAffix");
+                            BUSINESS_AFFIX_NAMES.put(attachment,fields.get("affixName"));
                             if (BUSINESS_RECORDS.containsKey(id)) {
                                 var urls = new ArrayList<>(BUSINESS_AFFIXES.getOrDefault(id, List.of()));
                                 urls.removeIf(url -> fields.get("id").equals(BUSINESS_AFFIX_IDS.get(url)));
-                                String attachment = fields.get("knowledgeAffix");
                                 BUSINESS_AFFIX_IDS.put(attachment,fields.get("id"));
                                 urls.add(attachment);
                                 BUSINESS_AFFIXES.put(id, urls);
-                                var record = BUSINESS_RECORDS.get(id);
-                                var body = (com.fasterxml.jackson.databind.node.ObjectNode) WIRE.readTree(record.get("content"));
-                                body.withObjectProperty("content").put("references", urls.stream()
-                                        .map(url -> "<p><a href=\"/api/upload/view/" + url + "?preview=1\">PDF</a></p>")
-                                        .collect(Collectors.joining()));
-                                record.put("content", body.toString());
+                                mockNativeAttachmentLinks(BUSINESS_RECORDS.get(id),urls);
                                 yield ok(fields);
                             }
                             BINDS.incrementAndGet();
-                            AFFIXES.put(fields.get("id"), fields.get("knowledgeAffix"));
+                            AFFIXES.put(fields.get("id"),attachment);
+                            mockNativeAttachmentLinks(SAVED_FORM.get(),List.copyOf(AFFIXES.values()));
                             code = 502;
                             yield Map.of("message", "Response interrupted after binding");
                         }
@@ -2061,6 +2099,15 @@ class WorkflowIntegrationTest {
     }
 
     private static Map<String, Object> ok(Object data) { return Map.of("code", 0, "success", true, "data", data); }
+
+    private static void mockNativeAttachmentLinks(Map<String,String> record, List<String> paths)
+            throws com.fasterxml.jackson.core.JsonProcessingException {
+        var layout = (com.fasterxml.jackson.databind.node.ObjectNode) WIRE.readTree(record.get("content"));
+        layout.withObjectProperty("content").put("references",paths.stream()
+                .map(path -> "<p><a target=\"_blank\" href=\"/api/upload/view/"+path+"?preview=1\">"+
+                        CdssClient.pdfFileName(path)+"</a></p>").collect(Collectors.joining()));
+        record.put("content",layout.toString());
+    }
 
     private static Map<String, String> saved() {
         var result = new LinkedHashMap<>(SAVED_FORM.get());

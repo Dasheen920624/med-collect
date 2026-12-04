@@ -155,23 +155,37 @@ class CdssClient {
         throw new RemoteFailure("同名候选过多，请在 4.23 核对同步标识");
     }
 
-    String uploadPdf(String draftId, byte[] bytes) {
+    String uploadPdf(String draftId, String displayName, byte[] bytes) {
         String boundary = "medcollect-" + id();
-        var body = new ByteArrayOutputStream(bytes.length + 600);
-        String asciiName = "mc-" + java.util.UUID.fromString(draftId) + "-" + sha(bytes) + ".pdf";
+        var body = new ByteArrayOutputStream(bytes.length + 1000);
+        String expected = namedPdfPath(draftId, displayName, sha(bytes));
+        String directory = expected.substring("knowledgeAffix/".length(), expected.lastIndexOf('/'));
+        String fileName = pdfFileName(expected);
         body.writeBytes(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"knowledgeClassName\""
-                + "\r\n\r\nMedCollect\r\n--" + boundary
-                + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + asciiName
+                + "\r\n\r\n" + directory + "\r\n--" + boundary
+                + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + fileName
                 + "\"\r\nContent-Type: application/pdf\r\n\r\n").getBytes(StandardCharsets.UTF_8));
         body.writeBytes(bytes);
         body.writeBytes(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
         JsonNode result = data(send("/upload?category=knowledge-affix", "multipart/form-data; boundary=" + boundary,
                 body.toByteArray(), token()));
-        String url = result.path("url").asText();
-        if (url.length() > 1000 || !url.matches("/?[A-Za-z0-9_./%+-]+") || url.contains("..")) {
-            throw new RemoteFailure("4.23 未返回可绑定的附件路径");
-        }
-        return url;
+        if (!expected.equals(result.path("url").asText().replaceFirst("^/", "")))
+            throw new RemoteFailure("4.23 未保留已校验的 PDF 目录和显示名称");
+        return expected;
+    }
+
+    static String namedPdfPath(String draftId, String displayName, String checksum) {
+        String name = trim(displayName).replaceFirst("(?i)\\.pdf$", "")
+                .replaceAll("[\\\\/:*?\"<>|&#%'\\p{C}]", " ").replaceAll("\\s+", " ")
+                .replaceFirst("^[. ]+", "").strip();
+        int[] prefix = name.codePoints().limit(60).toArray(); // Fits a 255-byte filesystem name with the extension.
+        name = new String(prefix, 0, prefix.length).replaceFirst("[. ]+$", "");
+        if (name.isBlank()) name = "文献原件";
+        return "knowledgeAffix/MedCollect/" + java.util.UUID.fromString(draftId) + "-" + checksum + "/" + name + ".pdf";
+    }
+
+    static String pdfFileName(String path) {
+        return path.substring(path.lastIndexOf('/') + 1);
     }
 
     boolean hasAttachment(String knowledgeId, String url) {

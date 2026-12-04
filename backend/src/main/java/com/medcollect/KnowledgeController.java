@@ -25,6 +25,7 @@ class KnowledgeController {
     private final ModelService model;
     private final ParseJobs parses;
     private final BusinessPublication publication;
+    private final BusinessPdfLinks pdfLinks;
 
     record Change(@Positive int revision, @Size(max = 1000) String note) {}
     record GuideRevision(@Positive int revision, @jakarta.validation.constraints.NotBlank @Size(max = 60) String knowledgeClass) {}
@@ -52,7 +53,7 @@ class KnowledgeController {
 
     KnowledgeController(KnowledgeWorkflow workflow, KnowledgeTemplates templates,
                         Store store, SyncService sync, SyncReviews reviews, ModelService model, ParseJobs parses,
-                        BusinessPublication publication) {
+                        BusinessPublication publication, BusinessPdfLinks pdfLinks) {
         this.workflow = workflow;
         this.templates = templates;
         this.store = store;
@@ -61,6 +62,7 @@ class KnowledgeController {
         this.model = model;
         this.parses = parses;
         this.publication = publication;
+        this.pdfLinks = pdfLinks;
     }
 
     @GetMapping("/categories")
@@ -189,6 +191,11 @@ class KnowledgeController {
     @PostMapping("/knowledge/{id}/business-publication")
     BusinessPublication.State publication(@PathVariable String id, @Valid @RequestBody PublicationChange input, Principal actor) {
         return publication.change(id,input.revision(),input.action(),input.referenceId(),input.note(),actor.getName());
+    }
+
+    @PostMapping("/knowledge/{id}/pdf-preview-link")
+    BusinessPdfLinks.Result repairPdfPreview(@PathVariable String id, @Valid @RequestBody Change input, Principal actor) {
+        return pdfLinks.repair(id,input.revision(),actor.getName());
     }
 
     @PostMapping("/knowledge/{id}/reparse")

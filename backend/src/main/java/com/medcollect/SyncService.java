@@ -271,10 +271,12 @@ class SyncService {
     private void syncPdf(Knowledge knowledge, Material material, String remoteId, String token, String actor, String replacementId) {
         origins.requireOwned(remoteId);
         if ("ATTACHED".equals(knowledge.syncPhase())) return;
+        String displayName = store.displayFileName(material);
+        String namedPath = CdssClient.namedPdfPath(knowledge.id(),displayName,material.sha256());
         String attachment = knowledge.attachmentUrl();
         if (attachment == null) {
             byte[] original = store.bytes(material);
-            attachment = cdss.uploadPdf(knowledge.id(),original);
+            attachment = cdss.uploadPdf(knowledge.id(),displayName,original);
             checkpoint(knowledge.id(), token, actor, "UPLOADED", remoteId, attachment);
         }
         if (!material.sha256().equals(cdss.pdfChecksum(attachment))) {
@@ -288,7 +290,8 @@ class SyncService {
                     throw new CdssClient.RemoteFailure("4.23 已审核的待更换附件发生变化");
                 attachmentId = replacementId;
             }
-            cdss.bindAttachment(remoteId, attachment, store.displayFileName(material), attachmentId);
+            cdss.bindAttachment(remoteId, attachment,
+                    namedPath.equals(attachment) ? CdssClient.pdfFileName(attachment) : displayName, attachmentId);
         }
         if (!cdss.hasAttachment(remoteId, attachment)) {
             throw new CdssClient.RemoteFailure("4.23 已响应附件绑定，复查时尚未找到附件");
@@ -303,14 +306,35 @@ class SyncService {
         String originalPath = draft.attachmentUrl();
         if (originalPath == null && material.pdf()) originalPath = business.matchingOriginalPath(current, material);
         String displayName = store.displayFileName(material);
-        String content = business.readableAttachmentContent(current, originalPath, displayName);
-        if (content == null) return current;
-        cdss.update(remoteId, business.attachmentReferenceForm(current, category, content));
-        ObjectNode saved = business.snapshot(remoteId, category);
-        if (business.readableAttachmentContent(saved, originalPath, displayName) != null) {
-            throw new CdssClient.RemoteFailure("4.23 未保留中文 PDF 显示名称和原件链接");
+        if (originalPath != null && CdssClient.pdfFileName(originalPath)
+                .equals(CdssClient.pdfFileName(CdssClient.namedPdfPath(id,displayName,material.sha256())))) {
+            displayName = CdssClient.pdfFileName(originalPath);
         }
-        return saved;
+        String content = business.readableAttachmentContent(current, originalPath, displayName);
+        if (content != null) {
+            cdss.update(remoteId, business.attachmentReferenceForm(current, category, content));
+            current = business.snapshot(remoteId, category);
+            if (business.readableAttachmentContent(current, originalPath, displayName) != null) {
+                throw new CdssClient.RemoteFailure("4.23 未保留中文 PDF 显示名称和原件链接");
+            }
+        }
+        for (var file : current.path("attachments")) {
+            String path = file.path("path").asText();
+            String attachmentId = file.path("id").asText();
+            if (!path.startsWith("knowledgeAffix/MedCollect/") || attachmentId.isBlank()
+                    || !path.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf")
+                    || business.nativePdfPreview(current,path,CdssClient.pdfFileName(path))) continue;
+            if (!business.attachmentReferencesOnly(current,true)) break;
+            // Native attachment binding regenerates the new-tab links after a body save.
+            cdss.bindAttachment(remoteId,path,file.path("name").asText(),attachmentId);
+            ObjectNode saved = business.snapshot(remoteId,category);
+            if (!business.sameOutsidePdfLinks(current,saved) || !current.path("attachments").equals(saved.path("attachments"))
+                    || !business.nativePdfPreview(saved,path,CdssClient.pdfFileName(path))) {
+                throw new CdssClient.RemoteFailure("4.23 未回读到可在新标签页打开的 PDF 原件");
+            }
+            return saved;
+        }
+        return current;
     }
 
     BusinessKnowledge.Readback receipt(String id) {
