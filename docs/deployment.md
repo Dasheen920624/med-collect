@@ -13,7 +13,7 @@
 | `POST /api/knowledge/{id}/business-publication`，`PUBLISH` | 对已同步复核稿再次比较类别、摘要、出处、字典和唯一业务附件，通过后发布启用。办结回读有效、发布和启用状态。 |
 | `POST /api/knowledge/{id}/business-publication`，`REMOVE_DUPLICATE` | 提交已停用的采集首建记录及其原业务对照 ID。仅在两条记录各有一份 PDF 且原件指纹完全相同时删除采集新增项，按业务 ID、知识类型和 `validFlag=-1` 回读。 |
 
-批次检查点、原业务只读基线和最终回读存放于 `/zoesoft/med-collect/operations/oral-remediation-20261204/`。恢复时先按原业务 ID 核对状态和采集版本号，再续办尚未完成的步骤。已同步的修订稿先回读，已删除的业务记录先查询删除状态。首次切换及删除回读修正的发行文件保留在该目录。
+批次检查点、原业务只读基线和最终回读存放于 `/zoesoft/med-collect/operations/oral-remediation-20261204/`。恢复时先按原业务 ID 核对状态和采集版本号，再续办尚未完成的步骤。已同步的修订稿先回读，已删除的业务记录先查询删除状态。首次切换及删除回读修正的发行文件保留在该目录。[95 条指南逐条回读](oral-remediation-20261204.md)
 
 ## 2026-12-02 固定分页与审核队列
 
