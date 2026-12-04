@@ -235,6 +235,10 @@ class SyncService {
             checkpoint(id, token, actor, "UPDATED", remoteId, null);
         }
         current = business.snapshot(remoteId, schema.category());
+        if (plan.metadataCorrection() && plan.before().path("attachments").valueStream().anyMatch(file -> {
+            String path = file.path("path").asText();
+            return business.nativePdfPreview(plan.before(),path,CdssClient.pdfFileName(path));
+        })) current = refreshNativePdfPreviews(remoteId,schema.category(),current);
         if (!business.matchesUpdate(plan, current, plan.uploadPdf())) {
             throw new CdssClient.RemoteFailure("4.23 当前内容与已审核版本不一致，请核对业务详情");
         }
@@ -318,13 +322,17 @@ class SyncService {
                 throw new CdssClient.RemoteFailure("4.23 未保留中文 PDF 显示名称和原件链接");
             }
         }
+        return refreshNativePdfPreviews(remoteId,category,current);
+    }
+
+    private ObjectNode refreshNativePdfPreviews(String remoteId, KnowledgeTemplates.Category category, ObjectNode current) {
+        if (!business.attachmentReferencesOnly(current,true)) return current;
         for (var file : current.path("attachments")) {
             String path = file.path("path").asText();
             String attachmentId = file.path("id").asText();
             if (!path.startsWith("knowledgeAffix/MedCollect/") || attachmentId.isBlank()
                     || !path.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf")
                     || business.nativePdfPreview(current,path,CdssClient.pdfFileName(path))) continue;
-            if (!business.attachmentReferencesOnly(current,true)) break;
             // Native attachment binding regenerates the new-tab links after a body save.
             cdss.bindAttachment(remoteId,path,file.path("name").asText(),attachmentId);
             ObjectNode saved = business.snapshot(remoteId,category);

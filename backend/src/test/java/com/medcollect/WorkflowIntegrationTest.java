@@ -294,6 +294,8 @@ class WorkflowIntegrationTest {
         assertThat(getBody(revised+"/sync-receipt").path("versionNo").asInt()).isEqualTo(2);
 
         String namedPath = BUSINESS_AFFIXES.get(remote).getFirst();
+        assertThat(CdssClient.namedPdfPath(corrected.path("id").asText(),"氯化锶[89Sr]+指南.pdf",Support.sha(pdf("fixture"))))
+                .endsWith("/氯化锶［89Sr］＋指南.pdf");
         String legacyPath = "knowledgeAffix/MedCollect/legacy-guide-name.pdf";
         String attachmentId = BUSINESS_AFFIX_IDS.get(namedPath);
         REMOTE_FILES.put(legacyPath,REMOTE_FILES.get(namedPath));

@@ -176,6 +176,7 @@ class CdssClient {
 
     static String namedPdfPath(String draftId, String displayName, String checksum) {
         String name = trim(displayName).replaceFirst("(?i)\\.pdf$", "")
+                .replace('[','［').replace(']','］').replace('+','＋').replace(';','；')
                 .replaceAll("[\\\\/:*?\"<>|&#%'\\p{C}]", " ").replaceAll("\\s+", " ")
                 .replaceFirst("^[. ]+", "").strip();
         int[] prefix = name.codePoints().limit(60).toArray(); // Fits a 255-byte filesystem name with the extension.
