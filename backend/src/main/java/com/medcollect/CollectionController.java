@@ -218,6 +218,11 @@ class CollectionController {
         return materials.decide(id, input, actor.getName());
     }
 
+    @PutMapping("/materials/{id}/provenance")
+    MaterialDetail provenance(@PathVariable String id, @Valid @RequestBody MaterialService.Provenance input, Principal actor) {
+        return materials.verifyProvenance(id,input,actor.getName());
+    }
+
     record Remove(@jakarta.validation.constraints.Positive int revision,
                   @jakarta.validation.constraints.NotBlank @Size(max=400) String reason) {}
 

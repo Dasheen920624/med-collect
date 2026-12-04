@@ -24,12 +24,16 @@ class KnowledgeController {
     private final SyncReviews reviews;
     private final ModelService model;
     private final ParseJobs parses;
+    private final BusinessPublication publication;
 
     record Change(@Positive int revision, @Size(max = 1000) String note) {}
     record GuideRevision(@Positive int revision, @jakarta.validation.constraints.NotBlank @Size(max = 60) String knowledgeClass) {}
     record Decline(@Positive int revision, @Size(max = 36) String reviewId, @Size(max = 1000) String note) {}
     record ReviewInput(@Positive int revision, @Size(max = 80) String targetId, boolean manual) {}
     record RemoveDraft(@Positive int revision, @jakarta.validation.constraints.NotBlank @Size(max = 400) String reason) {}
+    record GuideQualityRevision(@Positive int revision, @Size(max = 36) String replacementMaterialId) {}
+    record PublicationChange(@Positive int revision, @jakarta.validation.constraints.NotNull BusinessPublication.Action action,
+                             @Size(max = 80) String referenceId, @Size(max = 400) String note) {}
 
     @GetMapping("/knowledge/{id}/business-records/{remoteId}")
     BusinessKnowledge.Reference businessRecord(@PathVariable String id, @PathVariable String remoteId) {
@@ -47,7 +51,8 @@ class KnowledgeController {
     }
 
     KnowledgeController(KnowledgeWorkflow workflow, KnowledgeTemplates templates,
-                        Store store, SyncService sync, SyncReviews reviews, ModelService model, ParseJobs parses) {
+                        Store store, SyncService sync, SyncReviews reviews, ModelService model, ParseJobs parses,
+                        BusinessPublication publication) {
         this.workflow = workflow;
         this.templates = templates;
         this.store = store;
@@ -55,6 +60,7 @@ class KnowledgeController {
         this.reviews = reviews;
         this.model = model;
         this.parses = parses;
+        this.publication = publication;
     }
 
     @GetMapping("/categories")
@@ -172,6 +178,17 @@ class KnowledgeController {
     @PostMapping("/knowledge/{id}/metadata-revision")
     KnowledgeWorkflow.Detail metadataRevision(@PathVariable String id, @Valid @RequestBody Change input, Principal actor) {
         return reviews.reviseMetadata(id, input.revision(), actor.getName());
+    }
+
+    @PostMapping("/knowledge/{id}/guide-quality-revision")
+    KnowledgeWorkflow.Detail guideQualityRevision(@PathVariable String id, @Valid @RequestBody GuideQualityRevision input,
+                                                   Principal actor) {
+        return reviews.reviseGuideQuality(id, input.revision(), input.replacementMaterialId(), actor.getName());
+    }
+
+    @PostMapping("/knowledge/{id}/business-publication")
+    BusinessPublication.State publication(@PathVariable String id, @Valid @RequestBody PublicationChange input, Principal actor) {
+        return publication.change(id,input.revision(),input.action(),input.referenceId(),input.note(),actor.getName());
     }
 
     @PostMapping("/knowledge/{id}/reparse")

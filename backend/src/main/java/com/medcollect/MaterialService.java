@@ -154,6 +154,33 @@ class MaterialService {
     private record Assignment(String materialId, String classId, String kind) {}
 
     record Choice(String id, String title) {}
+
+    record Provenance(@jakarta.validation.constraints.Positive int revision,
+                      @jakarta.validation.constraints.Pattern(regexp="[a-f0-9]{64}") String sha256,
+                      @jakarta.validation.constraints.NotBlank @jakarta.validation.constraints.Size(max=1000) String sourceUrl,
+                      @jakarta.validation.constraints.NotBlank @jakarta.validation.constraints.Size(max=60) String publisher) {}
+
+    @Transactional
+    MaterialDetail verifyProvenance(String id, Provenance input, String actor) {
+        Material original = store.lockActiveMaterial(id);
+        String url = requireText(input.sourceUrl(),"请填写发布方原件网址");
+        var address = httpUri(url);
+        String publisher = requireText(input.publisher(),"请填写发布机构");
+        if (!"https".equalsIgnoreCase(address.getScheme()) || !KnowledgeText.authority(publisher))
+            throw bad("请登记已核验的权威发布机构和 HTTPS 原件地址");
+        if (!original.pdf() || original.status()!=MaterialStatus.APPROVED || !original.sha256().equals(input.sha256()))
+            throw conflict("仅可核对已通过原件审核且文件指纹一致的 PDF");
+        if (!trim(original.sourceUrl()).isBlank() && !url.equals(original.sourceUrl()))
+            throw conflict("原文已有不同的发布地址，请先核对来源");
+        if (!url.equals(original.sourceUrl()) || !publisher.equals(original.publisher())) {
+            changed(store.db().sql("UPDATE mc_material SET source_url=:url, publisher=:publisher, revision=revision+1 WHERE id=:id AND revision=:rev")
+                    .param("url",url).param("publisher",publisher).param("id",id).param("rev",input.revision()).update());
+            store.event("MATERIAL",id,"PROVENANCE_VERIFIED",actor,publisher+" · SHA-256 "+original.sha256());
+        }
+        var updated = store.material(id);
+        return new MaterialDetail(updated,store.extractedText(updated),store.displayFileName(updated));
+    }
+
     Page<Choice> choices(String query, String subjectId, int page, int size) {
         var params = new HashMap<String,Object>();
         String from = "FROM mc_material m WHERE m.archived_at IS NULL AND EXISTS (SELECT 1 FROM mc_knowledge k WHERE k.material_id=m.id)";

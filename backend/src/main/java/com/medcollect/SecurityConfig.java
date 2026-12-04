@@ -42,9 +42,10 @@ class SecurityConfig {
                                 "/api/business-catalog/refresh", "/api/business-literature/*/collect", "/api/plans/**",
                                 "/api/materials/upload", "/api/materials/*/archive", "/api/runs/*/capture",
                                 "/api/knowledge/*/guide-revision", "/api/knowledge/*/content-revision",
-                                "/api/knowledge/*/metadata-revision").hasRole("ADMIN")
+                                "/api/knowledge/*/metadata-revision", "/api/knowledge/*/guide-quality-revision",
+                                "/api/knowledge/*/business-publication").hasRole("ADMIN")
                         .requestMatchers(HttpMethod.PUT, "/api/sources/**", "/api/tasks/**",
-                                "/api/classifications/**", "/api/template-profiles/**").hasRole("ADMIN")
+                                "/api/classifications/**", "/api/template-profiles/**", "/api/materials/*/provenance").hasRole("ADMIN")
                         .anyRequest().authenticated())
                 .csrf(csrf -> csrf.csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse())
                         .csrfTokenRequestHandler(new CsrfTokenRequestAttributeHandler()))

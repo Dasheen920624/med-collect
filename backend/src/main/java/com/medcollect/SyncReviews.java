@@ -24,6 +24,7 @@ class SyncReviews {
     private static final String GUIDE_REVISION = "GUIDE_REVISION_CREATED";
     private static final String CONTENT_REVISION = "CONTENT_REVISION_CREATED";
     private static final String METADATA_REVISION = "METADATA_REVISION_CREATED";
+    private static final String GUIDE_QUALITY_REVISION = "GUIDE_QUALITY_REVISION_CREATED";
 
     private record Row(String reviewId, int draftRevision, String planJson, String reviewer, Long approvedAt) {}
     record Approved(String id, String reviewer, long approvedAt, BusinessKnowledge.Plan plan) {}
@@ -97,6 +98,10 @@ class SyncReviews {
                     throw conflict("出处和备注清理须沿用原业务主键");
                 }
                 plan = business.metadataPlan(draft);
+            } else if (isGuideQualityRevision(draft)) {
+                if (manual || (!trim(targetId).isBlank() && !draft.updateTargetId().equals(targetId)))
+                    throw conflict("指南复核须沿用原业务主键");
+                plan = business.guideQualityPlan(proposed, material, store.material(latestMaterialId(draft.updateTargetId())));
             } else if (isRevision(draft, GUIDE_REVISION) || isRevision(draft, CONTENT_REVISION)) {
                 if (manual || (!trim(targetId).isBlank() && !draft.updateTargetId().equals(targetId))) {
                     throw conflict("原文复核修订须沿用已绑定的业务主键");
@@ -258,7 +263,16 @@ class SyncReviews {
         return revise(originalId, revision, actor, null, METADATA_REVISION);
     }
 
+    @Transactional
+    KnowledgeWorkflow.Detail reviseGuideQuality(String originalId, int revision, String replacement, String actor) {
+        return revise(originalId, revision, actor, null, GUIDE_QUALITY_REVISION, replacement);
+    }
+
     private KnowledgeWorkflow.Detail revise(String originalId, int revision, String actor, String guideClass, String action) {
+        return revise(originalId,revision,actor,guideClass,action,null);
+    }
+
+    private KnowledgeWorkflow.Detail revise(String originalId, int revision, String actor, String guideClass, String action, String replacement) {
         store.lockActiveMaterial(store.knowledge(originalId).materialId());
         lockDraft(originalId);
         Knowledge original = store.knowledge(originalId);
@@ -266,22 +280,18 @@ class SyncReviews {
             throw conflict("仅当前已同步且有业务主键的知识可发起新版本");
         }
         origins.requireOwned(original.remoteId());
-        String latest = store.db().sql("""
-                SELECT k.id FROM mc_knowledge k JOIN mc_material m ON m.id=k.material_id
-                WHERE k.remote_id=:target AND k.status='SYNCED' AND m.archived_at IS NULL
-                ORDER BY k.updated_at DESC, k.id DESC FETCH FIRST 1 ROWS ONLY
-                """).param("target", original.remoteId()).query(String.class).single();
+        String latest = latestDraftId(original.remoteId());
         if (!originalId.equals(latest)) lockDraft(latest);
         var existing = store.db().sql("""
                 SELECT k.id FROM mc_knowledge k JOIN mc_material m ON m.id=k.material_id
                 WHERE k.update_target_id=:target AND k.status<>'SYNCED' AND m.archived_at IS NULL
                 ORDER BY k.created_at DESC, k.id DESC FETCH FIRST 1 ROWS ONLY
-                """).param("target", original.remoteId())
-                .query(String.class).optional();
+                """).param("target", original.remoteId()).query(String.class).optional();
         if (existing.isPresent()) {
             var detail = workflow.detail(existing.get());
             if ((!"REVISION_CREATED".equals(action) && !isRevision(store.knowledge(detail.id()), action))
-                    || (guideClass != null && !guideClass.equals(detail.knowledgeClass()))) {
+                    || (guideClass != null && !guideClass.equals(detail.knowledgeClass()))
+                    || (!trim(replacement).isBlank() && !replacement.equals(detail.materialId()))) {
                 throw conflict("该业务知识已有其他修订稿，请先处理");
             }
             return detail;
@@ -293,10 +303,26 @@ class SyncReviews {
         if (!business.targetCategory(current, previous, category))
             throw conflict("4.23 目标的类别已变更，请先核对业务知识");
         boolean metadata = METADATA_REVISION.equals(action);
+        boolean qualityGuide = GUIDE_QUALITY_REVISION.equals(action);
         if (metadata && (!BusinessKnowledge.metadataEditable(current) || !business.metadataNeedsCorrection(current))) {
             throw conflict("仅可清理停用且未发布的业务知识中的遗留出处和备注");
         }
         var material = store.material(previous.materialId());
+        if (qualityGuide) {
+            if (!material.pdf() || !"17".equals(previous.typeCode()) || current.path("validFlag").asInt()!=1
+                    || current.path("isStart").asInt(-1)!=0 || current.path("releaseStatus").asInt(-1)==1
+                    || current.path("lockStatus").asInt(-1)!=0)
+                throw conflict("请先停用并撤回发布，再修订本系统首建的 PDF 临床指南");
+            if (!trim(replacement).isBlank() && !replacement.equals(material.id())) {
+                var corrected = store.lockActiveMaterial(replacement);
+                if (!corrected.pdf() || !material.title().equals(corrected.title()) || corrected.sha256().equals(material.sha256()))
+                    throw conflict("请选择同题名且已经核对的更正 PDF");
+                material = corrected;
+            }
+            if (material.status() != MaterialStatus.APPROVED || trim(material.sourceUrl()).isBlank()
+                    || !KnowledgeText.authority(material.publisher()))
+                throw conflict("请先核对本次使用的 PDF 原件和发布出处");
+        }
         if (guideClass != null && (!material.pdf() || !"8-2".equals(previous.typeCode()) || !business.eligibleGuideOrigin(current))) {
             throw conflict("仅可将停用、未发布且无检查字典关联的采集 PDF 修订为临床指南");
         }
@@ -305,16 +331,17 @@ class SyncReviews {
         }
         var destination = guideClass == null ? workflow.schema(previous) : workflow.guideSchema(guideClass);
         var text = metadata ? new KnowledgeText.Separated(previous.summary(), workflow.fields(previous))
-                : KnowledgeText.separate(previous.summary(),workflow.fields(previous),material);
+                : KnowledgeText.separate(previous.summary(), workflow.fields(previous),material);
         String draft = id();
         String nextTitle = approved(latest).map(a -> a.plan().form().get("name")).orElse(previous.title());
-        var fields = guideClass == null ? text.fields() : Map.of(KnowledgeText.SOURCE, trim(text.fields().get(KnowledgeText.SOURCE)));
+        var fields = qualityGuide ? Map.<String,String>of() : guideClass == null ? text.fields()
+                : Map.of(KnowledgeText.SOURCE, trim(text.fields().get(KnowledgeText.SOURCE)));
         changed(store.db().sql("""
                 INSERT INTO mc_knowledge (id, material_id, title, type_code, knowledge_class, summary, template_json,
                     fields_json, relations_json, status, revision, model_name, created_at, updated_at, update_target_id, parse_target_key)
-                SELECT :draft, material_id, :title, :type, :classCode, :summary, :schema, :fields,
+                SELECT :draft, :material, :title, :type, :classCode, :summary, :schema, :fields,
                     :relations, :status, 1, model_name, :now, :now, remote_id, :parseTarget FROM mc_knowledge WHERE id = :id
-                """).param("draft", draft).param("title",nextTitle).param("summary",text.summary(),Types.CLOB)
+                """).param("draft", draft).param("material",material.id()).param("title",nextTitle).param("summary",text.summary(),Types.CLOB)
                 .param("type", guideClass == null ? previous.typeCode() : destination.category().code())
                 .param("classCode", guideClass == null ? previous.knowledgeClass() : destination.knowledgeClass(), Types.VARCHAR)
                 .param("schema", guideClass == null ? previous.templateJson() : write(destination), Types.CLOB)
@@ -323,6 +350,28 @@ class SyncReviews {
                 .param("status", metadata ? "PENDING" : "DRAFT").param("id", latest).param("now", store.now()).update());
         store.event("KNOWLEDGE", draft, action, actor, original.remoteId());
         return workflow.detail(draft);
+    }
+
+    private String latestDraftId(String target) {
+        return store.db().sql("""
+                SELECT k.id FROM mc_knowledge k JOIN mc_material m ON m.id=k.material_id
+                WHERE k.remote_id=:target AND k.status='SYNCED' AND m.archived_at IS NULL
+                  AND COALESCE(k.sync_phase,'-')<>'SKIPPED'
+                ORDER BY k.updated_at DESC, k.id DESC FETCH FIRST 1 ROWS ONLY
+                """).param("target",target).query(String.class).optional().orElseThrow(() -> conflict("没有可核对的已同步业务版本"));
+    }
+
+    private String latestMaterialId(String target) {
+        return store.knowledge(latestDraftId(target)).materialId();
+    }
+
+    boolean latestSyncedVersion(Knowledge draft) {
+        return store.db().sql("SELECT knowledge_id FROM mc_sync_version WHERE remote_id=:id ORDER BY version_no DESC FETCH FIRST 1 ROW ONLY")
+                .param("id",draft.remoteId()).query(String.class).optional().filter(draft.id()::equals).isPresent();
+    }
+
+    boolean isGuideQualityRevision(Knowledge draft) {
+        return isRevision(draft, GUIDE_QUALITY_REVISION);
     }
 
     private boolean isRevision(Knowledge draft, String action) {

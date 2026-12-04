@@ -74,6 +74,7 @@ class WorkflowIntegrationTest {
     private static final AtomicInteger UPDATES = new AtomicInteger();
     private static final AtomicReference<String> INTERRUPT_UPDATE = new AtomicReference<>();
     private static final Map<String, List<String>> BUSINESS_AFFIXES = new ConcurrentHashMap<>();
+    private static final Map<String, String> BUSINESS_AFFIX_IDS = new ConcurrentHashMap<>();
     private static final String OLD_VERSION_FILE = "knowledgeAffix/MedCollect/synthetic.pdf";
     private static volatile boolean referenceFailure;
     private static final String LIBRARY_ARTICLE = "fixture-literature-paper";
@@ -231,6 +232,94 @@ class WorkflowIntegrationTest {
         assertThat(receipt.path("pdfMatches").asBoolean()).isTrue();
         assertThat(WIRE.readTree(row.get("content")).path("content").path("references").asText())
                 .contains("评估指南.pdf").doesNotContain("CMA-83.pdf");
+    }
+
+    @Test
+    void checksAnOwnedGuideBeforeReplacingItsOnlyPdfAndPublishing() throws Exception {
+        String remote = "verified-guide-replacement";
+        String title = "collector-seed-"+remote;
+        String summary = "本指南说明示例资料的范围和使用要求。";
+        String originalId = uploadGuideFile(title,"Earlier guide PDF",summary);
+        String original = "/api/materials/"+originalId;
+        var draft = postBody(original+"/drafts",Map.of("typeCode","17","knowledgeClass","170506","useAi",false));
+        String endpoint = "/api/knowledge/"+draft.path("id").asText();
+        postBody(endpoint+"/submit",Map.of("revision",draft.path("revision").asInt()));
+        var approved = compareAndApprove(endpoint,currentRevision(endpoint),"CREATE");
+        postBody(endpoint+"/sync",Map.of("revision",approved.path("revision").asInt()));
+        await(endpoint,"knowledge","SYNCED");
+
+        var businessRow = BUSINESS_RECORDS.get(remote);
+        businessRow.put("isStart","1");
+        businessRow.put("releaseStatus","1");
+        String release = endpoint+"/business-publication";
+        int revision = currentRevision(endpoint);
+        mvc.perform(post(release).contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("revision",revision,"action","STOP","note","检查原件")))
+                .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isForbidden());
+        mvc.perform(post(endpoint+"/guide-quality-revision").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("revision",revision)))
+                .with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isConflict());
+        assertThat(adminPost(release,Map.of("revision",revision,"action","STOP","note","核对更正原件"))
+                .path("enabled").asInt()).isZero();
+        mvc.perform(post(release).contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("revision",revision,"action","PUBLISH","note","未创建修订")))
+                .with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isConflict());
+
+        String replacementId = uploadGuideFile(title,"Corrected guide PDF",summary);
+        var material = store.material(replacementId);
+        mvc.perform(put("/api/materials/"+replacementId+"/provenance").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("revision",material.revision(),"sha256",material.sha256(),
+                        "sourceUrl",material.sourceUrl(),"publisher","中华口腔医学会")))
+                .with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isOk());
+        String previousFile = BUSINESS_AFFIXES.get(remote).getFirst();
+        var corrected = adminPost(endpoint+"/guide-quality-revision",Map.of("revision",revision,"replacementMaterialId",replacementId));
+        String revised = "/api/knowledge/"+corrected.path("id").asText();
+        String citation = "中华口腔医学会《示例指南》 T/CHSA 008—2020";
+        putBody(revised,Map.of("revision",1,"title",title,"summary",summary,"fields",Map.of("laiyuan",citation),
+                "relations",Map.of("icd10Ids",List.of("fixture-icd"))));
+        postBody(revised+"/submit",Map.of("revision",currentRevision(revised)));
+        var review = postBody(revised+"/sync-review",Map.of("revision",currentRevision(revised)));
+        assertThat(review.path("operation").asText()).isEqualTo("UPDATE");
+        assertThat(review.path("differences").findValuesAsText("field")).contains("PDF 原件","ICD-10 关联");
+        approved = approve(revised,review);
+        postBody(revised+"/sync",Map.of("revision",approved.path("revision").asInt()));
+        await(revised,"knowledge","SYNCED");
+        assertThat(BUSINESS_AFFIXES.get(remote)).hasSize(1).doesNotContain(previousFile);
+        assertThat(REMOTE_FILES.get(previousFile)).isNotEmpty();
+        assertThat(businessRow.get("content")).contains("T/CHSA 008").doesNotContain("example.org");
+        assertThat(businessRow.get("isStart")).isEqualTo("0");
+        var live = adminPost(revised+"/business-publication",Map.of("revision",currentRevision(revised),"action","PUBLISH","note","内容已核对"));
+        assertThat(live.path("publication").asInt()).isEqualTo(1);
+        assertThat(getBody(revised+"/sync-receipt").path("versionNo").asInt()).isEqualTo(2);
+
+        String comparison = "protected-guide-for-duplicate-review";
+        var protectedRow = new ConcurrentHashMap<>(businessRow);
+        protectedRow.put("id",comparison);
+        BUSINESS_RECORDS.put(comparison,protectedRow);
+        BUSINESS_AFFIXES.put(comparison,List.of(previousFile));
+        int revisedRevision = currentRevision(revised);
+        adminPost(revised+"/business-publication",Map.of("revision",revisedRevision,"action","STOP","note","查重"));
+        var remove = Map.of("revision",revisedRevision,"action","REMOVE_DUPLICATE","referenceId",comparison,"note","核对重复原件");
+        mvc.perform(post(revised+"/business-publication").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(remove)).with(user("collector").roles("ADMIN")).with(csrf()))
+                .andExpect(status().isConflict());
+        assertThat(businessRow.get("validFlag")).isEqualTo("1");
+        BUSINESS_AFFIXES.put(comparison,BUSINESS_AFFIXES.get(remote));
+        var protectedBefore = Map.copyOf(protectedRow);
+        assertThat(adminPost(revised+"/business-publication",remove).path("validFlag").asInt()).isEqualTo(-1);
+        assertThat(adminPost(revised+"/business-publication",remove).path("validFlag").asInt()).isEqualTo(-1);
+        assertThat(protectedRow).isEqualTo(protectedBefore);
+    }
+
+    private String uploadGuideFile(String title, String text, String summary) throws Exception {
+        var uploaded = body(mvc.perform(multipart("/api/materials/upload")
+                .file(new MockMultipartFile("file","指南原件.pdf","application/pdf",pdf(text)))
+                .param("title",title).param("sourceUrl","https://example.org/reviewed-guide.pdf")
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String id = uploaded.path("materialId").asText();
+        fixtureAuthority(id);
+        postBody("/api/materials/"+id+"/decision",Map.of("revision",1,"approved",true,"sourceAbstract",summary));
+        return id;
     }
 
     @Test
@@ -1868,6 +1957,27 @@ class WorkflowIntegrationTest {
                             yield ok(saved());
                         }
                         case "/api/knowledge/query" -> queryBusiness(form(request));
+                        case "/api/knowledge/audit/get-knowledge-audit" -> {
+                            String id = form(request).get("knowledgeId");
+                            yield ok(Map.of("id",id,"knowledgeId",id,"releaseStatus",BUSINESS_RECORDS.get(id).get("releaseStatus")));
+                        }
+                        case "/api/knowledge/audit/cancel-release", "/api/knowledge/stop-knowledge" -> {
+                            var record = BUSINESS_RECORDS.get(form(request).get("id"));
+                            record.put("isStart","0");
+                            record.put("releaseStatus","2");
+                            yield ok(Map.of());
+                        }
+                        case "/api/knowledge/onekey-audit-start" -> {
+                            var record = BUSINESS_RECORDS.get(form(request).get("id"));
+                            record.put("isStart","1");
+                            record.put("releaseStatus","1");
+                            yield ok(Map.of());
+                        }
+                        case "/api/knowledge/delete" -> {
+                            var record = BUSINESS_RECORDS.get(form(request).get("id"));
+                            record.put("validFlag","-1");
+                            yield ok(Map.of());
+                        }
                         case "/api/knowledge/find-by-id" -> {
                             String id = form(request).get("id");
                             if (TARGET_ID.equals(id) && INTERRUPT_FIRST_CREATE_READ.getAndSet(0) > 0) {
@@ -1905,14 +2015,19 @@ class WorkflowIntegrationTest {
                             String id = form(request).get("knowledgeId");
                             if(LIBRARY_ARTICLE.equals(id)) yield ok(List.of(Map.of("id","journal-file","knowledgeAffix","knowledge-affix/journal.txt","affixName","journal.txt")));
                             var urls = TARGET_ID.equals(id) ? List.copyOf(AFFIXES.values()) : BUSINESS_AFFIXES.getOrDefault(id, List.of());
-                            yield ok(urls.stream().map(url -> Map.of("knowledgeAffix", url)).toList());
+                            yield ok(urls.stream().map(url -> Map.of("knowledgeAffix",url,"id",
+                                    BUSINESS_AFFIX_IDS.getOrDefault(url,url.substring(url.lastIndexOf('/')+1)),
+                                    "affixName","指南原件.pdf")).toList());
                         }
                         case "/api/knowledge/save-affix" -> {
                             var fields = form(request);
                             String id = fields.get("knowledgeId");
                             if (BUSINESS_RECORDS.containsKey(id)) {
                                 var urls = new ArrayList<>(BUSINESS_AFFIXES.getOrDefault(id, List.of()));
-                                urls.add(fields.get("knowledgeAffix"));
+                                urls.removeIf(url -> fields.get("id").equals(BUSINESS_AFFIX_IDS.get(url)));
+                                String attachment = fields.get("knowledgeAffix");
+                                BUSINESS_AFFIX_IDS.put(attachment,fields.get("id"));
+                                urls.add(attachment);
                                 BUSINESS_AFFIXES.put(id, urls);
                                 var record = BUSINESS_RECORDS.get(id);
                                 var body = (com.fasterxml.jackson.databind.node.ObjectNode) WIRE.readTree(record.get("content"));
@@ -1957,6 +2072,8 @@ class WorkflowIntegrationTest {
         var rows = new ArrayList<>(BUSINESS_RECORDS.values());
         if (SAVED_FORM.get() != null) rows.add(saved());
         var matching = rows.stream().filter(row -> row.get("type").equals(filters.get("type")))
+                .filter(row -> filters.get("id") == null || filters.get("id").equals(row.get("id")))
+                .filter(row -> filters.get("validFlag") == null || filters.get("validFlag").equals(row.getOrDefault("validFlag","1")))
                 .filter(row -> filters.get("knowledgeClass") == null || filters.get("knowledgeClass").equals(row.get("knowledgeClass")))
                 .filter(row -> row.get("name").toLowerCase(java.util.Locale.ROOT)
                         .contains(filters.getOrDefault("name", "").toLowerCase(java.util.Locale.ROOT))).toList();

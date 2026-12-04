@@ -25,7 +25,7 @@ import org.springframework.stereotype.Component;
 @Component
 class BusinessKnowledge {
     enum Operation { CREATE, UPDATE, SKIP, CHOOSE, REFERENCE_ONLY }
-    private enum RevisionMode { STANDARD, REPLACE_CONTENT, RECLASSIFY_GUIDE }
+    private enum RevisionMode { STANDARD, REPLACE_CONTENT, RECLASSIFY_GUIDE, REVIEW_GUIDE }
     record Difference(String field, String before, String after) {}
     record Candidate(String id, String title, String knowledgeClass, String doi, String basis, String url, boolean collectorCreated) {}
     record ReferenceFile(String name, String url) {}
@@ -43,7 +43,7 @@ class BusinessKnowledge {
     record Plan(Operation operation, String doi, Candidate target, List<Candidate> candidates,
                 List<Difference> differences, ObjectNode before, String baseline,
                 Map<String, String> form, boolean uploadPdf, List<Candidate> related, boolean similarityChecked,
-                boolean metadataCorrection) {
+                boolean metadataCorrection, String replacementAttachmentId) {
         Plan {
             related = related == null ? List.of() : List.copyOf(related);
         }
@@ -57,6 +57,13 @@ class BusinessKnowledge {
              List<Difference> differences, ObjectNode before, String baseline, Map<String,String> form, boolean uploadPdf,
              List<Candidate> related, boolean similarityChecked) {
             this(operation, doi, target, candidates, differences, before, baseline, form, uploadPdf, related, similarityChecked, false);
+        }
+
+        Plan(Operation operation, String doi, Candidate target, List<Candidate> candidates,
+             List<Difference> differences, ObjectNode before, String baseline, Map<String,String> form, boolean uploadPdf,
+             List<Candidate> related, boolean similarityChecked, boolean metadataCorrection) {
+            this(operation, doi, target, candidates, differences, before, baseline, form, uploadPdf, related,
+                    similarityChecked, metadataCorrection, null);
         }
 
         boolean guideReclassification() {
@@ -166,6 +173,27 @@ class BusinessKnowledge {
         }
         var target = candidate(before, "已关联业务主键");
         return compare(draft, material, schema, doiOf(draft, material), target, List.of(target), before, RevisionMode.REPLACE_CONTENT);
+    }
+
+    Plan guideQualityPlan(Knowledge draft, Material material, Material previous) {
+        var schema = workflow.schema(draft);
+        requireDestination(draft, schema.category());
+        String id = draft.updateTargetId();
+        origins.requireOwned(id);
+        var before = snapshot(id, schema.category());
+        if (!material.pdf() || !"17".equals(draft.typeCode()) || !targetCategory(before,draft,schema.category())
+                || !stoppedAndUnlocked(before) || before.path("attachments").size() != 1
+                || matchingOriginalPath(before,previous) == null) {
+            throw conflict("请核对已停用指南的当前类别与唯一原件，再办理修订");
+        }
+        var target = candidate(before,"已关联业务主键");
+        return compare(draft,material,schema,doiOf(draft,material),target,List.of(target),before,RevisionMode.REVIEW_GUIDE);
+    }
+
+    static boolean stoppedAndUnlocked(JsonNode row) {
+        return row.path("validFlag").asInt() == 1 && row.path("isStart").asInt(-1) == 0
+                && row.path("releaseStatus").asInt(-1) >= 0 && row.path("releaseStatus").asInt() != 1
+                && row.path("lockStatus").asInt(-1) == 0;
     }
 
     Plan metadataPlan(Knowledge draft) {
@@ -550,7 +578,8 @@ class BusinessKnowledge {
     private Plan compare(Knowledge draft, Material material, KnowledgeTemplates.Schema schema, String doi,
                          Candidate target, List<Candidate> candidates, ObjectNode original, RevisionMode mode) {
         boolean guideChange = mode == RevisionMode.RECLASSIFY_GUIDE;
-        boolean replaceContent = mode != RevisionMode.STANDARD;
+        boolean guideReview = mode == RevisionMode.REVIEW_GUIDE;
+        boolean replaceContent = mode == RevisionMode.REPLACE_CONTENT || guideChange;
         var draftFields = workflow.fields(draft);
         ObjectNode incoming = templates.cdssContent(schema, material, draft.summary(), draftFields);
         ObjectNode oldLayout = layout(original);
@@ -621,7 +650,8 @@ class BusinessKnowledge {
         String originalPath = material.pdf() ? matchingOriginalPath(original, material) : null;
         boolean attach = material.pdf() && originalPath == null;
         if (attach) {
-            changes.add(new Difference("PDF 原件", "现有附件保留", material.fileName() + " · SHA-256 " + material.sha256()));
+            String oldFile = guideReview ? original.path("attachments").path(0).path("name").asText() : "现有附件保留";
+            changes.add(new Difference("PDF 原件", oldFile, material.fileName() + " · SHA-256 " + material.sha256()));
         }
         String content = merged.toString();
         if (originalPath != null) {
@@ -652,6 +682,12 @@ class BusinessKnowledge {
             form.put("childType", "");
             return new Plan(Operation.UPDATE, doi, target, candidates, List.copyOf(changes), original, fingerprint(original),
                     Map.copyOf(form), attach, related(draft, material, schema.category(), doi), true);
+        }
+        if (guideReview) {
+            String replacement = attach ? requireText(original.path("attachments").path(0).path("id").asText(), "原 PDF 附件主键缺失") : null;
+            return new Plan(changes.isEmpty() ? Operation.SKIP : Operation.UPDATE, doi, target, candidates, List.copyOf(changes),
+                    original, fingerprint(original), Map.copyOf(form), attach, revisionRelated(draft, material, schema.category(), doi),
+                    true,false,replacement);
         }
         if (replaceContent) {
             return new Plan(changes.isEmpty() ? Operation.SKIP : Operation.UPDATE, doi, target, candidates, List.copyOf(changes),
@@ -724,7 +760,12 @@ class BusinessKnowledge {
             if (!reviewedRelation(plan, key).equals(relation(current.path(key)))) return false;
         }
         var currentFiles = current.path("attachments").valueStream().map(file -> file.path("path").asText()).toList();
+        String replacement = plan.replacementAttachmentId();
+        if (replacement != null && (currentFiles.size() != 1
+                || !replacement.equals(current.path("attachments").path(0).path("id").asText()))) return false;
         for (var old : plan.before().path("attachments")) {
+            // The replacement keeps the reviewed attachment ID and verifies its new PDF bytes separately.
+            if (replacement != null && replacement.equals(old.path("id").asText())) continue;
             if (!"1".equals(old.path("type").asText()) && !currentFiles.contains(old.path("path").asText())) return false;
         }
         return true;

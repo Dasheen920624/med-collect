@@ -1,5 +1,20 @@
 # 医疗文献采集系统 Docker 部署与更新
 
+## 2026-12-04 临床指南原件与发布复核
+
+3.27 部署发行 `0.1.36-20261204-140608-5b72bf0f45c9`。JAR SHA-256 为 `5b72bf0f45c9f1034c77d24e18219c87ae1eacca2ead7fd5ff7d1cc438689fc7`。服务在 `/zoesoft/med-collect` 继续使用 Docker 和 Oracle。本次未追加数据库迁移，45 项后端测试及容器健康检查通过。若需回退整个节点，使用节点开始前的发行 `0.1.36-20261202-175029-f4b69742c918`。容器回退只切换应用发行，已保存的 4.23 记录和版本沿用业务管理流程复核。[采集工作台](http://192.168.3.27:18085/)
+
+| 管理员入口 | 办理条件与回读 |
+| --- | --- |
+| `PUT /api/materials/{id}/provenance` | 原件已审核通过。提交当前修订号、PDF 的 SHA-256、权威发布机构和 HTTPS 原件地址。网址写入原文的「原始来源」。 |
+| `POST /api/knowledge/{id}/business-publication`，`STOP` | 校验最新版本、采集首建回执、业务类别及锁定状态。撤回发布并回读停用状态。 |
+| `POST /api/knowledge/{id}/guide-quality-revision` | 从已停用、已同步的采集首建 PDF 指南生成待审修订稿。更正原件须同题名，已通过原件审核，并带已核发布信息。 |
+| 审批、同步及 `GET /api/knowledge/{id}/sync-receipt` | 按当前修订号核对摘要、出处、字典、相似项和原件。同步沿用原业务 ID。更正附件沿用经核对的附件 ID，检查新文件指纹和中文链接。 |
+| `POST /api/knowledge/{id}/business-publication`，`PUBLISH` | 对已同步复核稿再次比较类别、摘要、出处、字典和唯一业务附件，通过后发布启用。办结回读有效、发布和启用状态。 |
+| `POST /api/knowledge/{id}/business-publication`，`REMOVE_DUPLICATE` | 提交已停用的采集首建记录及其原业务对照 ID。仅在两条记录各有一份 PDF 且原件指纹完全相同时删除采集新增项，按业务 ID、知识类型和 `validFlag=-1` 回读。 |
+
+批次检查点、原业务只读基线和最终回读存放于 `/zoesoft/med-collect/operations/oral-remediation-20261204/`。恢复时先按原业务 ID 核对状态和采集版本号，再续办尚未完成的步骤。已同步的修订稿先回读，已删除的业务记录先查询删除状态。首次切换及删除回读修正的发行文件保留在该目录。
+
 ## 2026-12-02 固定分页与审核队列
 
 3.27 现网发行 `0.1.36-20261202-175029-f4b69742c918`，JAR SHA-256 为 `f4b69742c918b79a90af5e85bdad0c4e8a91b2147c8376b446b7365c179ee774`。容器使用 Oracle 配置，部署目录为 `/zoesoft/med-collect`。`previous.env` 指向本轮中间发行 `0.1.36-20261202-174531-47b03c06a517`，本轮变更前的发行是 `0.1.36-20261202-170023-ca4da9c5d2bd`。[知识审核管理](http://192.168.3.27:18085/#knowledge)

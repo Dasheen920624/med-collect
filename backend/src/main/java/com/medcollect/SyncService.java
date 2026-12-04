@@ -192,6 +192,9 @@ class SyncService {
         }
         ObjectNode current = business.snapshot(remoteId, schema.category());
         boolean reclassifying = plan.guideReclassification();
+        if (reviews.isGuideQualityRevision(knowledge) && !BusinessKnowledge.stoppedAndUnlocked(current)) {
+            throw new BusinessKnowledge.ReviewChanged("指南的停用状态已变化，请重新核对");
+        }
         boolean targetCategory = business.targetCategory(current, knowledge, schema.category());
         if (!targetCategory && !(reclassifying && business.eligibleGuideOrigin(current))) categoryChanged(knowledge);
         if (knowledge.syncPhase() == null && !plan.baseline().equals(BusinessKnowledge.fingerprint(current))) {
@@ -240,12 +243,12 @@ class SyncService {
             return;
         }
         if (plan.uploadPdf()) {
-            syncPdf(owned(id, token), material, remoteId, token, actor);
+            syncPdf(owned(id, token), material, remoteId, token, actor, plan.replacementAttachmentId());
             current = business.snapshot(remoteId, schema.category());
             if (!business.matchesUpdate(plan, current, true)) {
                 throw new CdssClient.RemoteFailure("4.23 附件写入期间业务正文发生变化，请核对业务详情");
             }
-            String references = business.restoreReferences(plan, current);
+            String references = plan.replacementAttachmentId() == null ? business.restoreReferences(plan, current) : null;
             if (references != null) {
                 cdss.update(remoteId, business.updateForm(plan,schema.category(),references));
                 current = business.snapshot(remoteId, schema.category());
@@ -262,6 +265,10 @@ class SyncService {
     }
 
     private void syncPdf(Knowledge knowledge, Material material, String remoteId, String token, String actor) {
+        syncPdf(knowledge,material,remoteId,token,actor,null);
+    }
+
+    private void syncPdf(Knowledge knowledge, Material material, String remoteId, String token, String actor, String replacementId) {
         origins.requireOwned(remoteId);
         if ("ATTACHED".equals(knowledge.syncPhase())) return;
         String attachment = knowledge.attachmentUrl();
@@ -274,7 +281,14 @@ class SyncService {
             throw new CdssClient.RemoteFailure("4.23 上传的 PDF 校验值与原件不符，未确认附件绑定");
         }
         if (!cdss.hasAttachment(remoteId, attachment)) {
-            cdss.bindAttachment(remoteId, attachment, store.displayFileName(material), knowledge.id().replace("-", ""));
+            String attachmentId = knowledge.id().replace("-", "");
+            if (replacementId != null) {
+                var attached = cdss.attachments(remoteId).valueStream().filter(node -> node.path("validFlag").asInt(1)==1).toList();
+                if (attached.size() != 1 || !replacementId.equals(attached.getFirst().path("id").asText()))
+                    throw new CdssClient.RemoteFailure("4.23 已审核的待更换附件发生变化");
+                attachmentId = replacementId;
+            }
+            cdss.bindAttachment(remoteId, attachment, store.displayFileName(material), attachmentId);
         }
         if (!cdss.hasAttachment(remoteId, attachment)) {
             throw new CdssClient.RemoteFailure("4.23 已响应附件绑定，复查时尚未找到附件");

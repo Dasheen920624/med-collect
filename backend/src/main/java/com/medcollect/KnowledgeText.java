@@ -124,6 +124,11 @@ final class KnowledgeText {
     static String businessCitation(Records.Material material, String note) {
         String publisher = businessSource(material, note);
         if (publisher.isBlank()) return "";
+        String explicit = trim(note);
+        var formal = AUTHORITY_CITATION.matcher(explicit);
+        if (!trim(material.sourceUrl()).isBlank() && publisher.equals(material.publisher()) && !explicit.contains("\n")
+                && !explicit.contains("\r") && formal.find() && publisher.equals(formal.group(1))
+                && !hasWebAddress(explicit) && !collectorNote(explicit) && !commercial(explicit)) return explicit;
         if (originalAuthority(material).isBlank()) {
             return String.join(" · ", authorityCitations(note));
         }

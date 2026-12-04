@@ -249,6 +249,32 @@ class CdssClient {
                 "id", attachmentId, "affixName", limit(originalName, 160), "validFlag", "1")));
     }
 
+    void suspendKnowledge(String id, boolean published, String reason) {
+        if (published) {
+            var audit = data(form("/knowledge/audit/get-knowledge-audit", Map.of("knowledgeId", id)));
+            String auditId = audit.path("id").asText();
+            if (auditId.isBlank() || !id.equals(audit.path("knowledgeId").asText()) || audit.path("releaseStatus").asInt() != 1)
+                throw new RemoteFailure("4.23 没有返回该知识的已发布凭据");
+            data(form("/knowledge/audit/cancel-release", Map.of("id", auditId, "releaseRemark", reason)));
+        } else {
+            data(form("/knowledge/stop-knowledge", Map.of("id", id)));
+        }
+    }
+
+    void publishKnowledge(String id) {
+        data(form("/knowledge/onekey-audit-start", Map.of("id", id)));
+    }
+
+    void removeDuplicateKnowledge(String id) {
+        data(form("/knowledge/delete", Map.of("id", id, "reason", "同一原件已有知识记录")));
+    }
+
+    boolean knowledgeDeleted(String id, String type) {
+        var response = data(form("/knowledge/query", Map.of("id", id, "type", type, "validFlag", "-1", "page", "1", "rows", "10")));
+        return response.isArray() && response.valueStream().anyMatch(row -> id.equals(row.path("id").asText())
+                && type.equals(row.path("type").asText()) && row.path("validFlag").asInt() == -1);
+    }
+
     void prepareWrite() { token(); }
 
     String previewUrl(String id) {
