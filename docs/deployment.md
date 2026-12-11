@@ -1,12 +1,20 @@
 # 医疗文献采集系统 Docker 部署与更新
 
+## 2026-12-11 扫描 PDF 预览修复
+
+3.27 当前发行 `0.1.36-20261211-094450-751655bcb40c`，JAR SHA-256 为 `751655bcb40c64dee645c4f150dc063abef38efea17182610611ac4deba85805`。发行目录为 `/zoesoft/med-collect/releases/0.1.36-20261211-094450-751655bcb40c/`，应用容器已通过健康检查。回退指针 `previous.env` 指向 `0.1.36-20261210-151450-4d240cf17ce7`。
+
+Spring Boot JAR 加入 `jbig2-imageio` 3.0.5。PDFBox 通过该扩展解码扫描页的 JBIG2 图像。上传扫描件后，回归测试检查预览图中的图形像素及白色背景。Vue 构建和 50 项后端测试通过。[PDFBox 运行依赖](https://pdfbox.apache.org/3.0/dependencies.html)
+
+现网使用报障原件复验 15 页正文渲染，并在「静态知识解析」实测首页、下一页及跳转末页。入库原件的 SHA-256 校验一致，审核仍为待审核。验收数据位于 `/zoesoft/med-collect/operations/pdf-jbig2-20261211/`。[故障交接](handoff.md#节点-56--扫描-pdf-预览修复)
+
 ## 2026-12-11 交付验收
 
-3.27 运行发行 `0.1.36-20261210-151450-4d240cf17ce7`。交付验收核对了容器健康、当前 JAR 指纹、Oracle 表空间、PDF 与 HTML 文件指纹及 SearXNG 连通。程序、静态资源和依赖均与本次干净构建一致。生产回读凭据保存在 `/zoesoft/med-collect/operations/final-delivery-20261211/`。[最终交付与验收](final-delivery.md)
+交付验收时，3.27 运行发行 `0.1.36-20261210-151450-4d240cf17ce7`。验收核对了容器健康、该版 JAR 指纹、Oracle 表空间、PDF 与 HTML 文件指纹及 SearXNG 连通。程序、静态资源和依赖均与当时的干净构建一致。生产回读凭据保存在 `/zoesoft/med-collect/operations/final-delivery-20261211/`。[最终交付与验收](final-delivery.md)
 
 ## 2026-12-10 按子类和 ICD-10 解析 PDF
 
-3.27 当前发行 `0.1.36-20261210-151450-4d240cf17ce7`，JAR SHA-256 为 `4d240cf17ce708d6355416a6d2cff622458f69300d30a2411d33e8c516e31c44`。Vue 生产构建通过，后端程序和依赖与通过 49 项测试的解析发行一致。应用容器在 Oracle 配置下健康。模型摘录位置及人工确认的依据页通过现有操作日志表保存。
+3.27 当日发行 `0.1.36-20261210-151450-4d240cf17ce7`，JAR SHA-256 为 `4d240cf17ce708d6355416a6d2cff622458f69300d30a2411d33e8c516e31c44`。Vue 生产构建通过，后端程序和依赖与通过 49 项测试的解析发行一致。应用容器在 Oracle 配置下健康。模型摘录位置及人工确认的依据页通过现有操作日志表保存。
 
 发行目录为 `/zoesoft/med-collect/releases/0.1.36-20261210-151450-4d240cf17ce7/`，沿用 `operations/manuals-supplement-20261130/deploy_business_metadata.sh` 部署。回退指针 `previous.env` 指向 `0.1.36-20261210-150705-28b1c3385a96`，该版已包含解析功能。回到本节点之前可选 `0.1.36-20261210-141344-8781541fe78f`。操作参见本文的 Docker 发行回退步骤。
 

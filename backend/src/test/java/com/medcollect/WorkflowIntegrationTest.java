@@ -479,6 +479,26 @@ class WorkflowIntegrationTest {
     static void stop() { REMOTE.stop(0); }
 
     @Test
+    void rendersTheImageOfAnUploadedJbig2Scan() throws Exception {
+        try (var scan = getClass().getResourceAsStream("/fixtures/jbig2-scan.pdf")) {
+            assertThat(scan).isNotNull();
+            var uploaded = body(mvc.perform(multipart("/api/materials/upload")
+                    .file(new MockMultipartFile("file","jbig2-scan.pdf","application/pdf",scan.readAllBytes()))
+                    .with(user("collector").roles("ADMIN")).with(csrf())));
+            String material = uploaded.path("materialId").asText();
+            var page = mvc.perform(get("/api/materials/{id}/pdf-preview/1",material)
+                    .with(user("reviewer").roles("REVIEWER")))
+                    .andExpect(status().isOk()).andReturn().getResponse();
+            assertThat(page.getContentType()).isEqualTo("image/jpeg");
+            var image = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(page.getContentAsByteArray()));
+            assertThat(image).isNotNull();
+            // The synthetic scan contains a black square surrounded by white.
+            assertThat(image.getRGB(image.getWidth()/2,image.getHeight()/2) & 0xFF).isLessThan(25);
+            assertThat(image.getRGB(image.getWidth()/6,image.getHeight()/6) & 0xFF).isGreaterThan(230);
+        }
+    }
+
+    @Test
     void keepsPdfOriginalAndReconcilesInterruptedRemoteWrites() throws Exception {
         byte[] pdf = pdf();
         JsonNode uploaded = body(mvc.perform(multipart("/api/materials/upload")
