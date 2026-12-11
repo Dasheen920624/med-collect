@@ -248,14 +248,12 @@ class KnowledgeWorkflow {
                                           BusinessCatalog.Option target) {
         var scope = new ParseScope(trim(schema.knowledgeClass()),templates.className(schema),
                 selected == null ? null : selected.relation(),target);
-        if (material.pdf() && (selected != null || List.of("8-1","8-2").contains(schema.category().code()))) {
-            return model.analyze(material,schema,"",scope,reader.pdfForAnalysis(store.bytes(material),scope));
-        }
-        String original = material.pdf() ? reader.pdfForAnalysis(store.bytes(material)) : store.extractedText(material);
-        if (trim(original).isBlank() && (selected != null || trim(material.sourceAbstract()).isBlank())) {
+        var pdf = material.pdf() ? reader.pdfForAnalysis(store.bytes(material),scope) : null;
+        String original = material.pdf() ? "" : trim(store.extractedText(material));
+        if (original.isBlank() && (pdf == null || pdf.excerpts().isEmpty()) && trim(material.sourceAbstract()).isBlank()) {
             throw bad("未取得可读文字，请核验原件或手工录入摘要");
         }
-        return model.analyze(material,schema,trim(original),scope,null);
+        return model.analyze(material,schema,original,scope,pdf);
     }
 
     Detail reparseRevision(String id, int revision, String actor) {
@@ -269,6 +267,10 @@ class KnowledgeWorkflow {
         var selected = DraftTarget.fromKey(knowledge.parseTargetKey());
         var analysis = analyze(material,schema,selected,resolveParseTarget(schema,selected));
         Map<String, String> parsedFields = validateFields(material, schema, analysis.fields());
+        String originalCitation = trim(fields(knowledge).get(KnowledgeText.SOURCE));
+        var citation = originalCitation.isBlank() ? analysis.citation() : KnowledgeCitations.EMPTY;
+        if (!originalCitation.isBlank()) parsedFields.put(KnowledgeText.SOURCE, originalCitation);
+        addCitation(parsedFields, citation);
         var separated = KnowledgeText.separate(analysis.summary(), parsedFields, material);
         return transactions.execute(tx -> {
             store.lockActiveMaterial(material.id());
@@ -285,7 +287,8 @@ class KnowledgeWorkflow {
                     .param("fields",model.write(separated.fields()),Types.CLOB).param("model",analysis.model())
                     .param("now",store.now()).param("id",id).param("revision",revision).update());
             store.event("KNOWLEDGE",id,"REVISION_REPARSED",actor,analysis.model());
-            evidence.generated(id,actor,revision+1,analysis.evidence());
+            evidence.generated(id,actor,revision+1,analysis.evidence(),material.pdf());
+            evidence.generatedCitation(id,actor,citation,separated);
             return detail(id);
         });
     }
@@ -350,14 +353,17 @@ class KnowledgeWorkflow {
         String summary = target == null ? material.sourceAbstract() : "";
         String modelName = null;
         List<PdfAnalysis.Excerpt> excerpts = List.of();
-        Map<String, String> fields = Map.of();
+        var fields = new LinkedHashMap<String,String>();
+        var suggestedCitation = KnowledgeCitations.EMPTY;
         if (request.useAi()) {
             var result = analyze(material,schema,request.target(),target);
             title = result.title();
             summary = result.summary();
             modelName = result.model();
             excerpts = result.evidence();
-            fields = result.fields();
+            fields.putAll(result.fields());
+            suggestedCitation = result.citation();
+            addCitation(fields, suggestedCitation);
         }
         var text = KnowledgeText.separate(summary, fields, material);
         long now = store.now();
@@ -373,6 +379,7 @@ class KnowledgeWorkflow {
                 .addValue("model", modelName, Types.VARCHAR).addValue("now", now);
         String usedModel = modelName;
         var modelExcerpts = excerpts;
+        var parsedCitation = suggestedCitation;
         try {
             return transactions.execute(tx -> {
                 store.lockActiveMaterial(materialId);
@@ -383,7 +390,8 @@ class KnowledgeWorkflow {
                       :fields, :relations, 'DRAFT', 1, :model, :now, :now,:target)
                     """).paramSource(params).update();
                 store.event("KNOWLEDGE", id, usedModel == null ? "CREATED" : "PARSED", actor, usedModel);
-                evidence.generated(id,actor,1,modelExcerpts);
+                evidence.generated(id,actor,1,modelExcerpts,material.pdf());
+                evidence.generatedCitation(id,actor,parsedCitation,text);
                 finish.accept(id);
                 return detail(id);
             });
@@ -395,6 +403,12 @@ class KnowledgeWorkflow {
                 finish.accept(id);
                 return existing;
             });
+        }
+    }
+
+    private void addCitation(Map<String, String> fields, KnowledgeCitations.Suggestion suggestion) {
+        if (trim(fields.get(KnowledgeText.SOURCE)).isBlank() && !suggestion.citation().isBlank()) {
+            fields.put(KnowledgeText.SOURCE, suggestion.citation());
         }
     }
 
@@ -425,11 +439,7 @@ class KnowledgeWorkflow {
     Detail edit(String id, DraftEdit input, String actor) {
         Knowledge knowledge = store.knowledge(id);
         Material material = store.lockActiveMaterial(knowledge.materialId());
-        List<Integer> pages = input.evidencePages()==null ? null : input.evidencePages().stream().distinct().sorted().toList();
-        if (pages != null && !pages.isEmpty()
-                && (!material.pdf() || pages.getLast() > reader.pdfPageCount(store.bytes(material)))) {
-            throw bad("依据页码超出原件的 PDF 范围");
-        }
+        List<Integer> pages = checkedPages(material, input.evidencePages());
         var selectedSchema = schema(knowledge);
         if (input.knowledgeClass() != null && !trim(knowledge.knowledgeClass()).equals(trim(input.knowledgeClass()))) {
             if (knowledge.updateTargetId() != null) throw conflict("修订稿须沿用原业务知识类别");
@@ -455,6 +465,48 @@ class KnowledgeWorkflow {
         store.event("KNOWLEDGE", id, "EDITED", actor, null);
         if (pages != null && material.pdf()) evidence.revised(id,actor,pages);
         return detail(id);
+    }
+
+    KnowledgeCitations.Suggestion citationSuggestion(String id) {
+        Knowledge knowledge = store.knowledge(id);
+        Material material = store.requireActive(store.material(knowledge.materialId()));
+        var registered = KnowledgeCitations.suggest(material, List.of());
+        if (!registered.citation().isBlank() || !material.pdf()) return registered;
+        return reader.pdfCitation(material, store.bytes(material));
+    }
+
+    @Transactional
+    Detail reviewEvidence(String id, ReviewEvidence input, String actor) {
+        Knowledge observed = store.knowledge(id);
+        Material material = store.lockActiveMaterial(observed.materialId());
+        Knowledge draft = store.knowledge(id);
+        if (draft.status() != KnowledgeStatus.PENDING || draft.revision() != input.revision()) {
+            throw conflict("仅可补录当前待审核版本的出处和页码，请刷新后重试");
+        }
+        var values = new LinkedHashMap<>(fields(draft));
+        List<Integer> pages = checkedPages(material, input.evidencePages());
+        String citation = input.citation() == null ? trim(values.get(KnowledgeText.SOURCE)) : trim(input.citation());
+        boolean citationChanged = !citation.equals(trim(values.get(KnowledgeText.SOURCE)));
+        if (!citationChanged && pages == null) return detail(id);
+        if (citation.isBlank()) values.remove(KnowledgeText.SOURCE);
+        else values.put(KnowledgeText.SOURCE, citation);
+        changed(store.db().sql("""
+                UPDATE mc_knowledge SET fields_json=:fields, revision=revision+1, updated_at=:now
+                WHERE id=:id AND revision=:revision AND status='PENDING'
+                """).param("fields",model.write(values),Types.CLOB).param("id",id)
+                .param("revision",input.revision()).param("now",store.now()).update());
+        if (citationChanged) store.event("KNOWLEDGE",id,"REVIEW_CITATION_EDITED",actor,citation);
+        if (pages != null && material.pdf()) evidence.revised(id,actor,pages);
+        return detail(id);
+    }
+
+    private List<Integer> checkedPages(Material material, List<Integer> input) {
+        if (input == null) return null;
+        var pages = input.stream().distinct().sorted().toList();
+        if (!pages.isEmpty() && (!material.pdf() || pages.getLast() > reader.pdfPageCount(store.bytes(material)))) {
+            throw bad("依据页码超出原件的 PDF 范围");
+        }
+        return pages;
     }
 
     @Transactional

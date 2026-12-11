@@ -5,7 +5,10 @@ defineProps({ events: Array })
 function note(event) {
   if (event.action==='MODEL_PDF_EXCERPT') {
     const entry=JSON.parse(event.note)
-    return ['PDF 第 '+entry.page+' 页',entry.section].filter(Boolean).join(' · ')
+    return entry.page ? ['PDF 第 '+entry.page+' 页',entry.section].filter(Boolean).join(' · ') : '模型未提供定位页'
+  }
+  if (event.action==='PARSED_CITATION') {
+    return JSON.parse(event.note).citation
   }
   if (event.action==='REVISION_PDF_PAGES') {
     const pages=JSON.parse(event.note).pages

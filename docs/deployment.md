@@ -1,8 +1,14 @@
 # 医疗文献采集系统 Docker 部署与更新
 
+## 2026-12-11 解析出处与审核补录
+
+3.27 当前发行 `0.1.36-20261211-102147-44e87faa91fe`，JAR SHA-256 为 `44e87faa91fe7c9890a60a97b6ceb09b4702c3f9dbfb785f376279acf4f7a50e`。发行目录为 `/zoesoft/med-collect/releases/0.1.36-20261211-102147-44e87faa91fe/`，Oracle 应用容器已通过健康检查。回退指针 `previous.env` 指向 `0.1.36-20261211-094450-751655bcb40c`。
+
+Vue 生产构建和 53 项后端测试通过。隔离环境使用 `deepseek-flash` 解析报障原件，生成摘要并带入题录和 PDF 第 1 页。模拟预审核响应截断后，在同一待审稿录入修订依据并回读。上线后从现网稿件打开原文、提取出处并跳到第 1 页，核对实际稿件状态与版本。验收凭据位于 `/zoesoft/med-collect/operations/review-evidence-20261211/`。[开发交接](handoff.md#节点-57--解析出处与审核补录)
+
 ## 2026-12-11 扫描 PDF 预览修复
 
-3.27 当前发行 `0.1.36-20261211-094450-751655bcb40c`，JAR SHA-256 为 `751655bcb40c64dee645c4f150dc063abef38efea17182610611ac4deba85805`。发行目录为 `/zoesoft/med-collect/releases/0.1.36-20261211-094450-751655bcb40c/`，应用容器已通过健康检查。回退指针 `previous.env` 指向 `0.1.36-20261210-151450-4d240cf17ce7`。
+该次发行 `0.1.36-20261211-094450-751655bcb40c`，JAR SHA-256 为 `751655bcb40c64dee645c4f150dc063abef38efea17182610611ac4deba85805`。发行目录为 `/zoesoft/med-collect/releases/0.1.36-20261211-094450-751655bcb40c/`，应用容器通过健康检查。该次切换前的发行是 `0.1.36-20261210-151450-4d240cf17ce7`。
 
 Spring Boot JAR 加入 `jbig2-imageio` 3.0.5。PDFBox 通过该扩展解码扫描页的 JBIG2 图像。上传扫描件后，回归测试检查预览图中的图形像素及白色背景。Vue 构建和 50 项后端测试通过。[PDFBox 运行依赖](https://pdfbox.apache.org/3.0/dependencies.html)
 

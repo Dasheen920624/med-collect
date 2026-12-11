@@ -545,6 +545,7 @@ class WorkflowIntegrationTest {
         assertThat(MODEL_REQUEST.get()).contains("PDF raw test sentence", "上一次未返回有效的摘要对象");
         assertThat(draft.path("summary").asText()).isEqualTo("Synthetic reviewed abstract");
         String endpoint = "/api/knowledge/" + knowledge;
+        assertThat(getBody(endpoint).path("parsedEvidencePages")).isEmpty();
         mvc.perform(post(endpoint + "/sync").contentType(MediaType.APPLICATION_JSON)
                 .content("{\"revision\":1}").with(user("reviewer").roles("REVIEWER")).with(csrf()))
                 .andExpect(status().isConflict());
@@ -587,6 +588,60 @@ class WorkflowIntegrationTest {
                 .containsExactlyInAnyOrder("abstract", "laiyuan", "references");
         assertThat(syncedContent.toString()).doesNotContain("https://example.org/literature/synthetic", "example.org")
                 .doesNotContain("PDF raw test sentence", "unapprovedMainBody");
+    }
+
+    @Test
+    void continuesReviewWithoutAiAdviceAndSavesEvidenceOnThePendingVersion() throws Exception {
+        String title = "Collection evidence continuation fixture";
+        String doi = "10.5555/collection-evidence-fixture";
+        var bytes = new ByteArrayOutputStream();
+        try (var pdf = new PDDocument()) {
+            writePdfPage(pdf, title, "A methodological introduction.");
+            writePdfPage(pdf, "The study evidence selected for the synthetic abstract.");
+            pdf.save(bytes);
+        }
+        var uploaded = body(mvc.perform(multipart("/api/materials/upload")
+                .file(new MockMultipartFile("file","review-evidence-fixture.pdf","application/pdf",bytes.toByteArray()))
+                .param("title",title).param("sourceUrl","https://example.org/original/"+doi)
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String materialId = uploaded.path("materialId").asText();
+        String material = "/api/materials/"+materialId;
+        postBody(material+"/decision",Map.of("revision",1,"approved",true));
+        var draft = postBody(material+"/drafts",Map.of("typeCode","31","knowledgeClass","17","useAi",true));
+        String id = draft.path("id").asText();
+        String endpoint = "/api/knowledge/"+id;
+        var first = getBody(endpoint);
+        assertThat(first.path("parsedEvidencePages").toString()).isEqualTo("[2]");
+        assertThat(first.path("revisionEvidence").path("pagesSaved").asBoolean()).isFalse();
+        assertThat(first.path("modelExcerpts").get(0).path("text").asText()).contains("study evidence selected");
+        assertThat(first.path("deliverySource").asText()).isEmpty();
+        var pending = postBody(endpoint+"/submit",Map.of("revision",1));
+        assertThat(pending.path("status").asText()).isEqualTo("PENDING");
+        var precheck = mvc.perform(post(endpoint+"/pre-review").contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsBytes(Map.of("revision",pending.path("revision").asInt())))
+                        .with(user("reviewer").roles("REVIEWER")).with(csrf()))
+                .andExpect(status().isBadGateway()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertThat(precheck).contains("AI 预审核响应达到输出上限").doesNotContain("整理摘要");
+        var before = postBody(endpoint+"/sync-review",Map.of("revision",pending.path("revision").asInt()));
+        assertThat(before.path("qualityIssues").toString()).contains("权威机构");
+        String citation = "甲市人民医院《"+title+"》 DOI "+doi+" https://example.org/original/"+doi;
+        int revision = currentRevision(endpoint);
+        var patched = putBody(endpoint+"/review-evidence",Map.of("revision",revision,"citation",citation,"evidencePages",List.of()));
+        assertThat(patched.path("status").asText()).isEqualTo("PENDING");
+        assertThat(patched.path("summary")).isEqualTo(draft.path("summary"));
+        var reread = getBody(endpoint);
+        assertThat(reread.path("revisionEvidence").path("pagesSaved").asBoolean()).isTrue();
+        assertThat(reread.path("revisionEvidence").path("pages")).isEmpty();
+        assertThat(reread.path("modelExcerpts")).isEqualTo(first.path("modelExcerpts"));
+        assertThat(reread.path("syncReview").isNull()).isTrue();
+        assertThat(reread.path("deliveryCitation").asText()).contains(doi).doesNotContain("https://", "example.org");
+        assertThat(compareAndApprove(endpoint,patched.path("revision").asInt(),"CREATE").path("status").asText()).isEqualTo("APPROVED");
+
+        fixtureAuthority(materialId);
+        var automatic = postBody(material+"/drafts",Map.of("typeCode","31","knowledgeClass","17","useAi",true));
+        var generated = getBody("/api/knowledge/"+automatic.path("id").asText());
+        assertThat(generated.path("parsedCitation").path("citation").asText()).contains("甲市人民医院",doi);
+        assertThat(generated.path("knowledge").path("summary").asText()).doesNotContain(doi,"甲市人民医院");
     }
 
     @Test
@@ -2102,8 +2157,22 @@ class WorkflowIntegrationTest {
                                 yield Map.of("choices",List.of(Map.of("finish_reason","stop","message",Map.of("content","{}"))));
                             }
                             if (MODEL_REQUEST.get().contains("findings")) {
+                                if (MODEL_REQUEST.get().contains("Collection evidence continuation fixture")) {
+                                    yield Map.of("choices",List.of(Map.of("finish_reason","length","message",Map.of("content",""))));
+                                }
                                 yield Map.of("choices", List.of(Map.of("finish_reason", "stop", "message",
                                         Map.of("content", "{\"findings\":[\"核对原文所述研究对象和限定条件\"]}"))));
+                            }
+                            if (MODEL_REQUEST.get().contains("Collection evidence continuation fixture")) {
+                                var input = WIRE.readTree(WIRE.readTree(request).path("messages").get(1).path("content").asText());
+                                int id = 0;
+                                for (JsonNode passage : input.path("sourcePassages")) if (passage.path("pdfPage").asInt()==2) {
+                                    id = passage.path("id").asInt();
+                                    break;
+                                }
+                                yield Map.of("choices",List.of(Map.of("finish_reason","stop","message",Map.of("content",WIRE.writeValueAsString(
+                                        Map.of("title","Collection evidence continuation fixture","summary","Synthetic reviewed abstract",
+                                                "fields",Map.of(),"evidenceIds",List.of(id)))))));
                             }
                             if (MODEL_REQUEST.get().contains("sourceScope")) {
                                 int evidence = MODEL_REQUEST.get().contains("项目 C") && !allowTargetC ? 999 : 1;

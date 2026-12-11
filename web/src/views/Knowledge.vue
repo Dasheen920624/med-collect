@@ -30,6 +30,8 @@ const resultsView = ref(!!props.materialData && !props.startReview)
 const expanded = ref(false)
 const showResultRelations=ref(false)
 const bodyPane = ref(null), metadata = ref(null)
+const citationInput = ref(null)
+const suggestedCitation = ref(null), citationMessage = ref('')
 const sourceWidth=ref(48)
 function setWidth(value) { sourceWidth.value=Math.max(30,Math.min(70,value)) }
 function resizePanes(event) {
@@ -135,7 +137,8 @@ const queueStates = { REVIEW:[], DELIVERY:['READY','SYNCING','SYNC_FAILED'], EDI
   RECORDS:['SYNCED','SKIPPED','REFERENCE_ONLY','SYNC_DECLINED'], '':Object.keys(processLabels) }
 const listActions = { DRAFT:'编辑', RETURNED:'修改', PENDING:'审核', APPROVED:'办理同步', SYNC_FAILED:'处理' }
 const processState = row => row.syncPhase === 'SKIPPED' ? 'SKIPPED' : row.status === 'APPROVED' ? 'READY' : row.status
-const latestAdvice = computed(() => content.value?.events?.find(e => e.action === 'AI_REVIEW'))
+const latestAdvice = computed(() => content.value?.events?.find(e => e.action === 'AI_REVIEW'
+  && e.note?.startsWith('版本 ' + content.value.knowledge.revision + ' · ')))
 let choiceRequest = 0
 let choiceTimer
 let choicesLoaded = false, choiceController
@@ -172,13 +175,17 @@ const scopedList = computed(() => {
 const form = ref(null)
 const evidencePageInput = ref('')
 const isPdf = computed(() => content.value?.material?.formatCode === 'PDF')
-const savedEvidencePages = computed(() => (content.value?.revisionEvidence?.pages || []).join('、'))
+const suggestedPages = computed(() => content.value?.revisionEvidence?.pagesSaved ? [] : content.value?.parsedEvidencePages || [])
+const displayedEvidencePages = computed(() => (content.value?.revisionEvidence?.pagesSaved
+  ? content.value.revisionEvidence.pages : suggestedPages.value).join('、'))
 const note = ref('')
 const removeReason = ref('')
 const acceptSimilar = ref(false)
 const issue = ref('')
 const panelIssue = ref('')
 const advice = ref(null)
+const adviceBusy = ref(false), adviceIssue = ref('')
+let adviceRequest = 0
 const versions = ref(null)
 const versionDetail = ref(null)
 const busy = ref(false)
@@ -190,12 +197,20 @@ const review = computed(() => content.value?.syncReview)
 const archived = computed(() => !!content.value?.material.archivedAt)
 const pending = computed(() => !archived.value && draft.value?.status === 'PENDING')
 const editable = computed(() => !resultsView.value && !archived.value && ['DRAFT', 'RETURNED'].includes(draft.value?.status))
+const canEditEvidence = computed(() => editable.value || (!resultsView.value && pending.value))
+const citationChanged = computed(() => (form.value?.fields.laiyuan || '').trim() !== (draft.value?.fields.laiyuan || '').trim())
+const pagesChanged = computed(() => isPdf.value && evidencePageInput.value !== displayedEvidencePages.value)
+const pendingEvidenceChanged = computed(() => pending.value && (citationChanged.value || pagesChanged.value))
+const parsedCitation = computed(() => {
+  const suggestion = suggestedCitation.value || content.value?.parsedCitation
+  return suggestion && form.value?.fields.laiyuan?.includes(suggestion.citation) ? suggestion : null
+})
 const removableDraft = computed(() => props.session.admin && !archived.value && draft.value?.status === 'DRAFT'
   && !draft.value.remoteId && !draft.value.syncPhase && !draft.value.updateTargetId)
-const changedFields = computed(() => editable.value && form.value && (form.value.title !== draft.value.title
+const changedFields = computed(() => pendingEvidenceChanged.value || (editable.value && form.value && (form.value.title !== draft.value.title
   || form.value.knowledgeClass !== (draft.value.knowledgeClass || '') || form.value.summary !== (draft.value.summary || '') || JSON.stringify(form.value.fields) !== JSON.stringify(draft.value.fields)
-  || (isPdf.value && evidencePageInput.value !== savedEvidencePages.value)
-  || Object.entries(form.value.relations).some(([k,v]) => JSON.stringify(v) !== JSON.stringify(draft.value.relations[k] || []))))
+  || pagesChanged.value
+  || Object.entries(form.value.relations).some(([k,v]) => JSON.stringify(v) !== JSON.stringify(draft.value.relations[k] || [])))))
 const otherFields = computed(() => draft.value?.schema.fields.filter(field => field.id !== draft.value.schema.summaryKey
   && !['laiyuan','references'].includes(field.id)) || [])
 const canSync = computed(() => !archived.value && (['APPROVED', 'SYNC_FAILED'].includes(draft.value?.status)
@@ -279,11 +294,13 @@ function setDraft(data, resetNote) {
     evidenceQuery.value=''; evidenceMessage.value=''; hit.value=null
   }
   if (draft.value?.id !== data.knowledge.id || draft.value?.revision !== data.knowledge.revision) {
-    advice.value = null
+    ++adviceRequest
+    advice.value = null; adviceBusy.value = false; adviceIssue.value = ''
+    suggestedCitation.value = null; citationMessage.value = ''
     acceptSimilar.value = false
   }
   content.value = data
-  evidencePageInput.value=savedEvidencePages.value
+  evidencePageInput.value=displayedEvidencePages.value
   const knowledge = data.knowledge
   form.value = {
     title: knowledge.title, knowledgeClass:knowledge.knowledgeClass || '', summary: knowledge.summary || '', fields: { ...knowledge.fields },
@@ -310,17 +327,23 @@ watch(() => content.value?.material?.id, async (id, _, onCleanup) => {
 })
 
 async function preReview() {
-  busy.value = true
-  panelIssue.value = ''
+  const seq = ++adviceRequest
+  adviceBusy.value = true
+  adviceIssue.value = ''
   try {
-    advice.value = await send('/knowledge/' + draft.value.id + '/pre-review', { revision: draft.value.revision })
-  } catch (e) { panelIssue.value = e.message }
-  finally { busy.value = false }
+    const result = await send('/knowledge/' + draft.value.id + '/pre-review', { revision: draft.value.revision })
+    if (seq === adviceRequest) advice.value = result
+  } catch (e) {
+    if (seq === adviceRequest) adviceIssue.value = e.message
+  } finally {
+    if (seq === adviceRequest) adviceBusy.value = false
+  }
 }
 
 function closeDraft() {
   if (changedFields.value && !window.confirm('放弃尚未保存的修改并返回列表？')) return
   detailRequest++
+  adviceRequest++
   content.value=null; siblings.value=null; expanded.value=false; resultsView.value=!!props.materialData
   if (props.materialData) emit('close')
 }
@@ -346,6 +369,7 @@ async function openDraft(id, page) {
 }
 
 async function compare(targetId, manual = false) {
+  if (pendingEvidenceChanged.value) return
   busy.value = true
   panelIssue.value = ''
   const { id, revision } = draft.value
@@ -409,15 +433,59 @@ function snapshotText(snapshot) {
   return JSON.stringify({ ...snapshot, content: layout }, null, 2)
 }
 
-async function persist() {
-  const payload = { ...form.value, revision:draft.value.revision }
-  if (isPdf.value && evidencePageInput.value !== savedEvidencePages.value) {
-    const entries=evidencePageInput.value.split(/[\s,，、]+/).filter(Boolean)
-    if (entries.some(page => !/^[1-9]\d{0,4}$/.test(page)) || new Set(entries).size>20) {
-      throw Error('请输入 1 至 20 个有效的 PDF 页码，用顿号或逗号分隔')
-    }
-    payload.evidencePages=[...new Set(entries.map(Number))]
+function inputPages() {
+  if (!pagesChanged.value) return undefined
+  const entries=evidencePageInput.value.split(/[\s,，、]+/).filter(Boolean)
+  if (entries.some(page => !/^[1-9]\d{0,4}$/.test(page)) || new Set(entries).size>20) {
+    throw Error('请输入最多 20 个有效的 PDF 页码，用顿号或逗号分隔')
   }
+  return [...new Set(entries.map(Number))]
+}
+
+async function extractCitation() {
+  busy.value = true
+  citationMessage.value = ''
+  try {
+    const result = await api('/knowledge/' + draft.value.id + '/citation-suggestion')
+    if (!result.citation) {
+      citationMessage.value = '未提取到完整题录。可对照原件补录，并继续人工审核。'
+      return
+    }
+    const existing = (form.value.fields.laiyuan || '').trim()
+    if (!existing.split(/\r?\n/).includes(result.citation)) {
+      form.value.fields.laiyuan = [existing, result.citation].filter(Boolean).join('\n')
+    }
+    suggestedCitation.value = result
+  } catch (e) { citationMessage.value = e.message + '。可对照原件继续人工审核。' }
+  finally { busy.value = false }
+}
+
+async function showCitation() {
+  if (reading.value === 'source') {
+    reading.value = 'split'
+    await nextTick()
+  }
+  citationInput.value?.focus()
+}
+
+async function saveReviewEvidence() {
+  if (busy.value || !pendingEvidenceChanged.value) return
+  busy.value = true
+  panelIssue.value = ''
+  const id = draft.value.id
+  try {
+    await send('/knowledge/' + id + '/review-evidence', {
+      revision: draft.value.revision, citation: form.value.fields.laiyuan, evidencePages: inputPages()
+    }, 'PUT')
+    setDraft(await api('/knowledge/' + id), false)
+    await load(table.value.page)
+    emit('notice', props.session.cdssConfigured ? '已保存，稿件仍待审核。审批前请重新查重。' : '已保存，稿件仍待审核。')
+  } catch (e) { panelIssue.value = e.message }
+  finally { busy.value = false }
+}
+
+async function persist() {
+  const payload = { ...form.value, revision:draft.value.revision, evidencePages:inputPages() }
   const data = await send('/knowledge/' + draft.value.id, payload, 'PUT')
   return data.revision
 }
@@ -606,7 +674,7 @@ watch(() => props.detail, applyDetail)
           <option v-for="(k,i) in siblings?.rows" :key="k.id" :value="k.id">{{ (siblings.page-1)*siblings.size+i+1 }}. {{ k.title }} · {{ knowledgeStates[k.status] }}</option></select>
         <span v-if="position">{{ position }} / {{ siblings.total }}</span>
         <button class="button secondary" :disabled="busy || switchBusy || changedFields || !position || position>=siblings.total" @click="adjacent(1)">下一条</button>
-        <small>稿件 V{{ draft.revision }}</small><small v-if="changedFields">保存草稿后可切换</small>
+        <small>稿件 V{{ draft.revision }}</small><small v-if="changedFields">保存修改后可切换</small>
       </div>
       <button v-if="!resultsView && (similar.length || review?.target || review?.candidates?.length || linkedRecord)"
         type="button" class="link" @click="showComparison"><Search :size="15" />
@@ -675,7 +743,7 @@ watch(() => props.detail, applyDetail)
     <button class="link" @click="emit('navigate','materials',content.material.id)"><FileText :size="16" /> 查看原文详情</button></details>
     <p v-if="draft.syncError" class="message error" role="alert">{{ businessText(draft.syncError) }}</p>
     <p v-if="canSync && !session.cdssSync" class="message">服务端尚未启用业务同步。</p>
-    <form id="knowledge-form" class="form-section form-grid" @submit.prevent="save(false)">
+    <form id="knowledge-form" class="form-section form-grid" @submit.prevent="pending ? saveReviewEvidence() : editable && save(false)">
       <h3>采集来源</h3>
       <dl class="metadata provenance-block">
         <div><dt>来源站点</dt><dd>{{ businessText(content.material.sourceName) || '未登记' }}</dd></div>
@@ -684,15 +752,25 @@ watch(() => props.detail, applyDetail)
         <div v-if="content.material.fetchedUrl && content.material.fetchedUrl!==content.material.sourceUrl"><dt>获取来源</dt><dd><a :href="content.material.fetchedUrl" :title="content.material.fetchedUrl" target="_blank" rel="noopener noreferrer">查看实际获取页面</a></dd></div>
         <div v-if="content.material.citation"><dt>原件题录</dt><dd>{{ content.material.citation }}</dd></div>
       </dl>
-      <h3>知识出处</h3>
+      <div class="toolbar">
+        <h3>知识出处</h3>
+        <button v-if="canEditEvidence && (!content.deliverySource || !form.fields.laiyuan)" type="button" class="button secondary"
+          :disabled="busy" @click="extractCitation">从原文提取出处</button>
+      </div>
       <p v-if="content.deliveryCitation" class="reading-text">{{ content.deliveryCitation }}</p>
       <p v-else class="muted">待核对权威出处</p>
-      <label v-if="editable || form.fields.laiyuan">出处补充<textarea v-model="form.fields.laiyuan" rows="2" maxlength="12000" :readonly="!editable"></textarea>
-        <small v-if="editable" class="muted">填写已核对的权威机构《题名》，附 DOI 或原文网址。原文网址保留在采集系统。</small>
+      <label v-if="canEditEvidence || form.fields.laiyuan">出处补充<textarea ref="citationInput" v-model="form.fields.laiyuan" rows="2" maxlength="12000"
+        :readonly="!canEditEvidence || busy"></textarea>
+        <small v-if="canEditEvidence" class="muted">核对发布机构《题名》及 DOI 或原文网址。原文网址保留在采集系统。</small>
       </label>
-      <label v-if="isPdf && editable">原件依据页码<input v-model.trim="evidencePageInput" placeholder="如 7、8、9" maxlength="120"
-        aria-label="原件依据页码" />
-        <small class="muted">填写 PDF 阅读器页码，保存后可直接跳转。</small>
+      <div v-if="parsedCitation" class="toolbar">
+        <small class="muted">{{ suggestedCitation ? '已提取题录，请核对后保存。' : '解析已带入题录，请与原件核对。' }}</small>
+        <button v-if="parsedCitation.pdfPage" type="button" class="link" @click="showOriginalPage(parsedCitation.pdfPage)">查看题录所在的 PDF 第 {{ parsedCitation.pdfPage }} 页</button>
+      </div>
+      <p v-if="citationMessage" class="message" role="status">{{ citationMessage }}</p>
+      <label v-if="isPdf && canEditEvidence">原件依据页码<input v-model.trim="evidencePageInput" placeholder="如 7、8、9" maxlength="120"
+        :readonly="busy" aria-label="原件依据页码" />
+        <small class="muted">{{ suggestedPages.length ? '已带入解析定位页，可按原件修正。' : '可填写 PDF 阅读器页码。留空也可继续审核。' }}</small>
       </label>
       <ul v-if="citationLinks.length" class="simple-list" aria-label="待核对的出处原文">
         <li v-for="link in citationLinks" :key="link.href"><a :href="link.href" :title="link.href" target="_blank"
@@ -730,12 +808,12 @@ watch(() => props.detail, applyDetail)
     <section v-if="canCompare || review || linkedRecord" class="form-section form-grid" aria-label="同步前查重与差异">
       <div class="toolbar">
         <h3 ref="comparisonHeading" tabindex="-1">同步前查重与差异</h3>
-        <button v-if="canCompare" class="button secondary" :disabled="busy" @click="compare()">
+        <button v-if="canCompare" class="button secondary" :disabled="busy || pendingEvidenceChanged" @click="compare()">
           <Search :size="16" /> {{ review ? '重新查重' : '核对重复与相似资料' }}
         </button>
       </div>
       <p v-if="canCompare && !review" class="muted">审核前核对业务系统现有知识。</p>
-      <BusinessTargetPicker v-if="canCompare && !draft.updateTargetId && draft.knowledgeClass" :key="draft.id" :draft-id="draft.id" :busy="busy" @select="id => compare(id,true)" />
+      <BusinessTargetPicker v-if="canCompare && !draft.updateTargetId && draft.knowledgeClass" :key="draft.id" :draft-id="draft.id" :busy="busy || pendingEvidenceChanged" @select="id => compare(id,true)" />
       <BusinessReference v-if="linkedRecord" :key="draft.id + '/' + linkedRecord.id" :draft-id="draft.id" :candidate="linkedRecord" />
       <template v-if="review">
         <p v-if="pending && review.operation === 'CREATE' && !review.similarityChecked" class="message">这份稿件已有查重记录，请重新查重以补查相似资料。</p>
@@ -747,11 +825,12 @@ watch(() => props.detail, applyDetail)
         <div v-if="pending && review.qualityIssues?.length" class="message error" role="alert">
           <strong>审批前需补正</strong>
           <ul><li v-for="problem in review.qualityIssues" :key="problem">{{ problem }}</li></ul>
+          <button v-if="!content.deliverySource" type="button" class="link" @click="showCitation">补录知识出处</button>
         </div>
         <ul v-if="review.operation === 'CHOOSE'" class="business-references">
           <li v-for="candidate in review.candidates" :key="review.id + '/' + candidate.id">
             <BusinessReference :draft-id="draft.id" :candidate="candidate" />
-            <button v-if="canCompare && !declined" class="button secondary" :disabled="busy" @click="compare(candidate.id)">选择并对比</button>
+            <button v-if="canCompare && !declined" class="button secondary" :disabled="busy || pendingEvidenceChanged" @click="compare(candidate.id)">选择并对比</button>
           </li>
         </ul>
         <BusinessReference v-if="review.target" :key="review.id + '/' + review.target.id" :draft-id="draft.id" :candidate="review.target" />
@@ -792,8 +871,10 @@ watch(() => props.detail, applyDetail)
     <section v-if="pending || latestAdvice" class="form-section form-grid">
       <div class="toolbar">
         <h3>AI 预审核</h3>
-        <button v-if="pending" class="button secondary" :disabled="busy" @click="preReview"><Sparkles :size="16" /> {{ latestAdvice ? '重新预审核' : '生成核对提示' }}</button>
+        <button v-if="pending" class="button secondary" :disabled="busy || adviceBusy" @click="preReview"><Sparkles :size="16" />
+          {{ adviceBusy ? '正在生成核对提示' : latestAdvice ? '重新预审核' : '生成核对提示' }}</button>
       </div>
+      <p v-if="adviceIssue" class="message" role="status">{{ adviceIssue }}。可对照原文继续人工审核。</p>
       <ul v-if="advice?.findings.length" class="simple-list">
         <li v-for="(finding, index) in advice.findings" :key="index">{{ finding }} <button v-if="advice.quotes?.[index]" class="link" @click="locateEvidence(advice.quotes[index])">定位依据</button></li>
       </ul>
@@ -825,9 +906,10 @@ watch(() => props.detail, applyDetail)
         <button class="button primary" :disabled="busy || !form.title.trim() || !form.summary.trim()" @click="save(true)"><Send :size="16" /> 保存并提交审核</button>
       </template>
       <template v-else-if="pending || canDecline">
-        <button v-if="pending" class="button secondary" :disabled="busy" @click="act('decision', false)">退回修改</button>
-        <button v-if="canDecline" class="button secondary" :disabled="busy" @click="act('sync-decline')">不予同步</button>
-        <button v-if="pending && approveReady" class="button primary" :disabled="busy || (similar.length > 0 && !acceptSimilar)" @click="act('decision', true)">{{ similar.length ? '审核通过并同意同步' : '人工审核通过' }}</button>
+        <button v-if="pending" class="button secondary" :disabled="busy || pendingEvidenceChanged" @click="act('decision', false)">退回修改</button>
+        <button v-if="pending && pendingEvidenceChanged" class="button primary" :disabled="busy" @click="saveReviewEvidence">{{ isPdf ? '保存出处与页码' : '保存出处' }}</button>
+        <button v-if="canDecline" class="button secondary" :disabled="busy || pendingEvidenceChanged" @click="act('sync-decline')">不予同步</button>
+        <button v-if="pending && approveReady && !pendingEvidenceChanged" class="button primary" :disabled="busy || (similar.length > 0 && !acceptSimilar)" @click="act('decision', true)">{{ similar.length ? '审核通过并同意同步' : '人工审核通过' }}</button>
       </template>
       <template v-else-if="canSync">
         <button v-if="canReopen" class="button secondary" :disabled="busy" @click="act('reopen')">退回修改</button>

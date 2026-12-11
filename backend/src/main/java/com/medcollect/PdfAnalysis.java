@@ -27,8 +27,9 @@ final class PdfAnalysis {
     private static final String ABBREVIATION = "([A-Z][A-Za-z0-9-]{1,11})";
 
     record Excerpt(int page, String section, String text, boolean direct) {}
-    record Selection(List<Excerpt> excerpts, List<String> aliases) {}
-    private record Page(int number, String text) {}
+    record Selection(List<Excerpt> excerpts, List<String> aliases, List<Page> frontPages) {}
+    record Page(int number, String text) {}
+    static final int CITATION_PAGES = 2;
     private record Section(int page, List<String> path, String text) {
         String heading() { return path.isEmpty() ? "" : path.getLast(); }
     }
@@ -76,6 +77,12 @@ final class PdfAnalysis {
                     }
                 }
             }
+        } else if (target == null) {
+            // Keep a bounded whole-document sample without detaching text from its PDF page.
+            for (Page page : pages) {
+                rank(candidates,new Section(page.number(),List.of(),page.text()),0,140,true);
+                if (candidates.size() >= 140) break;
+            }
         } else {
             for (Page page : pages) {
                 int score = matches(target,page.text()) ? 100 : 0;
@@ -86,13 +93,13 @@ final class PdfAnalysis {
         }
         List<Excerpt> excerpts = candidates.stream()
                 .sorted(Comparator.comparingInt(Ranked::score).reversed().thenComparingInt(Ranked::order))
-                .limit(scope.hasClassFocus() ? 28 : 120)
+                .limit(scope.hasClassFocus() ? 28 : target == null ? 140 : 120)
                 .sorted(Comparator.comparingInt((Ranked row) -> row.excerpt().page()).thenComparingInt(Ranked::order))
                 .map(Ranked::excerpt).distinct().toList();
-        return new Selection(excerpts,names);
+        return new Selection(excerpts,names,pages.stream().limit(CITATION_PAGES).toList());
     }
 
-    private static List<Page> pages(PDDocument pdf, boolean sorted, int maxPages) throws IOException {
+    static List<Page> pages(PDDocument pdf, boolean sorted, int maxPages) throws IOException {
         var pages = new ArrayList<Page>();
         var stripper = new PDFTextStripper() {
             @Override protected void writePage() throws IOException {

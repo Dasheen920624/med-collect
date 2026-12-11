@@ -134,7 +134,15 @@ class DocumentReader {
         try (var pdf = Loader.loadPDF(data)) {
             return PdfAnalysis.select(pdf,scope);
         } catch (IOException e) {
-            throw bad("PDF 文字层无法读取，请核对原件");
+            return new PdfAnalysis.Selection(java.util.List.of(), scope.names(), java.util.List.of());
+        }
+    }
+
+    KnowledgeCitations.Suggestion pdfCitation(Records.Material material, byte[] data) {
+        try (var pdf = Loader.loadPDF(data)) {
+            return KnowledgeCitations.suggest(material, PdfAnalysis.pages(pdf, false, PdfAnalysis.CITATION_PAGES));
+        } catch (IOException e) {
+            return KnowledgeCitations.EMPTY;
         }
     }
 

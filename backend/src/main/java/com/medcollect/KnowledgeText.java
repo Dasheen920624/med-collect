@@ -135,7 +135,7 @@ final class KnowledgeText {
         return cleanCitation(contentCitation(material, note));
     }
 
-    private static String originalAuthority(Records.Material material) {
+    static String originalAuthority(Records.Material material) {
         String publisher = sourceLabel(material);
         if (authority(publisher)) return publisher;
         String registered = withoutWebAddresses(material.sourceName());
@@ -209,7 +209,7 @@ final class KnowledgeText {
         return !normalized.isBlank() && titleKey(m.title()).contains(normalized);
     }
 
-    private static String titleKey(String title) {
+    static String titleKey(String title) {
         return Normalizer.normalize(trim(title), Normalizer.Form.NFKC).toLowerCase(Locale.ROOT)
                 .replaceAll("[^\\p{L}\\p{N}]", "");
     }

@@ -16,7 +16,8 @@ export const relations = {
 }
 export const actions = {
   PROVENANCE_SEPARATED: '分离知识出处与正文', ARCHIVED: '移出工作台', SYNC_DECLINED: '确认不予同步', SIMILAR_ACCEPTED: '核对相似资料后同意新增',
-  AI_REVIEW: 'AI 预审核', PARSE_EVIDENCE: '模型原始摘录', MODEL_PDF_EXCERPT: '模型原始摘录', REVISION_PDF_PAGES: '保存修订稿依据页',
+  AI_REVIEW: 'AI 预审核', PARSE_EVIDENCE: '模型原始摘录', MODEL_PDF_EXCERPT: '模型原始摘录', REVISION_PDF_PAGES: '保存原件依据页',
+  PARSED_CITATION: '解析带入出处', REVIEW_CITATION_EDITED: '审核中修订出处',
   CLASSIFIED: '资料分类', CREATED: '创建', UPDATED: '更新', CAPTURED: '采集入库', PARSED: '模型解析', EDITED: '保存草稿',
   PENDING: '提交人工审核', APPROVED: '审核通过', RETURNED: '审核退回', SYNC_STARTED: '发起同步',
   SYNC_POSTING: '请求新增知识', SYNC_CREATE_REQUESTED: '请求新增知识', SYNC_CREATE_RECEIVED: '收到业务主键',

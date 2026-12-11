@@ -95,6 +95,8 @@ final class Records {
                      @Size(max = 12000) String summary, Map<String, String> fields,
                      Map<String, List<String>> relations, @Size(max=60) String knowledgeClass,
                      @Size(max=20) List<@NotNull @Positive Integer> evidencePages) {}
+    record ReviewEvidence(@Positive int revision, @Size(max = 12000) String citation,
+                          @Size(max = 20) List<@NotNull @Positive Integer> evidencePages) {}
     record Event(String id, String entityType, String entityId, String action, String actor, long occurredAt, String note) {}
     record Dashboard(long tasks, long materials, long pendingMaterials, long pendingKnowledge, long synced, long metadata,
                      long unparsed, long readyToSync, long syncFailed, long written, long skipped, long businessRecords) {}

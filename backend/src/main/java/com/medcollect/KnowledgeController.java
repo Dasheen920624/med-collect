@@ -108,7 +108,11 @@ class KnowledgeController {
         result.put("events", events);
         var draft = store.knowledge(id);
         String note = knowledge.fields().get(KnowledgeText.SOURCE);
-        result.put("modelExcerpts", evidence.modelExcerpts(events));
+        var excerpts = evidence.modelExcerpts(events);
+        result.put("modelExcerpts", excerpts);
+        result.put("parsedEvidencePages", excerpts.stream().map(KnowledgeEvidence.ModelExcerpt::page)
+                .filter(page -> page>0).distinct().sorted().toList());
+        result.put("parsedCitation", evidence.parsedCitation(events,note));
         result.put("revisionEvidence", evidence.revisionEvidence(original,note,events));
         result.put("deliverySource", KnowledgeText.businessSource(original, note));
         result.put("deliveryCitation", KnowledgeText.businessCitation(original, note));
@@ -140,6 +144,16 @@ class KnowledgeController {
     @PutMapping("/knowledge/{id}")
     KnowledgeWorkflow.Detail edit(@PathVariable String id, @Valid @RequestBody DraftEdit input, Principal actor) {
         return workflow.edit(id, input, actor.getName());
+    }
+
+    @GetMapping("/knowledge/{id}/citation-suggestion")
+    KnowledgeCitations.Suggestion citationSuggestion(@PathVariable String id) {
+        return workflow.citationSuggestion(id);
+    }
+
+    @PutMapping("/knowledge/{id}/review-evidence")
+    KnowledgeWorkflow.Detail reviewEvidence(@PathVariable String id, @Valid @RequestBody ReviewEvidence input, Principal actor) {
+        return workflow.reviewEvidence(id, input, actor.getName());
     }
 
     @DeleteMapping("/knowledge/{id}")
