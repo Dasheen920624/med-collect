@@ -338,7 +338,36 @@ class BusinessKnowledge {
                 related.putIfAbsent(id, candidate(row, "同类标题相近"));
             }
         }
-        return related.values().stream().sorted(Comparator.comparing(Candidate::title).thenComparing(Candidate::id)).limit(12).toList();
+        if (isLiterature(category.type())) relatedLiteratureClasses(draft,material,category,doi,related);
+        return related.values().stream().sorted(Comparator.comparing((Candidate item) -> !item.basis().startsWith("其他子类"))
+                .thenComparing(Candidate::title).thenComparing(Candidate::id)).limit(12).toList();
+    }
+
+    private void relatedLiteratureClasses(Knowledge draft, Material material, KnowledgeTemplates.Category category,
+                                         String doi, Map<String,Candidate> related) {
+        // Use focused business filters across classes. Cross-class matches are kept in the review references.
+        var filters = scope(category,draft);
+        filters.remove("knowledgeClass");
+        var terms = new LinkedHashSet<>(List.of(titleQuery(draft.title()),titleQuery(material.title())));
+        terms.remove("");
+        var rows = new LinkedHashMap<String,JsonNode>();
+        for (String term : terms) {
+            filters.put("name",term);
+            cdss.search(filters,1,50).rows().forEach(row -> rows.putIfAbsent(row.path("id").asText(),row));
+        }
+        if (!doi.isBlank()) {
+            filters.remove("name");
+            filters.put("source",doi);
+            cdss.search(filters,1,50).rows().forEach(row -> rows.putIfAbsent(row.path("id").asText(),row));
+        }
+        rows.forEach((id,row) -> {
+            if (id.isBlank() || !sameKind(row,category) || inScope(row,draft,category)) return;
+            String basis = match(row,draft,material,doi);
+            if (basis != null) related.putIfAbsent(id,candidate(row,"其他子类 · " + basis));
+            else if (similarTitle(draft.title(),row.path("name").asText()) || similarTitle(material.title(),row.path("name").asText())) {
+                related.putIfAbsent(id,candidate(row,"其他子类 · 标题相近"));
+            }
+        });
     }
 
     private List<Candidate> revisionRelated(Knowledge draft, Material material, KnowledgeTemplates.Category category, String doi) {
@@ -523,11 +552,14 @@ class BusinessKnowledge {
     }
 
     private boolean inScope(JsonNode item, Knowledge draft, KnowledgeTemplates.Category category) {
-        return category.type().equals(item.path("type").asText())
-                && item.path("validFlag").asInt(1) == 1
-                && trim(category.childType()).equals(item.path("childType").asText(""))
+        return sameKind(item,category)
                 && (trim(draft.knowledgeClass()).isBlank() || draft.knowledgeClass().equals(item.path("knowledgeClass").asText(""))
                     || (legacyManualScope(category, draft) && item.path("knowledgeClass").asText("").isBlank()));
+    }
+
+    private boolean sameKind(JsonNode item, KnowledgeTemplates.Category category) {
+        return category.type().equals(item.path("type").asText()) && item.path("validFlag").asInt(1) == 1
+                && trim(category.childType()).equals(item.path("childType").asText(""));
     }
 
     private boolean legacyManualScope(KnowledgeTemplates.Category category, Knowledge draft) {

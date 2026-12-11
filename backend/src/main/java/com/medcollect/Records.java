@@ -90,13 +90,15 @@ final class Records {
         }
     }
     record DraftInput(@NotBlank @Size(max = 20) String typeCode, @Size(max = 60) String knowledgeClass,
-                      boolean useAi, java.util.UUID requestId, boolean reuseExisting, @jakarta.validation.Valid DraftTarget target) {}
+                      boolean useAi, java.util.UUID requestId, boolean reuseExisting, @jakarta.validation.Valid DraftTarget target,
+                      boolean autoClass) {}
     record DraftEdit(@Positive int revision, @NotBlank @Size(max = 100) String title,
                      @Size(max = 12000) String summary, Map<String, String> fields,
                      Map<String, List<String>> relations, @Size(max=60) String knowledgeClass,
                      @Size(max=20) List<@NotNull @Positive Integer> evidencePages) {}
     record ReviewEvidence(@Positive int revision, @Size(max = 12000) String citation,
-                          @Size(max = 20) List<@NotNull @Positive Integer> evidencePages) {}
+                          @Size(max = 20) List<@NotNull @Positive Integer> evidencePages,
+                          @Size(max = 60) String knowledgeClass) {}
     record Event(String id, String entityType, String entityId, String action, String actor, long occurredAt, String note) {}
     record Dashboard(long tasks, long materials, long pendingMaterials, long pendingKnowledge, long synced, long metadata,
                      long unparsed, long readyToSync, long syncFailed, long written, long skipped, long businessRecords) {}

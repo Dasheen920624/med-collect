@@ -21,6 +21,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
 class KnowledgeWorkflow {
+    static final String AUTO_CLASSIFIED = "AUTO_CLASSIFIED";
     private final Store store;
     private final TemplateProfiles templates;
     private final ModelService model;
@@ -175,8 +176,10 @@ class KnowledgeWorkflow {
         return new Page<>(rows, selected.total(), selected.page(), selected.size());
     }
 
-    record ParsePlan(Material material, DraftInput request, KnowledgeTemplates.Schema schema) {
+    record ParsePlan(Material material, DraftInput request, KnowledgeTemplates.Schema schema,
+                     List<KnowledgeTemplates.ClassChoice> classChoices) {
         String targetKey() { return request.target() == null ? null : request.target().key(); }
+        String classKey() { return request.autoClass() ? "AUTO" : request.knowledgeClass(); }
     }
 
     ParsePlan prepareParse(Material material, DraftInput request) {
@@ -184,21 +187,29 @@ class KnowledgeWorkflow {
         requireSource(material,request.typeCode());
         if (material.status() != MaterialStatus.APPROVED) throw conflict("请先完成原文审核");
         templates.availableForCollection(request.typeCode());
-        var schema = templates.draftSchema(request.typeCode(), request.knowledgeClass());
+        String selectedClass = trim(request.knowledgeClass());
+        if (request.autoClass() && (!request.useAi() || !selectedClass.isEmpty())) {
+            throw bad("自动匹配子类需要选择模型解析并留空手选子类");
+        }
+        if (selectedClass.isEmpty() && request.useAi()) selectedClass = nativeClass(material,request.typeCode());
+        var choices = request.useAi() && selectedClass.isEmpty() ? templates.modelClasses(request.typeCode())
+                : List.<KnowledgeTemplates.ClassChoice>of();
+        boolean automatic = selectedClass.isEmpty() && (request.autoClass() || !choices.isEmpty());
+        var schema = automatic ? templates.unclassified(request.typeCode()) : templates.draftSchema(request.typeCode(),selectedClass);
         var target = request.target();
         if (target != null && !schema.category().relations().contains(target.relation())) {
             throw bad("该知识模板不支持所选字典");
         }
         String classCode = trim(schema.knowledgeClass()).isEmpty() ? null : schema.knowledgeClass();
         return new ParsePlan(material, new DraftInput(request.typeCode(), classCode, request.useAi(),
-                request.requestId(), request.reuseExisting(), target), schema);
+                request.requestId(), request.reuseExisting(), target, automatic), schema, choices);
     }
 
     Detail create(String materialId, DraftInput request, String actor) {
         var plan = prepareParse(store.material(materialId), request);
         String id = request.requestId() == null ? id() : request.requestId().toString();
         if (request.requestId() != null) {
-            Detail existing = existingDraft(id, materialId, plan.schema(), request.useAi(), plan.targetKey());
+            Detail existing = existingDraft(id, plan);
             if (existing != null) return existing;
         }
         String attempt = id();
@@ -224,7 +235,7 @@ class KnowledgeWorkflow {
         String id = request.requestId().toString();
         boolean recovered = transactions.execute(tx -> {
             store.lockActiveMaterial(materialId);
-            Detail existing = existingDraft(id, materialId, plan.schema(), request.useAi(), plan.targetKey());
+            Detail existing = existingDraft(id, plan);
             String result = existing == null ? reusableDraft(plan) : existing.id();
             if (result == null) return false;
             finish.accept(result);
@@ -245,7 +256,7 @@ class KnowledgeWorkflow {
     }
 
     private ModelService.Analysis analyze(Material material, KnowledgeTemplates.Schema schema, DraftTarget selected,
-                                          BusinessCatalog.Option target) {
+                                          BusinessCatalog.Option target, List<KnowledgeTemplates.ClassChoice> choices) {
         var scope = new ParseScope(trim(schema.knowledgeClass()),templates.className(schema),
                 selected == null ? null : selected.relation(),target);
         var pdf = material.pdf() ? reader.pdfForAnalysis(store.bytes(material),scope) : null;
@@ -253,7 +264,7 @@ class KnowledgeWorkflow {
         if (original.isBlank() && (pdf == null || pdf.excerpts().isEmpty()) && trim(material.sourceAbstract()).isBlank()) {
             throw bad("未取得可读文字，请核验原件或手工录入摘要");
         }
-        return model.analyze(material,schema,original,scope,pdf);
+        return model.analyze(material,schema,original,scope,pdf,choices);
     }
 
     Detail reparseRevision(String id, int revision, String actor) {
@@ -265,7 +276,7 @@ class KnowledgeWorkflow {
         if (material.status() != MaterialStatus.APPROVED) throw conflict("请先完成原文审核");
         var schema = schema(knowledge);
         var selected = DraftTarget.fromKey(knowledge.parseTargetKey());
-        var analysis = analyze(material,schema,selected,resolveParseTarget(schema,selected));
+        var analysis = analyze(material,schema,selected,resolveParseTarget(schema,selected),List.of());
         Map<String, String> parsedFields = validateFields(material, schema, analysis.fields());
         String originalCitation = trim(fields(knowledge).get(KnowledgeText.SOURCE));
         var citation = originalCitation.isBlank() ? analysis.citation() : KnowledgeCitations.EMPTY;
@@ -300,18 +311,24 @@ class KnowledgeWorkflow {
 
     private MapSqlParameterSource parseKey(ParsePlan plan) {
         return new MapSqlParameterSource().addValue("material", plan.material().id())
-                .addValue("type", plan.request().typeCode()).addValue("category", plan.request().knowledgeClass(), Types.VARCHAR)
+                .addValue("type", plan.request().typeCode()).addValue("category", plan.classKey(), Types.VARCHAR)
                 .addValue("target", plan.targetKey(), Types.VARCHAR);
     }
+
+    private static final String AUTO_RESULT = """
+            EXISTS (SELECT 1 FROM mc_event e WHERE e.entity_type='KNOWLEDGE' AND e.entity_id=k.id AND e.action='AUTO_CLASSIFIED')
+            """;
+    private static final String CLASS_RESULT = "(knowledge_class=:category OR (knowledge_class IS NULL AND :category IS NULL))";
 
     private String reusableDraft(ParsePlan plan) {
         if (!plan.request().reuseExisting()) return null;
         return store.db().sql("""
-                SELECT id FROM mc_knowledge WHERE material_id=:material AND type_code=:type
-                AND (knowledge_class=:category OR (knowledge_class IS NULL AND :category IS NULL))
+                SELECT k.id FROM mc_knowledge k WHERE material_id=:material AND type_code=:type
+                AND %s
                 AND (parse_target_key=:target OR (parse_target_key IS NULL AND :target IS NULL))
                 ORDER BY created_at DESC, id DESC FETCH FIRST 1 ROW ONLY
-                """).paramSource(parseKey(plan)).query(String.class).optional().orElse(null);
+                """.formatted(plan.request().autoClass() ? AUTO_RESULT : CLASS_RESULT))
+                .paramSource(parseKey(plan)).query(String.class).optional().orElse(null);
     }
 
     record ActiveParse(String id, Long queuedAt) {}
@@ -355,8 +372,20 @@ class KnowledgeWorkflow {
         List<PdfAnalysis.Excerpt> excerpts = List.of();
         var fields = new LinkedHashMap<String,String>();
         var suggestedCitation = KnowledgeCitations.EMPTY;
+        ModelService.Classification classification = null;
         if (request.useAi()) {
-            var result = analyze(material,schema,request.target(),target);
+            var choices = plan.classChoices();
+            // These selections affect either the template fields or which original sections can support the draft.
+            if (!choices.isEmpty() && ("24".equals(request.typeCode()) || ("1".equals(request.typeCode()) && target != null))) {
+                classification = suggestClass(material,schema.category(),choices,target == null ? null : target.name(),"");
+                if (classification != null) schema = templates.schema(request.typeCode(),classification.code());
+                choices = List.of();
+            }
+            var result = analyze(material,schema,request.target(),target,choices);
+            if (result.classification() != null) {
+                classification = result.classification();
+                schema = templates.schema(request.typeCode(),classification.code());
+            }
             title = result.title();
             summary = result.summary();
             modelName = result.model();
@@ -373,13 +402,15 @@ class KnowledgeWorkflow {
         String targetKey = request.target() == null ? null : request.target().key();
         var params = new MapSqlParameterSource().addValue("id", id).addValue("material", materialId)
                 .addValue("title", title).addValue("type", schema.category().code())
-                .addValue("class", schema.knowledgeClass(), Types.VARCHAR).addValue("summary", text.summary(), Types.CLOB)
+                .addValue("class", trim(schema.knowledgeClass()).isEmpty() ? null : schema.knowledgeClass(), Types.VARCHAR)
+                .addValue("summary", text.summary(), Types.CLOB)
                 .addValue("schema", model.write(schema), Types.CLOB).addValue("fields", model.write(text.fields()), Types.CLOB)
                 .addValue("relations",model.write(links),Types.CLOB).addValue("target",targetKey,Types.VARCHAR)
                 .addValue("model", modelName, Types.VARCHAR).addValue("now", now);
         String usedModel = modelName;
         var modelExcerpts = excerpts;
         var parsedCitation = suggestedCitation;
+        var parsedClass = classification;
         try {
             return transactions.execute(tx -> {
                 store.lockActiveMaterial(materialId);
@@ -390,6 +421,7 @@ class KnowledgeWorkflow {
                       :fields, :relations, 'DRAFT', 1, :model, :now, :now,:target)
                     """).paramSource(params).update();
                 store.event("KNOWLEDGE", id, usedModel == null ? "CREATED" : "PARSED", actor, usedModel);
+                if (request.autoClass()) store.event("KNOWLEDGE",id,AUTO_CLASSIFIED,actor,parsedClass == null ? null : model.write(parsedClass));
                 evidence.generated(id,actor,1,modelExcerpts,material.pdf());
                 evidence.generatedCitation(id,actor,parsedCitation,text);
                 finish.accept(id);
@@ -398,7 +430,7 @@ class KnowledgeWorkflow {
         } catch (org.springframework.dao.DuplicateKeyException e) {
             return transactions.execute(tx -> {
                 store.lockActiveMaterial(materialId);
-                Detail existing = existingDraft(id, materialId, schema, request.useAi(),targetKey);
+                Detail existing = existingDraft(id, plan);
                 if (existing == null) throw e;
                 finish.accept(id);
                 return existing;
@@ -412,18 +444,27 @@ class KnowledgeWorkflow {
         }
     }
 
-    private Detail existingDraft(String id, String materialId, KnowledgeTemplates.Schema schema, boolean useAi, String targetKey) {
+    private Detail existingDraft(String id, ParsePlan plan) {
         var existing = store.db().sql("SELECT * FROM mc_knowledge WHERE id = :id").param("id", id)
                 .query(Knowledge.class).optional();
         if (existing.isEmpty()) return null;
         Knowledge k = existing.get();
         boolean generatedByModel = !trim(k.modelName()).isBlank();
-        if (!k.materialId().equals(materialId) || !k.typeCode().equals(schema.category().code())
-                || !java.util.Objects.equals(k.parseTargetKey(),targetKey)
-                || !trim(k.knowledgeClass()).equals(trim(schema.knowledgeClass())) || useAi != generatedByModel) {
+        boolean automatic = store.db().sql("SELECT COUNT(*) FROM mc_knowledge k WHERE id=:id AND " + AUTO_RESULT)
+                .param("id",id).query(Integer.class).single() != 0;
+        if (!k.materialId().equals(plan.material().id()) || !k.typeCode().equals(plan.request().typeCode())
+                || !java.util.Objects.equals(k.parseTargetKey(),plan.targetKey()) || automatic != plan.request().autoClass()
+                || (!automatic && !trim(k.knowledgeClass()).equals(trim(plan.schema().knowledgeClass())))
+                || plan.request().useAi() != generatedByModel) {
             throw conflict("同一解析请求已用于其他原文或模板");
         }
         return detail(id);
+    }
+
+    private String nativeClass(Material material, String typeCode) {
+        if (!"4.23 知识管理".equals(material.sourceName())) return "";
+        String[] ref = trim(material.externalRef()).split(" ",2)[0].split(":",-1);
+        return ref.length==4 && "CDSS".equals(ref[0]) && typeCode.equals(ref[1]) ? ref[3] : "";
     }
 
     Detail detail(String id) {
@@ -442,7 +483,7 @@ class KnowledgeWorkflow {
         List<Integer> pages = checkedPages(material, input.evidencePages());
         var selectedSchema = schema(knowledge);
         if (input.knowledgeClass() != null && !trim(knowledge.knowledgeClass()).equals(trim(input.knowledgeClass()))) {
-            if (knowledge.updateTargetId() != null) throw conflict("修订稿须沿用原业务知识类别");
+            if (!classificationEditable(knowledge,material)) throw conflict("稿件须沿用原业务知识类别");
             selectedSchema = templates.schema(knowledge.typeCode(), requireText(input.knowledgeClass(),"请选择知识类别"));
         }
         Map<String, String> cleanFields = validateFields(material, selectedSchema,
@@ -475,6 +516,33 @@ class KnowledgeWorkflow {
         return reader.pdfCitation(material, store.bytes(material));
     }
 
+    boolean classificationEditable(Knowledge draft, Material material) {
+        if (material.archivedAt() != null || draft.updateTargetId() != null || draft.remoteId() != null
+                || !nativeClass(material,draft.typeCode()).isEmpty()) return false;
+        return draft.status() == KnowledgeStatus.DRAFT || draft.status() == KnowledgeStatus.RETURNED
+                || (draft.status() == KnowledgeStatus.PENDING && !"24".equals(draft.typeCode()));
+    }
+
+    ModelService.Classification classificationSuggestion(String id, int revision) {
+        Knowledge draft = store.knowledge(id);
+        Material material = store.requireActive(store.material(draft.materialId()));
+        if (draft.revision() != revision || !classificationEditable(draft,material)) {
+            throw conflict("稿件状态或版本已变更，请刷新后核对知识子类");
+        }
+        var schema = schema(draft);
+        var choices = templates.modelClasses(draft.typeCode());
+        var selected = DraftTarget.fromKey(draft.parseTargetKey());
+        var target = selected == null ? null : resolveParseTarget(schema,selected);
+        return suggestClass(material,schema.category(),choices,target == null ? null : target.name(),draft.summary());
+    }
+
+    private ModelService.Classification suggestClass(Material material, KnowledgeTemplates.Category category,
+                                                    List<KnowledgeTemplates.ClassChoice> choices, String targetName, String summary) {
+        if (choices.isEmpty()) return null;
+        String original = material.pdf() ? reader.pdfForClassifying(store.bytes(material)) : store.extractedText(material);
+        return model.classify(material,category,original,targetName,summary,choices);
+    }
+
     @Transactional
     Detail reviewEvidence(String id, ReviewEvidence input, String actor) {
         Knowledge observed = store.knowledge(id);
@@ -487,14 +555,26 @@ class KnowledgeWorkflow {
         List<Integer> pages = checkedPages(material, input.evidencePages());
         String citation = input.citation() == null ? trim(values.get(KnowledgeText.SOURCE)) : trim(input.citation());
         boolean citationChanged = !citation.equals(trim(values.get(KnowledgeText.SOURCE)));
-        if (!citationChanged && pages == null) return detail(id);
+        String classCode = input.knowledgeClass() == null ? draft.knowledgeClass() : trim(input.knowledgeClass());
+        boolean classChanged = !trim(classCode).equals(trim(draft.knowledgeClass()));
+        if (!citationChanged && !classChanged && pages == null) return detail(id);
+        String schemaJson = draft.templateJson();
+        if (classChanged) {
+            if (!classificationEditable(draft,material)) throw conflict("当前稿件须沿用原业务知识类别");
+            var current = templates.schema(draft.typeCode(),requireText(classCode,"请选择目标知识子类"));
+            schemaJson = model.write(current);
+        }
         if (citation.isBlank()) values.remove(KnowledgeText.SOURCE);
         else values.put(KnowledgeText.SOURCE, citation);
         changed(store.db().sql("""
-                UPDATE mc_knowledge SET fields_json=:fields, revision=revision+1, updated_at=:now
+                UPDATE mc_knowledge SET fields_json=:fields, knowledge_class=:classCode, template_json=:schema,
+                  revision=revision+1, updated_at=:now
                 WHERE id=:id AND revision=:revision AND status='PENDING'
                 """).param("fields",model.write(values),Types.CLOB).param("id",id)
+                .param("classCode",classCode,Types.VARCHAR).param("schema",schemaJson,Types.CLOB)
                 .param("revision",input.revision()).param("now",store.now()).update());
+        if (classChanged) store.event("KNOWLEDGE",id,"REVIEW_CLASS_CHANGED",actor,
+                DocumentReader.withDefault(draft.knowledgeClass(),"未分配")+" → "+classCode);
         if (citationChanged) store.event("KNOWLEDGE",id,"REVIEW_CITATION_EDITED",actor,citation);
         if (pages != null && material.pdf()) evidence.revised(id,actor,pages);
         return detail(id);
@@ -541,6 +621,9 @@ class KnowledgeWorkflow {
         Material material = store.lockActiveMaterial(existing.materialId());
         requireText(existing.summary(), "请填写摘要后再提交审核");
         var schema = schema(existing);
+        if (schema.category().classRequired() && trim(existing.knowledgeClass()).isBlank()) {
+            throw bad("请核对并选择业务知识子类后再提交审核");
+        }
         requireManualQuality(existing, material);
         validateBusinessValues(existing,false);
         if (!material.pdf() && !schema.rules().isEmpty()) {

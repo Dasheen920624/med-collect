@@ -112,7 +112,7 @@ class ParseJobs {
                 VALUES (:id,:material,'QUEUED',:now,:now,:actor,:request,:type,:category,:target)
                 """).param("id", id).param("material", materialId).param("now", now).param("actor", actor)
                 .param("request", model.write(new Entry(plan.request(), label.strip())), Types.CLOB)
-                .param("type", plan.request().typeCode()).param("category", plan.request().knowledgeClass(), Types.VARCHAR)
+                .param("type", plan.request().typeCode()).param("category", plan.classKey(), Types.VARCHAR)
                 .param("target", plan.targetKey(), Types.VARCHAR).update();
     }
 

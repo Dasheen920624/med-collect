@@ -113,6 +113,10 @@ class KnowledgeController {
         result.put("parsedEvidencePages", excerpts.stream().map(KnowledgeEvidence.ModelExcerpt::page)
                 .filter(page -> page>0).distinct().sorted().toList());
         result.put("parsedCitation", evidence.parsedCitation(events,note));
+        result.put("parsedClassification",events.stream().filter(event -> KnowledgeWorkflow.AUTO_CLASSIFIED.equals(event.action())
+                && event.note()!=null && !event.note().isBlank()).findFirst()
+                .map(event -> model.read(event.note(),ModelService.Classification.class)).orElse(null));
+        result.put("classificationEditable",workflow.classificationEditable(draft,original));
         result.put("revisionEvidence", evidence.revisionEvidence(original,note,events));
         result.put("deliverySource", KnowledgeText.businessSource(original, note));
         result.put("deliveryCitation", KnowledgeText.businessCitation(original, note));
@@ -149,6 +153,11 @@ class KnowledgeController {
     @GetMapping("/knowledge/{id}/citation-suggestion")
     KnowledgeCitations.Suggestion citationSuggestion(@PathVariable String id) {
         return workflow.citationSuggestion(id);
+    }
+
+    @PostMapping("/knowledge/{id}/classification-suggestion")
+    ModelService.Classification suggestClass(@PathVariable String id, @Valid @RequestBody Change input) {
+        return workflow.classificationSuggestion(id, input.revision());
     }
 
     @PutMapping("/knowledge/{id}/review-evidence")

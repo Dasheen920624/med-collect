@@ -146,6 +146,15 @@ class DocumentReader {
         }
     }
 
+    String pdfForClassifying(byte[] data) {
+        try (var pdf = Loader.loadPDF(data)) {
+            return limit(PdfAnalysis.pages(pdf, false, 4).stream().map(PdfAnalysis.Page::text)
+                    .collect(java.util.stream.Collectors.joining("\n")), 8_000);
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
     int pdfPageCount(byte[] data) {
         try (var pdf = Loader.loadPDF(data)) {
             return pdf.getNumberOfPages();

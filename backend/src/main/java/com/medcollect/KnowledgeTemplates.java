@@ -24,6 +24,7 @@ class KnowledgeTemplates {
     record Category(String code, String name, String type, String childType, String classRoot,
                     boolean classRequired, String templateKey, List<String> relations) {}
     record ClassOption(String code, String name, String parent) {}
+    record ClassChoice(String code, String path) {}
     record Field(String id, String label, boolean property, boolean dictionary, String dictName) {}
     record Rule(@jakarta.validation.constraints.Size(max = 1000) String instruction, boolean required) {}
     record Schema(Category category, String knowledgeClass, String summaryKey, List<Field> fields, ObjectNode layout,
@@ -178,6 +179,22 @@ class KnowledgeTemplates {
         return List.of();
     }
 
+    List<ClassChoice> modelClasses(String code) {
+        var directory = classes(code);
+        if (directory.size() < 2) return List.of();
+        String root = rootCode(category(code).classRoot());
+        var byCode = new LinkedHashMap<String,ClassOption>();
+        directory.forEach(item -> byCode.put(item.code(),item));
+        return directory.stream().filter(item -> !root.equals(item.code())).map(item -> {
+            var path = new ArrayList<String>();
+            var visited = new java.util.HashSet<String>();
+            for (ClassOption node = item; node != null && visited.add(node.code()); node = byCode.get(node.parent())) {
+                path.addFirst(node.name());
+            }
+            return new ClassChoice(item.code(),String.join(" › ",path));
+        }).toList();
+    }
+
     void validateClass(Category category, String classCode, boolean live) {
         String value = trim(classCode);
         if (value.isBlank()) {
@@ -217,9 +234,17 @@ class KnowledgeTemplates {
     Schema schema(String typeCode, String classCode) {
         var category = category(typeCode);
         validateClass(category, classCode, false);
+        return layout(category, trim(classCode));
+    }
+
+    Schema unclassified(String typeCode) {
+        return layout(category(typeCode), "");
+    }
+
+    private Schema layout(Category category, String classCode) {
         var synced = catalog.current();
         JsonNode live = synced == null ? currentTemplates() : synced.templates();
-        String key = typeCode.equals("24") ? classCode : category.templateKey();
+        String key = category.code().equals("24") ? classCode : category.templateKey();
         JsonNode template = live.path(key);
         if (!template.isObject()) template = snapshot.path(key);
         if (!template.isObject()) template = live.path("9999");

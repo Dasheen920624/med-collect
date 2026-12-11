@@ -894,7 +894,11 @@ class WorkflowIntegrationTest {
         var outside = businessRecord("outside-selected-category", title, source);
         outside.put("knowledgeClass", "170103");
         BUSINESS_RECORDS.put("outside-selected-category", outside);
-        var approved = compareAndApprove(endpoint, pending.path("revision").asInt(), "CREATE");
+        var review = postBody(endpoint + "/sync-review", Map.of("revision", pending.path("revision").asInt()));
+        assertThat(review.path("operation").asText()).isEqualTo("CREATE");
+        assertThat(review.path("related").findValuesAsText("id")).contains("outside-selected-category");
+        var approved = postBody(endpoint + "/decision", Map.of("revision",currentRevision(endpoint),"approved",true,
+                "reviewId",review.path("id").asText(),"acceptSimilar",true));
 
         String target = "late-title-match";
         BUSINESS_RECORDS.put(target, businessRecord(target, "LEGACY-JOURNAL: TITLE CHECK!", source));
@@ -906,6 +910,73 @@ class WorkflowIntegrationTest {
         var compared = postBody(endpoint + "/sync-review", Map.of("revision", stale.path("revision").asInt()));
         assertThat(compared.path("target").path("id").asText()).isEqualTo(target);
         assertThat(compared.path("target").path("basis").asText()).isEqualTo("类别及标题一致");
+    }
+
+    @Test
+    void assignsACatalogSubclassInQueuedParsingAndKeepsReviewClassificationEditable() throws Exception {
+        String title = "Endocrine guide classification fixture";
+        String doi = "10.5555/endocrine-guide-classification";
+        var uploaded = body(mvc.perform(multipart("/api/materials/upload")
+                .file(new MockMultipartFile("file","classification.pdf","application/pdf",pdf("Endocrine study evidence from the original.")))
+                .param("title",title).param("sourceUrl","https://example.org/original/"+doi)
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String materialId = uploaded.path("materialId").asText();
+        String material = "/api/materials/"+materialId;
+        fixtureAuthority(materialId);
+        postBody(material+"/decision",Map.of("revision",1,"approved",true));
+        String requestId = java.util.UUID.randomUUID().toString();
+        var parse = Map.of("typeCode","17","useAi",true,"autoClass",true,"reuseExisting",true,"requestId",requestId);
+        enqueue(material+"/parse-jobs",Map.of("entries",List.of(Map.of("label","临床指南 / 模型自动匹配子类","draft",parse))));
+        var job = awaitParse(material+"/parse-jobs",requestId,"COMPLETED");
+        String endpoint = "/api/knowledge/"+job.path("resultId").asText();
+        var result = getBody(endpoint);
+        assertThat(result.path("knowledge").path("knowledgeClass").asText()).isEqualTo("1705");
+        assertThat(result.path("parsedClassification").path("path").asText()).contains("内分泌科");
+        var prompt = json.readTree(json.readTree(MODEL_REQUEST.get()).path("messages").get(1).path("content").asText());
+        assertThat(prompt.path("classChoices").findValuesAsText("code")).contains("1705","170506").doesNotContain("17");
+        assertThat(postBody(material+"/drafts",parse).path("id").asText()).isEqualTo(requestId);
+
+        var other = businessRecord("classified-guide-legacy","Earlier title with the same identifier","DOI "+doi);
+        other.put("type","17");
+        other.put("source","DOI "+doi);
+        BUSINESS_RECORDS.put(other.get("id"),other);
+        var pending = postBody(endpoint+"/submit", Map.of("revision",1));
+        var review = postBody(endpoint+"/sync-review", Map.of("revision",pending.path("revision").asInt()));
+        assertThat(review.path("operation").asText()).isEqualTo("CREATE");
+        assertThat(review.path("related").get(0).path("basis").asText()).contains("其他子类", "DOI 一致");
+        assertThat(review.path("target").isNull()).isTrue();
+        int revision=currentRevision(endpoint);
+        var suggestion=postBody(endpoint+"/classification-suggestion",Map.of("revision",revision));
+        assertThat(suggestion.path("code").asText()).isEqualTo("1705");
+        var corrected=putBody(endpoint+"/review-evidence",Map.of("revision",revision,"knowledgeClass","170506"));
+        assertThat(corrected.path("id").asText()).isEqualTo(requestId);
+        assertThat(corrected.path("status").asText()).isEqualTo("PENDING");
+        assertThat(corrected.path("knowledgeClass").asText()).isEqualTo("170506");
+        assertThat(corrected.path("summary")).isEqualTo(result.path("knowledge").path("summary"));
+        assertThat(getBody(endpoint).path("syncReview").isNull()).isTrue();
+        assertThat(postBody(material+"/drafts",parse).path("id").asText()).isEqualTo(requestId);
+        var reuse = new LinkedHashMap<String,Object>(parse);
+        reuse.put("requestId",java.util.UUID.randomUUID().toString());
+        assertThat(postBody(material+"/drafts",reuse).path("id").asText()).isEqualTo(requestId);
+        assertThat(BUSINESS_RECORDS.get(other.get("id"))).containsEntry("knowledgeClass","17");
+    }
+
+    @Test
+    void keepsTheParsedDraftWhenTheProposedSubclassIsOutsideTheCatalog() throws Exception {
+        String title = "Endocrine guide classification fixture without a valid class";
+        var uploaded = body(mvc.perform(multipart("/api/materials/upload")
+                .file(new MockMultipartFile("file","unclassified.pdf","application/pdf",pdf("A different study excerpt.")))
+                .param("title",title).with(user("collector").roles("ADMIN")).with(csrf())));
+        String material = "/api/materials/"+uploaded.path("materialId").asText();
+        postBody(material+"/decision",Map.of("revision",1,"approved",true));
+        var parsed=postBody(material+"/drafts",Map.of("typeCode","17","useAi",true));
+        assertThat(parsed.path("knowledgeClass").isNull()).isTrue();
+        assertThat(parsed.path("summary").asText()).isNotEmpty();
+        String endpoint="/api/knowledge/"+parsed.path("id").asText();
+        mvc.perform(post(endpoint+"/submit").contentType(MediaType.APPLICATION_JSON).content("{\"revision\":1}")
+                .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isBadRequest());
+        var edited=putBody(endpoint,Map.of("revision",1,"knowledgeClass","1705","title",title,"summary",parsed.path("summary").asText()));
+        assertThat(postBody(endpoint+"/submit",Map.of("revision",edited.path("revision").asInt())).path("status").asText()).isEqualTo("PENDING");
     }
 
     @Test
@@ -2141,6 +2212,12 @@ class WorkflowIntegrationTest {
                         }
                         case "/v1/chat/completions" -> {
                             MODEL_REQUEST.set(new String(request, StandardCharsets.UTF_8));
+                            if (MODEL_REQUEST.get().contains("Endocrine guide classification fixture")) {
+                                String classCode = MODEL_REQUEST.get().contains("without a valid class") ? "179999" : "1705";
+                                yield Map.of("choices",List.of(Map.of("finish_reason","stop","message",Map.of("content",WIRE.writeValueAsString(
+                                        Map.of("title","Endocrine guide classification fixture","summary","Reviewed original evidence.",
+                                                "suggestedClassCode",classCode,"classReason","Endocrine topic","fields",Map.of(),"evidenceIds",List.of(1)))))));
+                            }
                             if (MODEL_REQUEST.get().contains("focused-fixture")) {
                                 var focus = WIRE.readTree(WIRE.readTree(request).path("messages").get(1).path("content").asText());
                                 int page = focus.path("knowledgeClassCode").asText().equals("1001") ? 2 : 3;
@@ -2357,6 +2434,8 @@ class WorkflowIntegrationTest {
                 .filter(row -> filters.get("id") == null || filters.get("id").equals(row.get("id")))
                 .filter(row -> filters.get("validFlag") == null || filters.get("validFlag").equals(row.getOrDefault("validFlag","1")))
                 .filter(row -> filters.get("knowledgeClass") == null || filters.get("knowledgeClass").equals(row.get("knowledgeClass")))
+                .filter(row -> row.getOrDefault("source", "").toLowerCase(java.util.Locale.ROOT)
+                        .contains(filters.getOrDefault("source", "").toLowerCase(java.util.Locale.ROOT)))
                 .filter(row -> row.get("name").toLowerCase(java.util.Locale.ROOT)
                         .contains(filters.getOrDefault("name", "").toLowerCase(java.util.Locale.ROOT))).toList();
         return Map.of("code", 0, "success", true, "data", matching, "total", matching.size());

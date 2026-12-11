@@ -94,8 +94,12 @@ const classes = ref([])
 const chosen = ref({ typeCode: '', knowledgeClasses: [] })
 const loadingClasses = ref(false), classError = ref('')
 const queue = ref([])
+const automaticClass = computed(() => classes.value.length > 1 && !chosen.value.knowledgeClasses.length)
 const canAdd = computed(() => category.value && !loadingClasses.value && !classError.value &&
-  (!category.value.classRequired || chosen.value.knowledgeClasses.length))
+  (!category.value.classRequired || chosen.value.knowledgeClasses.length || automaticClass.value))
+const canHandDraft = computed(() => !queue.value.some(row => row.autoClass) && (chosen.value.typeCode
+  ? canAdd.value && (!category.value.classRequired || chosen.value.knowledgeClasses.length)
+  : queue.value.length > 0))
 const selectedClasses = computed(() => classes.value.filter(entry => chosen.value.knowledgeClasses.includes(entry.code)))
 function requestId() {
   const bytes = crypto.getRandomValues(new Uint8Array(16))
@@ -104,19 +108,20 @@ function requestId() {
   const hex = Array.from(bytes,b => b.toString(16).padStart(2,'0')).join('')
   return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-')
 }
-function addTemplate() {
+function addTemplate(useAi = true) {
   if (!canAdd.value) return true
   const { typeCode, knowledgeClasses } = chosen.value
+  const autoClass = useAi && automaticClass.value
   const additions = []
   const targets = targetValues.value.length ? targetValues.value : [null]
   for (const knowledgeClass of knowledgeClasses.length ? knowledgeClasses : ['']) {
-    const sub = classes.value.find(entry => entry.code === knowledgeClass)?.name
+    const sub = autoClass ? '模型自动匹配子类' : classes.value.find(entry => entry.code === knowledgeClass)?.name
     for (const value of targets) {
       const target=value ? {relation:targetRelation.value,value} : null
-      if (queue.value.some(row=>row.typeCode===typeCode && row.knowledgeClass===knowledgeClass
+      if (queue.value.some(row=>row.typeCode===typeCode && row.knowledgeClass===knowledgeClass && row.autoClass===autoClass
          && row.target?.relation===target?.relation && row.target?.value===target?.value)) continue
       const label=[category.value.name,sub,target && (targetNames.value[value] || value)].filter(Boolean).join(' / ')
-      additions.push({ typeCode, knowledgeClass, target, label, requestId:requestId() })
+      additions.push({ typeCode, knowledgeClass, target, autoClass, label, requestId:requestId() })
     }
   }
   if (queue.value.length + additions.length > 50) {
@@ -333,7 +338,8 @@ async function review(approved) {
 }
 
 async function draft(useAi) {
-  if (!addTemplate() || !queue.value.length) return
+  if (!useAi && !canHandDraft.value) return
+  if (!addTemplate(useAi) || !queue.value.length) return
   busy.value = true
   panelError.value = ''
   const materialId = item.value.material.id
@@ -596,7 +602,7 @@ watch(() => props.subjectId, () => {
         <fieldset v-if="chosen.typeCode" class="subclass-choice">
           <legend>知识子类</legend>
           <details v-if="classes.length">
-            <summary>{{ selectedClasses.length ? '已选 '+selectedClasses.length+' 项' : '选择知识子类（可多选）' }}</summary>
+            <summary>{{ selectedClasses.length ? '已选 '+selectedClasses.length+' 项' : '模型自动匹配（可手选多项）' }}</summary>
             <div class="subclass-options">
               <label v-for="entry in classes" :key="entry.code" class="check">
                 <input v-model="chosen.knowledgeClasses" type="checkbox" :value="entry.code" :disabled="busy" />{{ entry.name }}（{{ entry.code }}）
@@ -615,19 +621,19 @@ watch(() => props.subjectId, () => {
           <option v-for="key in targetKeys" :key="key" :value="key">{{ relations[key] || key }}</option></select></label>
         <BusinessRelation :key="chosen.typeCode+'/'+targetRelation" :type="chosen.typeCode" :relation="targetRelation"
           :label="relations[targetRelation] || targetRelation" v-model="targetValues" :editable="!busy" @choose="o=>targetNames[o.value]=o.name"/>
-        <small class="muted">每个子类和对象组合单独建稿。未选对象时，每个子类按整篇原文建稿。</small>
+        <small class="muted">{{ automaticClass ? '模型按原文和每个解析对象匹配子类，分别建稿。' : '每个子类和对象组合单独建稿。未选对象时，每个子类按整篇原文建稿。' }}</small>
       </fieldset>
       <ul v-if="queue.length" class="simple-list"><li v-for="row in queue" :key="row.requestId">
         <strong>{{ row.label }}</strong><span>待提交</span>
         <button class="link" :disabled="busy" @click="queue=queue.filter(r => r !== row)">移除</button>
       </li></ul>
       <div class="actions">
-        <button class="button secondary" :disabled="busy || !canAdd" @click="addTemplate">加入解析列表</button>
-        <button v-if="canAdd && selectedClasses.length<2" class="link" :disabled="busy"
+        <button class="button secondary" :disabled="busy || !canAdd" @click="addTemplate()">加入解析列表</button>
+        <button v-if="canAdd && (!category.classRequired || selectedClasses.length===1) && selectedClasses.length<2" class="link" :disabled="busy"
           @click="emit('navigate','templates',chosen.typeCode + ':' + (chosen.knowledgeClasses[0] || ''))">查看模板</button>
         <button v-for="entry in selectedClasses.length>1 ? selectedClasses : []" :key="entry.code" class="link" :disabled="busy"
           @click="emit('navigate','templates',chosen.typeCode + ':' + entry.code)">查看{{ entry.name }}模板</button>
-        <button class="button secondary" :disabled="busy || (!canAdd && !queue.length)" @click="draft(false)">手工建稿</button>
+        <button class="button secondary" :disabled="busy || !canHandDraft" @click="draft(false)">手工建稿</button>
         <button class="button primary" :disabled="busy || (!canAdd && !queue.length)" @click="draft(true)">
           <Sparkles :size="17" /> {{ busy ? '正在提交…' : '模型解析' }}
         </button>

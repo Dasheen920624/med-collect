@@ -5,6 +5,7 @@ import static com.medcollect.Support.*;
 import com.medcollect.KnowledgeTemplates.Rule;
 import java.sql.Types;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -39,6 +40,10 @@ class TemplateProfiles {
         return schema(code, templates.draftClass(code, selected));
     }
 
+    List<KnowledgeTemplates.ClassChoice> modelClasses(String code) { return templates.modelClasses(code); }
+
+    KnowledgeTemplates.Schema unclassified(String code) { return withSavedRules(templates.unclassified(code)); }
+
     String className(KnowledgeTemplates.Schema schema) {
         if (trim(schema.knowledgeClass()).isEmpty()) return "";
         return templates.classes(schema.category().code()).stream()
@@ -47,7 +52,10 @@ class TemplateProfiles {
     }
 
     KnowledgeTemplates.Schema schema(String code, String knowledgeClass) {
-        var base = templates.schema(code, knowledgeClass);
+        return withSavedRules(templates.schema(code, knowledgeClass));
+    }
+
+    private KnowledgeTemplates.Schema withSavedRules(KnowledgeTemplates.Schema base) {
         return store.db().sql("SELECT rules_json, revision FROM mc_template_profile WHERE profile_key = :key")
                 .param("key", key(base)).query(Saved.class).optional()
                 .map(saved -> withRules(base, model.read(saved.rulesJson(), RuleSet.class).rules(),

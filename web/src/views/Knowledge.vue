@@ -32,6 +32,7 @@ const showResultRelations=ref(false)
 const bodyPane = ref(null), metadata = ref(null)
 const citationInput = ref(null)
 const suggestedCitation = ref(null), citationMessage = ref('')
+const classificationInput = ref(null), suggestedClass = ref(null), classificationMessage = ref('')
 const sourceWidth=ref(48)
 function setWidth(value) { sourceWidth.value=Math.max(30,Math.min(70,value)) }
 function resizePanes(event) {
@@ -183,6 +184,7 @@ const removeReason = ref('')
 const acceptSimilar = ref(false)
 const issue = ref('')
 const panelIssue = ref('')
+const comparisonIssue = ref('')
 const advice = ref(null)
 const adviceBusy = ref(false), adviceIssue = ref('')
 let adviceRequest = 0
@@ -198,16 +200,22 @@ const archived = computed(() => !!content.value?.material.archivedAt)
 const pending = computed(() => !archived.value && draft.value?.status === 'PENDING')
 const editable = computed(() => !resultsView.value && !archived.value && ['DRAFT', 'RETURNED'].includes(draft.value?.status))
 const canEditEvidence = computed(() => editable.value || (!resultsView.value && pending.value))
+const canEditClass = computed(() => canEditEvidence.value && content.value?.classificationEditable)
+const classChanged = computed(() => canEditClass.value && (form.value?.knowledgeClass || '') !== (draft.value?.knowledgeClass || ''))
+const selectedClassification = computed(() => {
+  const selection = suggestedClass.value || content.value?.parsedClassification
+  return selection?.code === form.value?.knowledgeClass ? selection : null
+})
 const citationChanged = computed(() => (form.value?.fields.laiyuan || '').trim() !== (draft.value?.fields.laiyuan || '').trim())
 const pagesChanged = computed(() => isPdf.value && evidencePageInput.value !== displayedEvidencePages.value)
-const pendingEvidenceChanged = computed(() => pending.value && (citationChanged.value || pagesChanged.value))
+const pendingReviewChanged = computed(() => pending.value && (citationChanged.value || pagesChanged.value || classChanged.value))
 const parsedCitation = computed(() => {
   const suggestion = suggestedCitation.value || content.value?.parsedCitation
   return suggestion && form.value?.fields.laiyuan?.includes(suggestion.citation) ? suggestion : null
 })
 const removableDraft = computed(() => props.session.admin && !archived.value && draft.value?.status === 'DRAFT'
   && !draft.value.remoteId && !draft.value.syncPhase && !draft.value.updateTargetId)
-const changedFields = computed(() => pendingEvidenceChanged.value || (editable.value && form.value && (form.value.title !== draft.value.title
+const changedFields = computed(() => pendingReviewChanged.value || (editable.value && form.value && (form.value.title !== draft.value.title
   || form.value.knowledgeClass !== (draft.value.knowledgeClass || '') || form.value.summary !== (draft.value.summary || '') || JSON.stringify(form.value.fields) !== JSON.stringify(draft.value.fields)
   || pagesChanged.value
   || Object.entries(form.value.relations).some(([k,v]) => JSON.stringify(v) !== JSON.stringify(draft.value.relations[k] || [])))))
@@ -297,6 +305,7 @@ function setDraft(data, resetNote) {
     ++adviceRequest
     advice.value = null; adviceBusy.value = false; adviceIssue.value = ''
     suggestedCitation.value = null; citationMessage.value = ''
+    suggestedClass.value = null; classificationMessage.value = ''; comparisonIssue.value = ''
     acceptSimilar.value = false
   }
   content.value = data
@@ -369,15 +378,16 @@ async function openDraft(id, page) {
 }
 
 async function compare(targetId, manual = false) {
-  if (pendingEvidenceChanged.value) return
+  if (pendingReviewChanged.value) return
   busy.value = true
   panelIssue.value = ''
+  comparisonIssue.value = ''
   const { id, revision } = draft.value
   try {
     await send('/knowledge/' + id + '/sync-review', { revision, targetId, manual })
     setDraft(await api('/knowledge/' + id), false)
     await load(table.value.page)
-  } catch (e) { panelIssue.value = e.message }
+  } catch (e) { comparisonIssue.value = e.message }
   finally { busy.value = false }
 }
 
@@ -460,22 +470,41 @@ async function extractCitation() {
   finally { busy.value = false }
 }
 
-async function showCitation() {
+async function showReviewField(field) {
   if (reading.value === 'source') {
     reading.value = 'split'
     await nextTick()
   }
-  citationInput.value?.focus()
+  field?.focus()
+}
+
+async function suggestClassification() {
+  busy.value = true
+  classificationMessage.value = ''
+  try {
+    const result = await send('/knowledge/' + draft.value.id + '/classification-suggestion', { revision: draft.value.revision })
+    if (!result?.code) {
+      classificationMessage.value = '模型未找到明确的子类，请按原文选择。'
+      return
+    }
+    if (!classOptions.value.some(option => option.code === result.code)) {
+      classOptions.value = await api('/categories/' + draft.value.typeCode + '/classes')
+    }
+    suggestedClass.value = result
+    form.value.knowledgeClass = result.code
+  } catch (e) { classificationMessage.value = e.message }
+  finally { busy.value = false }
 }
 
 async function saveReviewEvidence() {
-  if (busy.value || !pendingEvidenceChanged.value) return
+  if (busy.value || !pendingReviewChanged.value) return
   busy.value = true
   panelIssue.value = ''
   const id = draft.value.id
   try {
     await send('/knowledge/' + id + '/review-evidence', {
-      revision: draft.value.revision, citation: form.value.fields.laiyuan, evidencePages: inputPages()
+      revision: draft.value.revision, citation: form.value.fields.laiyuan, evidencePages: inputPages(),
+      knowledgeClass: classChanged.value ? form.value.knowledgeClass : undefined
     }, 'PUT')
     setDraft(await api('/knowledge/' + id), false)
     await load(table.value.page)
@@ -712,7 +741,7 @@ watch(() => props.detail, applyDetail)
         @page="showOriginalPage" @find="locateEvidence" />
       <details ref="metadata" data-chapter="info" class="review-metadata"><summary>资料信息</summary>
         <dl class="metadata"><div><dt>来源原文</dt><dd><OriginalLink :material="content.material"/></dd></div>
-          <div><dt>知识类别</dt><dd>{{ draft.schema.category.name }} {{ classLabel || draft.knowledgeClass }}</dd></div>
+          <div><dt>知识类别</dt><dd>{{ draft.schema.category.name }} · {{ classLabel || draft.knowledgeClass || '子类待确认' }}</dd></div>
           <div><dt>知识出处</dt><dd>{{ form.fields.laiyuan || content.material.citation || '待核实' }}</dd></div>
           <div><dt>生成方式</dt><dd>{{ draft.modelName || '手工建稿' }}</dd></div></dl></details>
       <details v-if="Object.values(draft.relations).some(v=>v.length)" :key="draft.id" class="review-metadata" @toggle="showResultRelations=$event.target.open">
@@ -778,9 +807,17 @@ watch(() => props.detail, applyDetail)
       </ul>
       <label v-if="content.material.formatCode!=='PDF' && (editable || form.fields.references)">参考文献<textarea v-model="form.fields.references" rows="2" maxlength="12000" :readonly="!editable"></textarea></label>
       <h3>知识正文</h3>
-      <label v-if="editable && !draft.updateTargetId && classOptions.length">目标知识类别<select v-model="form.knowledgeClass">
-        <option value="" disabled>请选择业务类别</option><option v-for="c in classOptions" :key="c.code" :value="c.code">{{ c.name }} · {{ c.code }}</option>
-      </select></label>
+      <div v-if="canEditClass && classOptions.length" class="form-grid">
+        <label>目标知识子类<select ref="classificationInput" v-model="form.knowledgeClass" :disabled="busy">
+          <option value="" disabled>请选择业务知识子类</option><option v-for="c in classOptions" :key="c.code" :value="c.code">{{ c.name }} · {{ c.code }}</option>
+        </select></label>
+        <div class="toolbar">
+          <button v-if="classOptions.length>1" type="button" class="button secondary" :disabled="busy" @click="suggestClassification"><Sparkles :size="16" /> 模型匹配子类</button>
+          <small v-if="selectedClassification" class="muted">模型建议 {{ selectedClassification.path }}<template v-if="selectedClassification.reason"> · {{ selectedClassification.reason }}</template></small>
+          <small v-else-if="!form.knowledgeClass && draft.schema.category.classRequired" class="muted">请核对并选择子类后提交审核。</small>
+        </div>
+        <p v-if="classificationMessage" class="message" role="status">{{ classificationMessage }}</p>
+      </div>
       <label>标题<input v-model="form.title" required maxlength="100" :readonly="!editable" /></label>
       <label>摘要<textarea v-model="form.summary" rows="7" maxlength="12000" :readonly="!editable"></textarea></label>
       <p v-if="!archived && content.material.formatCode === 'PDF'" class="muted">同步时保留摘要，并绑定 PDF 原件。</p>
@@ -808,12 +845,17 @@ watch(() => props.detail, applyDetail)
     <section v-if="canCompare || review || linkedRecord" class="form-section form-grid" aria-label="同步前查重与差异">
       <div class="toolbar">
         <h3 ref="comparisonHeading" tabindex="-1">同步前查重与差异</h3>
-        <button v-if="canCompare" class="button secondary" :disabled="busy || pendingEvidenceChanged" @click="compare()">
+        <button v-if="canCompare" class="button secondary" :disabled="busy || pendingReviewChanged" @click="compare()">
           <Search :size="16" /> {{ review ? '重新查重' : '核对重复与相似资料' }}
         </button>
       </div>
       <p v-if="canCompare && !review" class="muted">审核前核对业务系统现有知识。</p>
-      <BusinessTargetPicker v-if="canCompare && !draft.updateTargetId && draft.knowledgeClass" :key="draft.id" :draft-id="draft.id" :busy="busy || pendingEvidenceChanged" @select="id => compare(id,true)" />
+      <div v-if="comparisonIssue" class="message error" role="alert">
+        <p>{{ comparisonIssue }}</p>
+        <button v-if="canEditClass && classOptions.length && /候选范围过大|类别字典/.test(comparisonIssue)" type="button" class="link"
+          @click="showReviewField(classificationInput)">核对目标知识子类</button>
+      </div>
+      <BusinessTargetPicker v-if="canCompare && !draft.updateTargetId && draft.knowledgeClass" :key="draft.id" :draft-id="draft.id" :busy="busy || pendingReviewChanged" @select="id => compare(id,true)" />
       <BusinessReference v-if="linkedRecord" :key="draft.id + '/' + linkedRecord.id" :draft-id="draft.id" :candidate="linkedRecord" />
       <template v-if="review">
         <p v-if="pending && review.operation === 'CREATE' && !review.similarityChecked" class="message">这份稿件已有查重记录，请重新查重以补查相似资料。</p>
@@ -825,12 +867,12 @@ watch(() => props.detail, applyDetail)
         <div v-if="pending && review.qualityIssues?.length" class="message error" role="alert">
           <strong>审批前需补正</strong>
           <ul><li v-for="problem in review.qualityIssues" :key="problem">{{ problem }}</li></ul>
-          <button v-if="!content.deliverySource" type="button" class="link" @click="showCitation">补录知识出处</button>
+          <button v-if="!content.deliverySource" type="button" class="link" @click="showReviewField(citationInput)">补录知识出处</button>
         </div>
         <ul v-if="review.operation === 'CHOOSE'" class="business-references">
           <li v-for="candidate in review.candidates" :key="review.id + '/' + candidate.id">
             <BusinessReference :draft-id="draft.id" :candidate="candidate" />
-            <button v-if="canCompare && !declined" class="button secondary" :disabled="busy || pendingEvidenceChanged" @click="compare(candidate.id)">选择并对比</button>
+            <button v-if="canCompare && !declined" class="button secondary" :disabled="busy || pendingReviewChanged" @click="compare(candidate.id)">选择并对比</button>
           </li>
         </ul>
         <BusinessReference v-if="review.target" :key="review.id + '/' + review.target.id" :draft-id="draft.id" :candidate="review.target" />
@@ -903,13 +945,15 @@ watch(() => props.detail, applyDetail)
       <button v-if="resultsView" class="button primary" @click="step('review')">{{ ['DRAFT','PENDING','RETURNED'].includes(draft.status)?'继续审核':draft.status==='SYNCED'?'查看同步结果':'查看审核详情' }}</button>
       <template v-else-if="editable">
         <button class="button secondary" form="knowledge-form" :disabled="busy">保存草稿</button>
-        <button class="button primary" :disabled="busy || !form.title.trim() || !form.summary.trim()" @click="save(true)"><Send :size="16" /> 保存并提交审核</button>
+        <button class="button primary" :disabled="busy || !form.title.trim() || !form.summary.trim() || (draft.schema.category.classRequired && !form.knowledgeClass)" @click="save(true)"><Send :size="16" /> 保存并提交审核</button>
       </template>
       <template v-else-if="pending || canDecline">
-        <button v-if="pending" class="button secondary" :disabled="busy || pendingEvidenceChanged" @click="act('decision', false)">退回修改</button>
-        <button v-if="pending && pendingEvidenceChanged" class="button primary" :disabled="busy" @click="saveReviewEvidence">{{ isPdf ? '保存出处与页码' : '保存出处' }}</button>
-        <button v-if="canDecline" class="button secondary" :disabled="busy || pendingEvidenceChanged" @click="act('sync-decline')">不予同步</button>
-        <button v-if="pending && approveReady && !pendingEvidenceChanged" class="button primary" :disabled="busy || (similar.length > 0 && !acceptSimilar)" @click="act('decision', true)">{{ similar.length ? '审核通过并同意同步' : '人工审核通过' }}</button>
+        <button v-if="pending" class="button secondary" :disabled="busy || pendingReviewChanged" @click="act('decision', false)">退回修改</button>
+        <button v-if="pending && pendingReviewChanged" class="button primary" :disabled="busy" @click="saveReviewEvidence">
+          {{ classChanged ? (citationChanged || pagesChanged ? '保存审核资料' : '保存知识子类') : isPdf ? '保存出处与页码' : '保存出处' }}
+        </button>
+        <button v-if="canDecline" class="button secondary" :disabled="busy || pendingReviewChanged" @click="act('sync-decline')">不予同步</button>
+        <button v-if="pending && approveReady && !pendingReviewChanged" class="button primary" :disabled="busy || (similar.length > 0 && !acceptSimilar)" @click="act('decision', true)">{{ similar.length ? '审核通过并同意同步' : '人工审核通过' }}</button>
       </template>
       <template v-else-if="canSync">
         <button v-if="canReopen" class="button secondary" :disabled="busy" @click="act('reopen')">退回修改</button>

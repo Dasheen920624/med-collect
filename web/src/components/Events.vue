@@ -10,6 +10,10 @@ function note(event) {
   if (event.action==='PARSED_CITATION') {
     return JSON.parse(event.note).citation
   }
+  if (event.action==='AUTO_CLASSIFIED') {
+    const entry=JSON.parse(event.note)
+    return [entry.path,entry.code,entry.reason].filter(Boolean).join(' · ')
+  }
   if (event.action==='REVISION_PDF_PAGES') {
     const pages=JSON.parse(event.note).pages
     return pages.length ? 'PDF 第 '+pages.join('、')+' 页' : ''
