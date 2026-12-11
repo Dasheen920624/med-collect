@@ -27,11 +27,7 @@ class MaterialService {
         this.transactions = transactions;
     }
 
-    Registration register(Acquired input, String actor, String runId, String observation) {
-        return register(input,actor,runId,observation,null);
-    }
-
-    Registration register(Acquired input, String actor, String runId, String observation, String selectedType) {
+    Registration register(Acquired input, String actor, String runId, String observation, String selectedType, String sourceId) {
         String sha256 = sha(input.bytes());
         String identity = trim(input.sourceUrl());
         boolean business = "4.23 知识管理".equals(input.sourceName()) && trim(input.externalRef()).startsWith("CDSS:");
@@ -54,11 +50,11 @@ class MaterialService {
                                 """).param("remote",link[2]).param("sha",sha256).param("kind",link[1])
                                 .param("classCode",link[3],Types.VARCHAR).query(ReviewedSource.class).list();
                         for(var known:matches) if(known.title().equals(input.title()) && normalized(known.summary()).equals(normalized(input.sourceAbstract())))
-                            return duplicate(input,runId,observation,known.id());
+                            return duplicate(input,runId,observation,known.id(),sourceId);
                     }
                 }
                 var existing = store.existingMaterial(fingerprint);
-                if (existing.isPresent()) return duplicate(input, runId, observation, existing.get());
+                if (existing.isPresent()) return duplicate(input, runId, observation, existing.get(),sourceId);
                 String id = id();
                 MapSqlParameterSource vars = new MapSqlParameterSource()
                         .addValue("id", id).addValue("fingerprint", fingerprint).addValue("sha", sha256)
@@ -100,12 +96,12 @@ class MaterialService {
                 }
                 store.event("MATERIAL", id, "CAPTURED", actor, input.sourceUrl());
                 result(runId, id, input.title(), input.sourceUrl(),
-                        "METADATA".equals(input.formatCode()) ? "METADATA" : "CAPTURED", observation);
+                        "METADATA".equals(input.formatCode()) ? "METADATA" : "CAPTURED", observation, sourceId);
                 return new Registration(id, false);
             });
         } catch (DuplicateKeyException e) {
             return transactions.execute(tx -> duplicate(input, runId, observation,
-                    store.existingMaterial(fingerprint).orElseThrow(() -> e)));
+                    store.existingMaterial(fingerprint).orElseThrow(() -> e),sourceId));
         }
     }
 
@@ -129,13 +125,9 @@ class MaterialService {
     }
     private String normalized(String value) { return trim(value).replaceAll("\\s+"," "); }
 
-    private Registration duplicate(Acquired input, String runId, String observation, String materialId) {
-        result(runId, materialId, input.title(), input.sourceUrl(), "DUPLICATE", observation);
+    private Registration duplicate(Acquired input, String runId, String observation, String materialId, String sourceId) {
+        result(runId, materialId, input.title(), input.sourceUrl(), "DUPLICATE", observation, sourceId);
         return new Registration(materialId, true);
-    }
-
-    void result(String runId, String materialId, String title, String url, String status, String note) {
-        result(runId, materialId, title, url, status, note, null);
     }
 
     void result(String runId, String materialId, String title, String url, String status, String note, String sourceId) {

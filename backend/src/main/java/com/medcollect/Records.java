@@ -24,7 +24,8 @@ final class Records {
     enum RunStatus { RUNNING, SUCCEEDED, PARTIAL, FAILED }
 
     record Page<T>(List<T> rows, long total, int page, int size) {}
-    record Source(String id, String name, String url, String note, boolean enabled, long createdAt, AccessState accessState) {}
+    record Source(String id, String name, String url, String note, boolean enabled, long createdAt, AccessState accessState,
+                  Long archivedAt, String archivedBy) {}
     record SourceInput(@NotBlank @Size(max = 120) String name, @NotBlank @Size(max = 1000) String url,
                        @Size(max = 500) String note, boolean enabled, AccessState accessState) {}
     record Task(String id, String name, @JsonProperty("mode") Mode collectionMode, String queryText, String sourceId, CaptureMode captureMode,

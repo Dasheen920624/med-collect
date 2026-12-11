@@ -40,6 +40,11 @@ class Store {
         return find("mc_source", id, Source.class, "采集来源不存在");
     }
 
+    Source lockSource(String id) {
+        return db.sql("SELECT * FROM mc_source WHERE id = :id FOR UPDATE").param("id",id)
+                .query(Source.class).optional().orElseThrow(() -> missing("采集来源不存在"));
+    }
+
     Task task(String id) {
         return find("mc_task", id, Task.class, "采集任务不存在");
     }

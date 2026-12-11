@@ -9,6 +9,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -56,46 +57,74 @@ class CollectionService {
     }
 
     record SourceRow(String id, String name, String url, String note, boolean enabled, long createdAt,
-                     AccessState accessState, long taskCount, String createdBy, String updatedBy, Long updatedAt) {}
-    record SourceChoice(String id, String name, String url, boolean enabled, AccessState accessState) {}
+                     AccessState accessState, Long archivedAt, String archivedBy, long taskCount,
+                     boolean historicalReference, String createdBy, String updatedBy, Long updatedAt) {
+        boolean referenced() { return taskCount > 0 || historicalReference; }
+    }
+    record SourceChoice(String id, String name, String url, boolean enabled, AccessState accessState, Long archivedAt) {}
+    private static final String SOURCE_CHOICES = "SELECT id,name,url,enabled,access_state,archived_at FROM mc_source";
     private static final String SOURCE_COLUMNS = """
             s.*, (SELECT COUNT(*) FROM mc_task t WHERE t.source_id = s.id OR EXISTS
               (SELECT 1 FROM mc_task_source ts WHERE ts.task_id = t.id AND ts.source_id = s.id)) task_count,
+            CASE WHEN EXISTS (SELECT 1 FROM mc_run_result r WHERE r.source_id=s.id)
+              OR EXISTS (SELECT 1 FROM mc_material m WHERE m.source_name=s.name OR m.source_url=s.url OR m.fetched_url=s.url)
+              OR EXISTS (SELECT 1 FROM mc_run_result r WHERE r.source_id IS NULL AND r.url=s.url)
+              OR EXISTS (SELECT 1 FROM mc_event h WHERE h.entity_type='SOURCE' AND h.entity_id=s.id AND
+                (h.action IN ('SOURCE_UNLINKED','SOURCE_HISTORY_RETAINED') OR
+                 (h.action IN ('CREATED','UPDATED') AND (EXISTS
+                    (SELECT 1 FROM mc_material m WHERE m.source_url=h.note OR m.fetched_url=h.note)
+                    OR EXISTS (SELECT 1 FROM mc_run_result r WHERE r.source_id IS NULL AND r.url=h.note)))))
+              THEN 1 ELSE 0 END historical_reference,
             (SELECT e.actor FROM mc_event e WHERE e.entity_type = 'SOURCE' AND e.entity_id = s.id AND e.action = 'CREATED'
               ORDER BY e.occurred_at, e.id FETCH FIRST 1 ROW ONLY) created_by,
-            (SELECT e.actor FROM mc_event e WHERE e.entity_type = 'SOURCE' AND e.entity_id = s.id AND e.action = 'UPDATED'
+            (SELECT e.actor FROM mc_event e WHERE e.entity_type = 'SOURCE' AND e.entity_id = s.id AND e.action IN ('UPDATED','SOURCE_ARCHIVED')
               ORDER BY e.occurred_at DESC, e.id DESC FETCH FIRST 1 ROW ONLY) updated_by,
             (SELECT MAX(e.occurred_at) FROM mc_event e WHERE e.entity_type = 'SOURCE' AND e.entity_id = s.id
-              AND e.action = 'UPDATED') updated_at
+              AND e.action IN ('UPDATED','SOURCE_ARCHIVED')) updated_at
             """;
 
-    List<SourceRow> sources() {
-        return store.db().sql("SELECT "+SOURCE_COLUMNS+" FROM mc_source s ORDER BY s.created_at DESC,s.id").query(SourceRow.class).list();
+    List<SourceRow> sources(boolean archived) {
+        return store.db().sql("SELECT "+SOURCE_COLUMNS+sourceList(archived)+" ORDER BY s.created_at DESC,s.id").query(SourceRow.class).list();
     }
 
-    Page<SourceRow> sourcePage(String query, int page, int size) {
-        String from = "FROM mc_source s";
+    Page<SourceRow> sourcePage(String query, boolean archived, int page, int size) {
+        String from = sourceList(archived);
         var params = new java.util.HashMap<String,Object>();
         if (!trim(query).isBlank()) {
-            from += " WHERE INSTR(LOWER(s.name),:q)>0 OR INSTR(LOWER(s.url),:q)>0 OR INSTR(LOWER(s.note),:q)>0";
+            from += " AND (INSTR(LOWER(s.name),:q)>0 OR INSTR(LOWER(s.url),:q)>0 OR INSTR(LOWER(s.note),:q)>0)";
             params.put("q",query.strip().toLowerCase(java.util.Locale.ROOT));
         }
         return store.page(SOURCE_COLUMNS,from,"s.created_at DESC,s.id",params,page,size,SourceRow.class);
     }
 
+    private String sourceList(boolean archived) {
+        return " FROM mc_source s WHERE s.archived_at " + (archived ? "IS NOT NULL" : "IS NULL");
+    }
+
+    SourceRow sourceDetails(String id) {
+        return store.db().sql("SELECT "+SOURCE_COLUMNS+" FROM mc_source s WHERE s.id=:id").param("id",id)
+                .query(SourceRow.class).optional().orElseThrow(() -> missing("采集来源不存在"));
+    }
+
     List<SourceChoice> sourceChoices() {
-        return store.db().sql("SELECT id,name,url,enabled,access_state FROM mc_source ORDER BY created_at DESC,id").query(SourceChoice.class).list();
+        return store.db().sql(SOURCE_CHOICES+" WHERE archived_at IS NULL ORDER BY created_at DESC,id").query(SourceChoice.class).list();
     }
 
     @Transactional
     Source saveSource(String id, SourceInput input, String actor) {
         boolean creating = id == null;
         String sourceId = creating ? id() : id;
+        Source previous = creating ? null : store.lockSource(sourceId);
+        if (previous != null) requireUnarchived(previous);
         String url = httpUri(input.url()).toString();
         if (url.length() > 1000) throw bad("资料地址超过 1000 字符");
         AccessState access = input.accessState() == null
-                ? creating ? AccessState.PUBLIC : store.source(sourceId).accessState()
+                ? creating ? AccessState.PUBLIC : previous.accessState()
                 : input.accessState();
+        if (previous != null && (!previous.name().equals(input.name().strip()) || !previous.url().equals(url))
+                && sourceDetails(sourceId).historicalReference()) {
+            store.event("SOURCE",sourceId,"SOURCE_HISTORY_RETAINED",actor,previous.name());
+        }
         var params = new MapSqlParameterSource().addValue("id", sourceId).addValue("name", input.name().strip())
                 .addValue("url", url).addValue("note", trim(input.note()), Types.VARCHAR)
                 .addValue("enabled", input.enabled() ? 1 : 0).addValue("now", store.now())
@@ -114,10 +143,38 @@ class CollectionService {
 
     @Transactional
     void enableSource(String id, boolean enabled, String actor) {
-        store.source(id);
+        requireUnarchived(store.lockSource(id));
         int changed = store.db().sql("UPDATE mc_source SET enabled = :enabled WHERE id = :id AND enabled <> :enabled")
                 .param("enabled", enabled ? 1 : 0).param("id", id).update();
         if (changed > 0) store.event("SOURCE", id, "UPDATED", actor, enabled ? "启用来源" : "停用来源");
+    }
+
+    @Transactional
+    void archiveSource(String id, String actor) {
+        Source source = store.lockSource(id);
+        if (source.archivedAt() != null) return;
+        requireDisabled(source);
+        if (!sourceDetails(id).referenced()) throw conflict("此来源未被引用，可直接移除");
+        changed(store.db().sql("UPDATE mc_source SET archived_at=:now,archived_by=:actor WHERE id=:id")
+                .param("now",store.now()).param("actor",actor).param("id",id).update());
+        store.event("SOURCE",id,"SOURCE_ARCHIVED",actor,source.name());
+    }
+
+    @Transactional
+    void removeSource(String id, String actor) {
+        Source source = store.lockSource(id);
+        requireDisabled(source);
+        if (sourceDetails(id).referenced()) throw conflict("此来源有关联任务、候选结果或历史记录，请归档");
+        changed(store.db().sql("DELETE FROM mc_source WHERE id=:id AND enabled=0").param("id",id).update());
+        store.event("SOURCE",id,"SOURCE_REMOVED",actor,source.name()+" · "+source.url());
+    }
+
+    private void requireDisabled(Source source) {
+        if (source.enabled()) throw conflict("请先停用资料来源");
+    }
+
+    private void requireUnarchived(Source source) {
+        if (source.archivedAt() != null) throw conflict("资料来源已归档，仅供查阅历史记录");
     }
 
     Page<TaskSummary> tasks(String query, Mode mode, String sourceId, Boolean enabled, String state, Long fromTime,
@@ -169,6 +226,21 @@ class CollectionService {
                 .param("id", id).query(String.class).list();
     }
 
+    private LinkedHashSet<String> sourceKeys(List<String> sourceIds, String primaryId) {
+        var ids = new LinkedHashSet<>(sourceIds);
+        if (primaryId != null) ids.add(primaryId);
+        return ids;
+    }
+
+    List<SourceChoice> linkedSources(Task task, List<String> sourceIds) {
+        var ids = sourceKeys(sourceIds,task.sourceId());
+        if (ids.isEmpty()) return List.of();
+        var choices = new HashMap<String,SourceChoice>();
+        store.db().sql(SOURCE_CHOICES+" WHERE id IN (:ids)").param("ids",ids).query(SourceChoice.class).list()
+                .forEach(choice -> choices.put(choice.id(),choice));
+        return ids.stream().filter(choices::containsKey).map(choices::get).toList();
+    }
+
     List<String> taskUrls(String id) {
         return store.db().sql("SELECT capture_url FROM mc_task_url WHERE task_id = :id ORDER BY item_order")
                 .param("id", id).query(String.class).list();
@@ -185,11 +257,10 @@ class CollectionService {
         Task previous = creating ? null : store.task(id);
         boolean namedTargets = input.sourceIds() != null || input.urls() != null;
         List<String> sourceIds = input.sourceIds() == null ? List.of() : input.sourceIds().stream().distinct().toList();
-        sourceIds.forEach(store::source);
         List<String> urls = input.urls() == null ? List.of() : input.urls().stream().map(u -> httpUri(u).toString())
                 .distinct().toList();
         String sourceId = namedTargets ? sourceIds.stream().findFirst().orElse(null) :
-                trim(input.sourceId()).isBlank() ? null : store.source(input.sourceId()).id();
+                trim(input.sourceId()).isBlank() ? null : input.sourceId();
         if (sourceIds.size() + urls.size() > MAX_TARGETS) throw bad("单个任务最多配置 " + MAX_TARGETS + " 个采集目标");
         if (urls.stream().anyMatch(u -> u.length() > 1000)) throw bad("资料地址超过 1000 字符");
         if (input.mode() != Mode.URL && !urls.isEmpty()) throw bad("仅指定网址任务支持额外采集地址");
@@ -213,6 +284,14 @@ class CollectionService {
         }
         if (input.selectResults() && input.mode() != Mode.WEB) throw bad("仅全网搜索支持选择结果后采集");
         if (input.resultLimit()==0 && input.mode()!=Mode.URL) throw bad("不限数量适用于指定网址或栏目下载");
+        var previousSources = previous == null ? new LinkedHashSet<String>() : sourceKeys(taskSourceIds(id),previous.sourceId());
+        var selectedSources = sourceKeys(sourceIds,sourceId);
+        var affectedSources = new LinkedHashSet<>(previousSources);
+        affectedSources.addAll(selectedSources);
+        for (String key : affectedSources.stream().sorted().toList()) {
+            Source source = store.lockSource(key);
+            if (!previousSources.contains(key)) requireUnarchived(source);
+        }
         long now = store.now();
         var schedule = CaptureSchedule.of(input);
         Long next = schedule.afterSave(previous, input.enabled(), now);
@@ -239,6 +318,10 @@ class CollectionService {
                 """;
         changed(store.db().sql(statement).paramSource(params).update());
         saveTargets(taskId, sourceIds, urls);
+        previousSources.removeAll(selectedSources);
+        for (String key : previousSources) {
+            store.event("SOURCE",key,"SOURCE_UNLINKED",actor,previous.name()+"（"+taskId+"）");
+        }
         if (input.materialTypeIds()!=null) {
             store.db().sql("DELETE FROM mc_task_material_type WHERE task_id=:task").param("task",taskId).update();
             for (String type : input.materialTypeIds().stream().distinct().toList()) {
@@ -421,12 +504,13 @@ class CollectionService {
             } catch (IOException | ResponseStatusException e) {
                 counts.failed++;
                 materials.result(run.id(), null, target.source() == null ? null : target.source().name(),
-                        target.url(), "FAILED", message(e));
+                        target.url(), "FAILED", message(e), target.source() == null ? null : target.source().id());
             }
         }
     }
 
     private void acquire(Run run, Acquisition.Candidate candidate, Source source, Counts counts, List<MaterialKind> types) {
+        String sourceId = source == null ? null : source.id();
         try {
             available(source);
             var captured = acquisition.acquire(candidate, source);
@@ -437,17 +521,17 @@ class CollectionService {
                 selectedType=types.stream().filter(t -> t.id().equals(inferred) || trim(material.title()).contains(t.name()))
                         .map(MaterialKind::id).findFirst().orElse(null);
                 if (selectedType==null) {
-                    materials.result(run.id(),null,material.title(),candidate.url(),"FILTERED","资料类型与所选范围不符");
+                    materials.result(run.id(),null,material.title(),candidate.url(),"FILTERED","资料类型与所选范围不符",sourceId);
                     return;
                 }
             }
-            var registered = materials.register(material, run.actor(), run.id(), captured.note(), selectedType);
+            var registered = materials.register(material, run.actor(), run.id(), captured.note(), selectedType, sourceId);
             if (registered.duplicate()) counts.duplicate++;
             else if ("METADATA".equals(captured.material().formatCode())) counts.metadata++;
             else counts.added++;
         } catch (IOException | ResponseStatusException e) {
             counts.failed++;
-            materials.result(run.id(), null, candidate.title(), candidate.url(), "FAILED", message(e));
+            materials.result(run.id(), null, candidate.title(), candidate.url(), "FAILED", message(e), sourceId);
         }
     }
 
@@ -476,7 +560,8 @@ class CollectionService {
             if (url == null && source != null) url = source.url();
             Acquired material = reader.read(file.getBytes(), file.getOriginalFilename(), file.getContentType(),
                     url, null, source == null ? "手工上传" : source.name(), title);
-            Registration registration = materials.register(material, actor, run == null ? null : run.id(), null, materialTypeId);
+            Registration registration = materials.register(material, actor, run == null ? null : run.id(), null, materialTypeId,
+                    source == null ? null : source.id());
             if (run != null) finish(run, registration.duplicate() ? 0 : 1, registration.duplicate() ? 1 : 0,
                     0, null, RunStatus.SUCCEEDED);
             return registration;
@@ -495,6 +580,7 @@ class CollectionService {
 
     private void available(Source source) {
         if (source == null) return;
+        requireUnarchived(source);
         if (!source.enabled()) throw conflict("任务关联的资料来源已停用");
         if (source.accessState() == AccessState.PENDING) throw conflict("该资料来源尚未授权");
     }

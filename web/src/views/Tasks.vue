@@ -30,6 +30,9 @@ const selectedRun = ref(null)
 const selectedCandidates = ref([])
 const history = ref(null)
 const editing = ref(null)
+const taskSources = ref([])
+const editingSources = computed(() => [...new Map([...sources.value, ...taskSources.value].map(item => [item.id,item])).values()])
+const sourceLabel = item => item.name + (item.archivedAt ? '（已归档）' : !item.enabled ? '（已停用）' : item.accessState === 'PENDING' ? '（待授权）' : '')
 const planner = ref(false)
 const instruction = ref('')
 const suggestions = ref([])
@@ -59,6 +62,7 @@ async function edit(task, quick = '') {
   try {
     loadSources()
     const detail = task ? await api('/tasks/' + task.id) : null
+    taskSources.value = detail?.sources || []
     const entry = detail?.task || taskInput(quick || 'URL')
     const urls = detail?.urls?.length ? detail.urls : entry.mode === 'URL' && entry.queryText ? [entry.queryText] : []
     const ids = detail?.sourceIds?.length ? detail.sourceIds : entry.sourceId ? [entry.sourceId] : []
@@ -84,7 +88,7 @@ async function save() {
     const mode = form.mode === 'UPLOAD' ? 'MANUAL' : form.scheduleMode
     const urls = form.quick === 'URL' && form.targetMode === 'source' ? [] : form.targetUrls.split(/\r?\n/).map(u => u.trim()).filter(Boolean)
     const selectedSources = form.quick === 'URL' && form.targetMode === 'address' ? [] : form.sourceIds
-    const generatedName = form.queryText || urls[0] || sources.value.find(s => selectedSources.includes(s.id))?.name || modes[form.mode]
+    const generatedName = form.queryText || urls[0] || editingSources.value.find(s => selectedSources.includes(s.id))?.name || modes[form.mode]
     const saved = await send(form.id ? '/tasks/' + form.id : '/tasks', {
       ...form, resultLimit:form.mode==='URL' && form.unlimited ? 0 : form.resultLimit,
       name: form.name || Array.from(modes[form.mode] + '：' + generatedName).slice(0,120).join(''), intervalMinutes: mode === 'INTERVAL' ? form.intervalMinutes : 0, scheduleMode: mode,
@@ -325,9 +329,8 @@ function resultText(r) {
     <dl class="metadata">
       <div><dt>采集方式</dt><dd>{{ modes[selectedTask.task.mode] }}</dd></div>
       <div v-if="selectedTask.task.mode === 'BUSINESS'"><dt>采集范围</dt><dd>业务知识管理 · {{ selectedTask.task.queryText.endsWith('/metadata') ? '来源和摘要' : '选定的文献附件' }}</dd></div>
-      <div v-else><dt>采集范围</dt><dd>{{ [...(selectedTask.sourceIds || []).map(id => sources.find(item => item.id === id)?.name),
-        ...(selectedTask.urls || []), selectedTask.task.queryText].filter(Boolean).filter((item, i, all) => all.indexOf(item) === i).join(' · ') ||
-        sources.find(item => item.id === selectedTask.task.sourceId)?.url || '—' }}</dd></div>
+      <div v-else><dt>采集范围</dt><dd>{{ [...(selectedTask.sources || []).map(sourceLabel), ...(selectedTask.urls || []),
+        selectedTask.task.queryText].filter(Boolean).filter((item, i, all) => all.indexOf(item) === i).join(' · ') || '—' }}</dd></div>
       <div><dt>执行计划</dt><dd>{{ scheduleText(selectedTask.task) }}</dd></div>
       <div><dt>创建信息</dt><dd>{{ selectedTask.task.createdBy }} · {{ date(selectedTask.task.createdAt, true) }}</dd></div>
       <div><dt>下次执行</dt><dd>{{ date(selectedTask.task.nextRunAt, true) }}</dd></div>
@@ -368,15 +371,15 @@ function resultText(r) {
       <label>任务名称<input v-model.trim="editing.name" :required="!editing.quick" maxlength="120" placeholder="例如 成人高血压管理指南" /></label>
       <label v-if="!editing.quick">采集方式<select v-model="editing.mode"><option v-for="(name, code) in availableModes" :key="code" :value="code">{{ name }}</option></select></label>
       <label v-if="editing.mode === 'UPLOAD'">资料来源<select v-model="editing.sourceId">
-        <option value="">直接指定</option><option v-for="item in sources.filter(item => item.enabled || item.id === editing.sourceId)"
-          :key="item.id" :value="item.id">{{ item.name }}{{ item.enabled ? '' : '（已停用）' }}</option></select></label>
+        <option value="">直接指定</option><option v-for="item in editingSources.filter(item => item.enabled || item.id === editing.sourceId)"
+          :key="item.id" :value="item.id">{{ sourceLabel(item) }}</option></select></label>
       <fieldset v-if="editing.quick === 'URL'" class="form-choice"><legend>采集方式</legend><div class="choice-row">
         <label class="check"><input type="radio" value="address" v-model="editing.targetMode" />输入网址</label>
         <label class="check"><input type="radio" value="source" v-model="editing.targetMode" />选择已配置来源</label>
       </div></fieldset>
       <label v-if="(editing.mode === 'URL' && (editing.quick !== 'URL' || editing.targetMode === 'source')) || editing.mode === 'WEB'">资料来源（可多选）<select v-model="editing.sourceIds" multiple :required="editing.quick === 'URL' && editing.targetMode === 'source'">
-        <option v-for="item in sources.filter(item => item.enabled || editing.sourceIds.includes(item.id))"
-          :key="item.id" :value="item.id">{{ item.name }}{{ item.accessState === 'PENDING' ? '（待授权）' : '' }}</option>
+        <option v-for="item in editingSources.filter(item => item.enabled || editing.sourceIds.includes(item.id))"
+          :key="item.id" :value="item.id">{{ sourceLabel(item) }}</option>
       </select></label>
       <label v-if="editing.mode === 'URL' && (editing.quick !== 'URL' || editing.targetMode === 'address')">资料地址（每行一个）<textarea v-model="editing.targetUrls" rows="3" :required="editing.quick === 'URL' || !editing.sourceIds.length" placeholder="https://…" /></label>
       <label v-if="editing.mode === 'EUROPE_PMC' || editing.mode === 'WEB'">检索关键词<input v-model.trim="editing.queryText" required maxlength="1000" placeholder="例如 hypertension guideline" /></label>

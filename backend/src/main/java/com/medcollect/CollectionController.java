@@ -68,12 +68,13 @@ class CollectionController {
     Dashboard dashboard(@RequestParam(required = false) String subjectId) { return store.dashboard(subjectId); }
 
     @GetMapping("/sources")
-    List<CollectionService.SourceRow> sources() { return collection.sources(); }
+    List<CollectionService.SourceRow> sources(@RequestParam(defaultValue="false") boolean archived) { return collection.sources(archived); }
 
     @GetMapping("/sources/page")
     Page<CollectionService.SourceRow> sourcePage(@RequestParam(defaultValue="") @Size(max=400) String query,
+            @RequestParam(defaultValue="false") boolean archived,
             @RequestParam(defaultValue="1") int page, @RequestParam(defaultValue="10") int size) {
-        return collection.sourcePage(query,page,size);
+        return collection.sourcePage(query,archived,page,size);
     }
 
     @GetMapping("/sources/choices")
@@ -82,7 +83,7 @@ class CollectionController {
     @GetMapping("/sources/{id}")
     Map<String, Object> source(@PathVariable String id,
                                @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "100") int size) {
-        return Map.of("source", store.source(id), "tasks", collection.tasks(null, null, id, null, null, null, null, null, page, size),
+        return Map.of("source", collection.sourceDetails(id), "tasks", collection.tasks(null, null, id, null, null, null, null, null, page, size),
                 "events", store.events("SOURCE", id));
     }
 
@@ -109,6 +110,18 @@ class CollectionController {
         collection.enableSource(id, state.enabled(), actor.getName());
     }
 
+    @PostMapping("/sources/{id}/archive")
+    @ResponseStatus(org.springframework.http.HttpStatus.NO_CONTENT)
+    void archiveSource(@PathVariable String id, Principal actor) {
+        collection.archiveSource(id,actor.getName());
+    }
+
+    @DeleteMapping("/sources/{id}")
+    @ResponseStatus(org.springframework.http.HttpStatus.NO_CONTENT)
+    void removeSource(@PathVariable String id, Principal actor) {
+        collection.removeSource(id,actor.getName());
+    }
+
     @GetMapping("/tasks")
     Page<TaskSummary> tasks(@RequestParam(defaultValue = "") @Size(max = 400) String query,
                      @RequestParam(required = false) Mode mode, @RequestParam(required = false) String sourceId,
@@ -121,10 +134,13 @@ class CollectionController {
 
     @GetMapping("/tasks/{id}")
     Map<String, Object> task(@PathVariable String id) {
+        Task task = store.task(id);
+        var sourceIds = collection.taskSourceIds(id);
         var runs = collection.runs(id, 1, 30).rows();
         var latestResults = runs.isEmpty() ? List.<RunResult>of() : collection.results(runs.getFirst().id()).stream().limit(8).toList();
-        return Map.of("task", store.task(id), "runs", runs, "latestResults", latestResults, "events", store.events("TASK", id),
-                "sourceIds", collection.taskSourceIds(id), "urls", collection.taskUrls(id), "materialTypeIds",collection.materialTypes(id));
+        return Map.of("task", task, "runs", runs, "latestResults", latestResults, "events", store.events("TASK", id),
+                "sourceIds", sourceIds, "sources", collection.linkedSources(task,sourceIds), "urls", collection.taskUrls(id),
+                "materialTypeIds",collection.materialTypes(id));
     }
 
     @PostMapping("/tasks")

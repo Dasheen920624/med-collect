@@ -614,7 +614,7 @@ th.usage-cell,th.actions-cell { width: 1%; }
 .source-audit > span { display: block; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .source-audit time { white-space: nowrap; font-size: 12px; font-variant-numeric: tabular-nums; }
 .source-list .usage-cell { min-width: 88px; text-align: center; }
-.source-list .actions-cell { min-width: 96px; }
+.source-list .actions-cell { min-width: 132px; }
 .task-list,.materials-list { min-width: 880px; }
 .materials-list .actions-cell .table-actions { gap: 9px; }
 .material-more { position: fixed; inset: auto; margin: 0; min-width: 124px; padding: 5px; border: 1px solid var(--line);

@@ -1331,6 +1331,103 @@ class WorkflowIntegrationTest {
     }
 
     @Test
+    void archivesDisabledReferencedSourcesAndPreservesTaskHistoryAndOriginals() throws Exception {
+        String name = "ArchiveSourceTaskFixture";
+        String id = adminPost("/api/sources",Map.of("name",name,"url",base()+"/source-archive-original","enabled",true)).path("id").asText();
+        String source = "/api/sources/"+id;
+        var setup = Map.of("name",name,"mode","URL","sourceIds",List.of(id),"captureMode","SINGLE","resultLimit",1,"enabled",true);
+        var task = adminPost("/api/tasks",setup);
+        String taskPath = "/api/tasks/"+task.path("id").asText();
+        var run = adminPost(taskPath+"/runs",null);
+        String runPath = "/api/runs/"+run.path("id").asText();
+        await(runPath,"run","SUCCEEDED");
+        var runBefore = getBody(runPath);
+        var result = runBefore.path("results").get(0);
+        assertThat(result.path("sourceId").asText()).isEqualTo(id);
+        String material = "/api/materials/"+result.path("materialId").asText();
+        var original = getBody(material).path("material");
+        var before = getBody(taskPath);
+
+        mvc.perform(put(source+"/state").contentType(MediaType.APPLICATION_JSON).content("{\"enabled\":false}")
+                .with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isOk());
+        mvc.perform(delete(source).with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isConflict());
+        mvc.perform(post(source+"/archive").with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isForbidden());
+        for (int i=0;i<2;i++) {
+            mvc.perform(post(source+"/archive").with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isNoContent());
+        }
+        var archived = getBody(source);
+        assertThat(archived.path("source").path("archivedBy").asText()).isEqualTo("collector");
+        assertThat(archived.path("tasks").path("total").asInt()).isOne();
+        assertThat(archived.path("events").findValuesAsText("action")).containsExactly("SOURCE_ARCHIVED","UPDATED","CREATED");
+        assertThat(getBody("/api/sources/page?query="+name).path("total").asInt()).isZero();
+        assertThat(getBody("/api/sources/page?archived=true&query="+name).path("rows").get(0).path("id").asText()).isEqualTo(id);
+        assertThat(getBody("/api/sources/choices").findValuesAsText("id")).doesNotContain(id);
+        var after = getBody(taskPath);
+        assertThat(after.path("task")).isEqualTo(before.path("task"));
+        assertThat(after.path("runs")).isEqualTo(before.path("runs"));
+        assertThat(after.path("sources").get(0).path("archivedAt").asLong()).isPositive();
+        assertThat(getBody(runPath)).isEqualTo(runBefore);
+        assertThat(getBody(material).path("material")).isEqualTo(original);
+        mvc.perform(post("/api/tasks").contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(setup))
+                .with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isConflict());
+        mvc.perform(put(source+"/state").contentType(MediaType.APPLICATION_JSON).content("{\"enabled\":true}")
+                .with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isConflict());
+
+        var rerouted = new LinkedHashMap<String,Object>(setup);
+        rerouted.put("revision",task.path("revision").asInt());
+        rerouted.put("sourceIds",List.of());
+        rerouted.put("urls",List.of(base()+"/source-archive-replacement"));
+        mvc.perform(put(taskPath).contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(rerouted))
+                .with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isOk());
+        assertThat(getBody(source).path("events").findValuesAsText("action")).contains("SOURCE_UNLINKED");
+        assertThat(getBody(source).path("tasks").path("total").asInt()).isZero();
+        mvc.perform(delete(source).with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isConflict());
+    }
+
+    @Test
+    void retainsSourceReferencesFromSelectedResultsAndLegacyOriginals() throws Exception {
+        String candidateId = adminPost("/api/sources",Map.of("name","ArchiveCandidateFixture","url","https://example.org/archivable-candidate","enabled",false)).path("id").asText();
+        var search = adminPost("/api/tasks",Map.of("name","ArchiveCandidate task","mode","WEB","queryText","fixture",
+                "captureMode","SINGLE","resultLimit",2,"enabled",true,"selectResults",true));
+        var run = adminPost("/api/tasks/"+search.path("id").asText()+"/runs",null);
+        String path = "/api/runs/"+run.path("id").asText();
+        await(path,"run","SUCCEEDED");
+        var result = getBody(path).path("results").get(0);
+        // Represent a candidate saved against the source by an older task configuration.
+        store.db().sql("UPDATE mc_run_result SET source_id=:source WHERE id=:id").param("source",candidateId)
+                .param("id",result.path("id").asText()).update();
+        String originalUrl = "https://example.org/archivable-original";
+        String originalId = adminPost("/api/sources",Map.of("name","LegacyOriginalArchiveFixture","url",originalUrl,"enabled",false)).path("id").asText();
+        body(mvc.perform(multipart("/api/materials/upload").file(new MockMultipartFile("file","legacy-archive-source.txt",
+                "text/plain","Archived source original".getBytes(StandardCharsets.UTF_8))).param("sourceUrl",originalUrl)
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        for (String id : List.of(candidateId,originalId)) {
+            String source = "/api/sources/"+id;
+            assertThat(getBody(source).path("source").path("historicalReference").asBoolean()).isTrue();
+            assertThat(getBody(source).path("tasks").path("total").asInt()).isZero();
+            mvc.perform(delete(source).with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isConflict());
+            mvc.perform(post(source+"/archive").with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isNoContent());
+        }
+        assertThat(getBody(path).path("results").findValuesAsText("sourceId")).contains(candidateId);
+    }
+
+    @Test
+    void onlyRemovesDisabledUnreferencedSourcesAndKeepsTheAuditLog() throws Exception {
+        String id = adminPost("/api/sources",Map.of("name","UnusedSourceArchiveFixture","url","https://example.org/unused-archive-fixture","enabled",true)).path("id").asText();
+        String source = "/api/sources/"+id;
+        mvc.perform(delete(source).with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isForbidden());
+        mvc.perform(delete(source).with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isConflict());
+        mvc.perform(put(source+"/state").contentType(MediaType.APPLICATION_JSON).content("{\"enabled\":false}")
+                .with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isOk());
+        mvc.perform(post(source+"/archive").with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isConflict());
+        mvc.perform(delete(source).with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isNoContent());
+        mvc.perform(get(source).with(user("collector").roles("ADMIN"))).andExpect(status().isNotFound());
+        assertThat(getBody("/api/sources/events?size=100").path("rows").valueStream()
+                .filter(e -> id.equals(e.path("entityId").asText())).map(e -> e.path("action").asText()).toList())
+                .containsExactly("SOURCE_REMOVED","UPDATED","CREATED");
+    }
+
+    @Test
     void editingAnOriginalUpdatesItsMetadataAndClassificationAtomically() throws Exception {
         byte[] original = "Document metadata fixture".getBytes(StandardCharsets.UTF_8);
         String name = "ReviewOriginalFixture";
