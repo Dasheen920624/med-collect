@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ExternalLink, FileText, Search, Send, Sparkles, Trash2 } from '@lucide/vue'
 import { api, categoryOptions, list, send } from '../api'
 import { usePagedList } from '../usePagedList'
-import { date, knowledgeStates, relations } from '../labels'
+import { businessText, date, knowledgeStates, relations } from '../labels'
 import Drawer from '../components/Drawer.vue'
 import EmptyState from '../components/EmptyState.vue'
 import BusinessRelation from '../components/BusinessRelation.vue'
@@ -20,6 +20,7 @@ import ListViewport from '../components/ListViewport.vue'
 import StateBadge from '../components/StateBadge.vue'
 import PageHeader from '../components/PageHeader.vue'
 import ProcessingMode from '../components/ProcessingMode.vue'
+import DraftEvidence from '../components/DraftEvidence.vue'
 
 const props = defineProps({ session: Object, detail: String, subjectId: String, directory: Array, materialData:Object,
   initialFlow:{type:String,default:'single'}, startReview:Boolean, backLabel:{type:String,default:'返回审核列表'} })
@@ -71,6 +72,14 @@ const sourceText = ref('')
 const sourceError = ref('')
 const evidenceQuery=ref(''), evidenceMessage=ref(''), hit=ref(null), pdfReader=ref(null), marked=ref(null)
 let evidenceRequest=0
+async function showOriginalPage(page) {
+  const seq=++evidenceRequest
+  evidenceQuery.value=''; hit.value=null
+  if (reading.value==='knowledge') reading.value='split'
+  await nextTick()
+  if (seq!==evidenceRequest) return
+  evidenceMessage.value=pdfReader.value?.go(page,true) ? '已定位到第 '+page+' 页' : '依据页码超出原件范围'
+}
 async function locateEvidence(query=evidenceQuery.value) {
   const term=query.trim(), id=content.value?.material.id, seq=++evidenceRequest
   if (!id || !term) return
@@ -127,7 +136,6 @@ const queueStates = { REVIEW:[], DELIVERY:['READY','SYNCING','SYNC_FAILED'], EDI
 const listActions = { DRAFT:'编辑', RETURNED:'修改', PENDING:'审核', APPROVED:'办理同步', SYNC_FAILED:'处理' }
 const processState = row => row.syncPhase === 'SKIPPED' ? 'SKIPPED' : row.status === 'APPROVED' ? 'READY' : row.status
 const latestAdvice = computed(() => content.value?.events?.find(e => e.action === 'AI_REVIEW'))
-const quote = computed(() => content.value?.events?.find(e=>e.action==='PARSE_EVIDENCE')?.note)
 let choiceRequest = 0
 let choiceTimer
 let choicesLoaded = false, choiceController
@@ -162,6 +170,9 @@ const scopedList = computed(() => {
   return ''
 })
 const form = ref(null)
+const evidencePageInput = ref('')
+const isPdf = computed(() => content.value?.material?.formatCode === 'PDF')
+const savedEvidencePages = computed(() => (content.value?.revisionEvidence?.pages || []).join('、'))
 const note = ref('')
 const removeReason = ref('')
 const acceptSimilar = ref(false)
@@ -183,6 +194,7 @@ const removableDraft = computed(() => props.session.admin && !archived.value && 
   && !draft.value.remoteId && !draft.value.syncPhase && !draft.value.updateTargetId)
 const changedFields = computed(() => editable.value && form.value && (form.value.title !== draft.value.title
   || form.value.knowledgeClass !== (draft.value.knowledgeClass || '') || form.value.summary !== (draft.value.summary || '') || JSON.stringify(form.value.fields) !== JSON.stringify(draft.value.fields)
+  || (isPdf.value && evidencePageInput.value !== savedEvidencePages.value)
   || Object.entries(form.value.relations).some(([k,v]) => JSON.stringify(v) !== JSON.stringify(draft.value.relations[k] || []))))
 const otherFields = computed(() => draft.value?.schema.fields.filter(field => field.id !== draft.value.schema.summaryKey
   && !['laiyuan','references'].includes(field.id)) || [])
@@ -223,11 +235,11 @@ const linkedRecord = computed(() => {
 })
 const hasVersionTarget = computed(() => draft.value?.remoteId || draft.value?.updateTargetId || review.value?.target)
 const reviewMessages = {
-  CREATE: '未发现重复。审核通过后可新增到 4.23。',
+  CREATE: '未发现重复。审核通过后可新增到业务系统。',
   UPDATE: '这条知识由采集系统新增。人工审核通过后，沿用原业务 ID 更新并保存版本记录。',
   SKIP: '匹配内容一致。审核通过后可登记跳过。',
   CHOOSE: '找到多个匹配记录。请选择对应的业务知识，核对来源和差异。',
-  REFERENCE_ONLY: '这条 4.23 知识缺少采集系统的新增回执。可查看业务原文与差异，稿件已归入「业务原有 · 仅对照」。',
+  REFERENCE_ONLY: '这条业务知识缺少采集系统的新增回执。可查看业务原文与差异，稿件已归入「业务原有 · 仅对照」。',
 }
 
 function load(page) {
@@ -263,12 +275,15 @@ function setDraft(data, resetNote) {
     versionDetail.value = null
     showResultRelations.value=false
     reading.value = 'split'
+    ++evidenceRequest
+    evidenceQuery.value=''; evidenceMessage.value=''; hit.value=null
   }
   if (draft.value?.id !== data.knowledge.id || draft.value?.revision !== data.knowledge.revision) {
     advice.value = null
     acceptSimilar.value = false
   }
   content.value = data
+  evidencePageInput.value=savedEvidencePages.value
   const knowledge = data.knowledge
   form.value = {
     title: knowledge.title, knowledgeClass:knowledge.knowledgeClass || '', summary: knowledge.summary || '', fields: { ...knowledge.fields },
@@ -395,7 +410,15 @@ function snapshotText(snapshot) {
 }
 
 async function persist() {
-  const data = await send('/knowledge/' + draft.value.id, { ...form.value, revision:draft.value.revision }, 'PUT')
+  const payload = { ...form.value, revision:draft.value.revision }
+  if (isPdf.value && evidencePageInput.value !== savedEvidencePages.value) {
+    const entries=evidencePageInput.value.split(/[\s,，、]+/).filter(Boolean)
+    if (entries.some(page => !/^[1-9]\d{0,4}$/.test(page)) || new Set(entries).size>20) {
+      throw Error('请输入 1 至 20 个有效的 PDF 页码，用顿号或逗号分隔')
+    }
+    payload.evidencePages=[...new Set(entries.map(Number))]
+  }
+  const data = await send('/knowledge/' + draft.value.id, payload, 'PUT')
   return data.revision
 }
 
@@ -587,7 +610,7 @@ watch(() => props.detail, applyDetail)
       </div>
       <button v-if="!resultsView && (similar.length || review?.target || review?.candidates?.length || linkedRecord)"
         type="button" class="link" @click="showComparison"><Search :size="15" />
-        {{ similar.length ? '查看 4.23 相似资料（' + similar.length + '）' : '查看 4.23 业务对照' }}
+        {{ similar.length ? '查看相似业务资料（' + similar.length + '）' : '查看业务对照' }}
       </button>
       <StateBadge v-if="resultsView" :state="processState(draft)" :labels="processLabels" />
     </div>
@@ -609,13 +632,16 @@ watch(() => props.detail, applyDetail)
       <div class="toolbar"><h3>{{ draft.schema.category.name }}</h3><div class="actions">
         <select aria-label="内容目录" value="" @change="scrollSection"><option value="" disabled>内容目录</option>
           <option value="summary">摘要</option><option v-for="f in otherFields.filter(f=>draft.fields[f.id])" :value="f.id" :key="f.id">{{ f.label }}</option>
+          <option v-if="content.modelExcerpts?.length" value="model-evidence">模型原始摘录</option>
+          <option v-if="isPdf" value="revision-evidence">修订稿依据</option>
           <option value="info">资料信息</option></select><button class="link" @click="metadata.open=true;metadata.scrollIntoView({block:'nearest'})">资料信息</button></div></div>
       <details v-if="latestAdvice" class="raw-text"><summary>AI 预审核 · 查看意见</summary><p class="reading-text">{{ latestAdvice.note }}</p></details>
       <p v-else class="muted">AI 预审核 · 未预审</p>
       <article data-chapter="summary" class="form-section"><h3>{{ draft.title }}</h3><h4>摘要</h4><p class="reading-text">{{ draft.summary || '待补充摘要' }}</p></article>
       <section v-for="f in otherFields.filter(f=>draft.fields[f.id])" :data-chapter="f.id" :key="f.id" class="form-section">
         <h4>{{ f.label }}</h4><p class="reading-text">{{ draft.fields[f.id] }}</p></section>
-      <section v-if="quote" class="form-section"><h4>解析原文依据</h4><p class="reading-text">{{ quote }}</p><button class="link" @click="locateEvidence(quote)">定位原文</button></section>
+      <DraftEvidence :excerpts="content.modelExcerpts" :revised="content.revisionEvidence" :pdf="isPdf"
+        @page="showOriginalPage" @find="locateEvidence" />
       <details ref="metadata" data-chapter="info" class="review-metadata"><summary>资料信息</summary>
         <dl class="metadata"><div><dt>来源原文</dt><dd><OriginalLink :material="content.material"/></dd></div>
           <div><dt>知识类别</dt><dd>{{ draft.schema.category.name }} {{ classLabel || draft.knowledgeClass }}</dd></div>
@@ -644,15 +670,15 @@ watch(() => props.detail, applyDetail)
       <div v-if="draft.modelName"><dt>解析模型</dt><dd><Sparkles :size="14" /> {{ draft.modelName }}</dd></div>
       <div v-if="draft.remoteId"><dt>业务主键</dt><dd class="hash">{{ draft.remoteId }}</dd></div>
       <div v-else-if="draft.updateTargetId"><dt>版本更新目标</dt><dd class="hash">{{ draft.updateTargetId }}</dd></div>
-      <div v-if="draft.remoteUrl"><dt>4.23 预览</dt><dd><a :href="draft.remoteUrl" target="_blank" rel="noopener noreferrer">打开业务知识 <ExternalLink :size="14" /></a></dd></div>
+      <div v-if="draft.remoteUrl"><dt>业务预览</dt><dd><a :href="draft.remoteUrl" target="_blank" rel="noopener noreferrer">打开业务知识 <ExternalLink :size="14" /></a></dd></div>
     </dl>
     <button class="link" @click="emit('navigate','materials',content.material.id)"><FileText :size="16" /> 查看原文详情</button></details>
-    <p v-if="draft.syncError" class="message error" role="alert">{{ draft.syncError }}</p>
-    <p v-if="canSync && !session.cdssSync" class="message">服务端尚未启用 4.23 同步。</p>
+    <p v-if="draft.syncError" class="message error" role="alert">{{ businessText(draft.syncError) }}</p>
+    <p v-if="canSync && !session.cdssSync" class="message">服务端尚未启用业务同步。</p>
     <form id="knowledge-form" class="form-section form-grid" @submit.prevent="save(false)">
       <h3>采集来源</h3>
       <dl class="metadata provenance-block">
-        <div><dt>来源站点</dt><dd>{{ content.material.sourceName || '未登记' }}</dd></div>
+        <div><dt>来源站点</dt><dd>{{ businessText(content.material.sourceName) || '未登记' }}</dd></div>
         <div><dt>采集原件</dt><dd><OriginalLink :material="content.material" /></dd></div>
         <div v-if="content.material.sourceUrl"><dt>原始来源</dt><dd><a :href="content.material.sourceUrl" :title="content.material.sourceUrl" target="_blank" rel="noopener noreferrer">查看原发布页</a></dd></div>
         <div v-if="content.material.fetchedUrl && content.material.fetchedUrl!==content.material.sourceUrl"><dt>获取来源</dt><dd><a :href="content.material.fetchedUrl" :title="content.material.fetchedUrl" target="_blank" rel="noopener noreferrer">查看实际获取页面</a></dd></div>
@@ -663,6 +689,10 @@ watch(() => props.detail, applyDetail)
       <p v-else class="muted">待核对权威出处</p>
       <label v-if="editable || form.fields.laiyuan">出处补充<textarea v-model="form.fields.laiyuan" rows="2" maxlength="12000" :readonly="!editable"></textarea>
         <small v-if="editable" class="muted">填写已核对的权威机构《题名》，附 DOI 或原文网址。原文网址保留在采集系统。</small>
+      </label>
+      <label v-if="isPdf && editable">原件依据页码<input v-model.trim="evidencePageInput" placeholder="如 7、8、9" maxlength="120"
+        aria-label="原件依据页码" />
+        <small class="muted">填写 PDF 阅读器页码，保存后可直接跳转。</small>
       </label>
       <ul v-if="citationLinks.length" class="simple-list" aria-label="待核对的出处原文">
         <li v-for="link in citationLinks" :key="link.href"><a :href="link.href" :title="link.href" target="_blank"
@@ -695,6 +725,8 @@ watch(() => props.detail, applyDetail)
         </div>
       </details>
     </form>
+    <DraftEvidence :excerpts="content.modelExcerpts" :revised="content.revisionEvidence" :pdf="isPdf"
+      @page="showOriginalPage" @find="locateEvidence" />
     <section v-if="canCompare || review || linkedRecord" class="form-section form-grid" aria-label="同步前查重与差异">
       <div class="toolbar">
         <h3 ref="comparisonHeading" tabindex="-1">同步前查重与差异</h3>
@@ -702,14 +734,14 @@ watch(() => props.detail, applyDetail)
           <Search :size="16" /> {{ review ? '重新查重' : '核对重复与相似资料' }}
         </button>
       </div>
-      <p v-if="canCompare && !review" class="muted">审核前核对 4.23 现有知识。</p>
+      <p v-if="canCompare && !review" class="muted">审核前核对业务系统现有知识。</p>
       <BusinessTargetPicker v-if="canCompare && !draft.updateTargetId && draft.knowledgeClass" :key="draft.id" :draft-id="draft.id" :busy="busy" @select="id => compare(id,true)" />
       <BusinessReference v-if="linkedRecord" :key="draft.id + '/' + linkedRecord.id" :draft-id="draft.id" :candidate="linkedRecord" />
       <template v-if="review">
         <p v-if="pending && review.operation === 'CREATE' && !review.similarityChecked" class="message">这份稿件已有查重记录，请重新查重以补查相似资料。</p>
-        <p v-else-if="!archived && !declined && draft.syncPhase !== 'SKIPPED' && draft.status !== 'SYNCED' && !similar.length">{{ review.operation==='REFERENCE_ONLY' && !review.target?.knowledgeClass ? '4.23 目标缺少有效类别，已归入只读对照。' : reviewMessages[review.operation] }}</p>
+        <p v-else-if="!archived && !declined && draft.syncPhase !== 'SKIPPED' && draft.status !== 'SYNCED' && !similar.length">{{ review.operation==='REFERENCE_ONLY' && !review.target?.knowledgeClass ? '业务记录缺少有效类别，已归入只读对照。' : reviewMessages[review.operation] }}</p>
         <p v-if="review.mayResetBusinessReview && draft.status !== 'SYNCED'" class="message">
-          4.23 可能按业务权限重置原记录的审核或发布状态，并停用该知识。
+          业务系统可能按权限重置原记录的审核或发布状态，并停用该知识。
         </p>
         <p v-if="review.doi" class="muted">DOI {{ review.doi }}</p>
         <div v-if="pending && review.qualityIssues?.length" class="message error" role="alert">
@@ -723,8 +755,8 @@ watch(() => props.detail, applyDetail)
           </li>
         </ul>
         <BusinessReference v-if="review.target" :key="review.id + '/' + review.target.id" :draft-id="draft.id" :candidate="review.target" />
-        <section v-if="similar.length" class="form-grid" aria-label="4.23 相似资料">
-          <p class="message"><strong>发现 {{ similar.length }} 条 4.23 相似资料</strong><br>核对业务资料后选择是否按新知识同步。</p>
+        <section v-if="similar.length" class="form-grid" aria-label="相似业务资料">
+          <p class="message"><strong>发现 {{ similar.length }} 条相似业务资料</strong><br>核对业务资料后选择是否按新知识同步。</p>
           <ul class="business-references"><li v-for="candidate in similar" :key="review.id + '/' + candidate.id"><BusinessReference :draft-id="draft.id" :candidate="candidate" /></li></ul>
           <label v-if="pending" class="check"><input v-model="acceptSimilar" type="checkbox" :disabled="busy" /> 已核对相似资料，同意将本稿作为新知识同步</label>
         </section>
@@ -772,8 +804,8 @@ watch(() => props.detail, applyDetail)
       <h3>{{ draft.syncPhase === 'POSTING' ? '业务记录复核' : '人工审核' }}</h3>
       <label>意见<textarea v-model.trim="note" rows="3" maxlength="1000" placeholder="填写审核意见、退回原因或复核结果"></textarea></label>
       <p v-if="draft.syncPhase === 'POSTING'" class="muted">{{ unconfirmedCreate
-        ? '请按标题及 DOI 核对 4.23 保存日志。确认无记录后登记复核结果。'
-        : '若确认 4.23 未生成记录，可登记复核结果后重新发起。' }}</p>
+        ? '请按标题及 DOI 核对业务系统的保存日志。确认无记录后登记复核结果。'
+        : '若确认业务系统未生成记录，可登记复核结果后重新发起。' }}</p>
     </div>
     <details v-if="removableDraft" class="raw-text"><summary>移除未提交草稿</summary>
       <label>移除原因<textarea v-model.trim="removeReason" rows="2" maxlength="400" /></label>
@@ -801,7 +833,7 @@ watch(() => props.detail, applyDetail)
         <button v-if="canReopen" class="button secondary" :disabled="busy" @click="act('reopen')">退回修改</button>
         <button v-if="draft.status === 'SYNC_FAILED' && draft.syncPhase === 'POSTING'" class="button secondary" :disabled="busy" @click="act('sync-reset')">登记复核结果</button>
         <button v-if="session.cdssSync && !needsReview && !unconfirmedCreate" class="button primary" :disabled="busy" @click="act('sync')">
-          {{ draft.syncPhase === 'POSTING' ? '核实新增回执' : draft.status !== 'APPROVED' ? '重试同步' : review?.operation === 'SKIP' ? '登记跳过' : '同步至 4.23' }}
+          {{ draft.syncPhase === 'POSTING' ? '核实新增回执' : draft.status !== 'APPROVED' ? '重试同步' : review?.operation === 'SKIP' ? '登记跳过' : '同步至业务系统' }}
         </button>
       </template>
     </template>

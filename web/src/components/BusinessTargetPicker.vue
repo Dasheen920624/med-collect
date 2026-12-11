@@ -35,7 +35,7 @@ async function search(page = 1) {
     <summary>按名称选择业务知识</summary>
     <div class="form-grid inset">
       <p class="muted">可选择同类型、同子类的知识核对差异。只有带采集系统新增回执的知识支持版本更新。</p>
-      <form class="actions" @submit.prevent="search()"><input v-model="name" aria-label="4.23 业务知识名称" maxlength="100" placeholder="输入 4.23 的业务知识名称" required
+      <form class="actions" @submit.prevent="search()"><input v-model="name" aria-label="业务知识名称" maxlength="100" placeholder="输入业务知识名称" required
         @input="resetResults" />
         <button class="button secondary" :disabled="loading || busy">查询业务知识</button></form>
       <p v-if="error" class="message error" role="alert">{{ error }}</p>

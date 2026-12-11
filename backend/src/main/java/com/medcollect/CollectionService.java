@@ -56,11 +56,17 @@ class CollectionService {
     }
 
     record SourceRow(String id, String name, String url, String note, boolean enabled, long createdAt,
-                     AccessState accessState, long taskCount) {}
+                     AccessState accessState, long taskCount, String createdBy, String updatedBy, Long updatedAt) {}
     record SourceChoice(String id, String name, String url, boolean enabled, AccessState accessState) {}
     private static final String SOURCE_COLUMNS = """
             s.*, (SELECT COUNT(*) FROM mc_task t WHERE t.source_id = s.id OR EXISTS
-              (SELECT 1 FROM mc_task_source ts WHERE ts.task_id = t.id AND ts.source_id = s.id)) task_count
+              (SELECT 1 FROM mc_task_source ts WHERE ts.task_id = t.id AND ts.source_id = s.id)) task_count,
+            (SELECT e.actor FROM mc_event e WHERE e.entity_type = 'SOURCE' AND e.entity_id = s.id AND e.action = 'CREATED'
+              ORDER BY e.occurred_at, e.id FETCH FIRST 1 ROW ONLY) created_by,
+            (SELECT e.actor FROM mc_event e WHERE e.entity_type = 'SOURCE' AND e.entity_id = s.id AND e.action = 'UPDATED'
+              ORDER BY e.occurred_at DESC, e.id DESC FETCH FIRST 1 ROW ONLY) updated_by,
+            (SELECT MAX(e.occurred_at) FROM mc_event e WHERE e.entity_type = 'SOURCE' AND e.entity_id = s.id
+              AND e.action = 'UPDATED') updated_at
             """;
 
     List<SourceRow> sources() {

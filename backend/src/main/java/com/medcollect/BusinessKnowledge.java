@@ -1034,9 +1034,10 @@ class BusinessKnowledge {
 
     boolean nativePdfPreview(ObjectNode snapshot, String path, String name) {
         var document = layout(snapshot);
+        String expected = normalizedPdfPreview(pdfPreviewHref(path));
         return document != null && document.path("catalog").findValuesAsText("id").contains(REFERENCES)
                 && Jsoup.parseBodyFragment(valueText(document.path("content").path(REFERENCES)))
-                .select("a[href]").stream().anyMatch(link -> pdfPreviewHref(path).equals(link.attr("href"))
+                .select("a[href]").stream().anyMatch(link -> expected.equals(normalizedPdfPreview(link.attr("href")))
                         && "_blank".equals(link.attr("target")) && name.equals(link.text()));
     }
 
@@ -1048,7 +1049,7 @@ class BusinessKnowledge {
         var remaining = new LinkedHashMap<String, String>();
         for (var file : snapshot.path("attachments")) {
             String path = file.path("path").asText();
-            if (path.isBlank() || remaining.put(pdfPreviewHref(path),CdssClient.pdfFileName(path)) != null) return false;
+            if (path.isBlank() || remaining.put(normalizedPdfPreview(pdfPreviewHref(path)),CdssClient.pdfFileName(path)) != null) return false;
         }
         var body = Jsoup.parseBodyFragment(references.asText()).body();
         if (!body.ownText().isBlank() || remaining.isEmpty()) return false;
@@ -1056,7 +1057,7 @@ class BusinessKnowledge {
             if (!"p".equals(child.normalName()) || child.attributesSize()!=0 || child.childrenSize()!=1
                     || !child.ownText().isBlank()) return false;
             var link = child.child(0);
-            String name = remaining.remove(link.attr("href"));
+            String name = remaining.remove(normalizedPdfPreview(link.attr("href")));
             if (!"a".equals(link.normalName()) || link.childrenSize()!=0 || name==null
                     || (requireStoredNames && !name.equals(link.text()))) return false;
         }
@@ -1065,6 +1066,16 @@ class BusinessKnowledge {
 
     private static String pdfPreviewHref(String path) {
         return "/api/upload/view/" + path + "?preview=1";
+    }
+
+    private static String normalizedPdfPreview(String href) {
+        // The native body save can encode spaces and parentheses in generated preview URLs.
+        return href.startsWith("/api/upload/view/knowledgeAffix/MedCollect/") && href.endsWith(".pdf?preview=1")
+                ? encodedPdfName(href) : href;
+    }
+
+    private static String encodedPdfName(String name) {
+        return name.replace(" ", "%20").replace("(", "%28").replace(")", "%29");
     }
 
     boolean sameOutsidePdfLinks(ObjectNode before, ObjectNode after) {
@@ -1104,7 +1115,8 @@ class BusinessKnowledge {
         if (view >= 0) path = path.substring(view + "/api/upload/view/".length());
         int query = path.indexOf('?');
         if (query >= 0) path = path.substring(0, query);
-        return path.replaceFirst("^/+", "");
+        path = path.replaceFirst("^/+", "");
+        return path.startsWith("knowledgeAffix/MedCollect/") && path.endsWith(".pdf") ? encodedPdfName(path) : path;
     }
 
     private boolean isPdfAttachment(String path, String name) {
@@ -1247,7 +1259,14 @@ class BusinessKnowledge {
 
     private boolean sameValue(String field, JsonNode left, JsonNode right) {
         if (left.equals(right)) return true;
-        return display(left).equals(display(right)) && links(left).equals(links(right)) && structure(left).equals(structure(right));
+        return display(left).equals(display(right)) && comparedLinks(field, left).equals(comparedLinks(field, right))
+                && structure(left).equals(structure(right));
+    }
+
+    private List<String> comparedLinks(String field, JsonNode node) {
+        List<String> targets = links(node);
+        if (!REFERENCES.equals(field)) return targets;
+        return targets.stream().map(BusinessKnowledge::normalizedPdfPreview).toList();
     }
 
     private List<String> links(JsonNode node) {

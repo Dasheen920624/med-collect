@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { Download } from '@lucide/vue'
 import { api, categoryOptions, list, send } from '../api'
+import { businessText } from '../labels'
 import Drawer from '../components/Drawer.vue'
 import Events from '../components/Events.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -143,7 +144,7 @@ watch(() => props.detail, detail => { if (categories.value.length) applyRoute(de
         <button class="button secondary" @click="preview=true">参数预览</button>
         <button v-if="props.session.admin" class="button primary" :disabled="busy || !dirty" @click="save">保存全部</button>
         <button class="button secondary" @click="showHistory">操作日志</button></div></div>
-      <div class="toolbar template-origin"><span>{{ schema.category.name }} · {{ schema.origin }} · 生成规则版本 {{ schema.profileRevision }}</span>
+      <div class="toolbar template-origin"><span>{{ schema.category.name }} · {{ businessText(schema.origin) }} · 生成规则版本 {{ schema.profileRevision }}</span>
         <span v-if="usage !== null">使用情况 · <button v-if="usage" class="link" @click="openUsage">{{ usage }} 条知识</button><template v-else>0 条知识</template></span></div>
       <section v-for="section in sections" :key="section.key" class="template-section">
         <button class="section-toggle" :aria-expanded="expanded.includes(section.key)" @click="toggle(section.key)">{{ expanded.includes(section.key) ? '▾' : '▸' }} {{ section.name }} <span>{{ section.items.length }}</span></button>

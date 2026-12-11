@@ -49,6 +49,11 @@ class Classifications {
                     SELECT a.material_id, a.class_id, c.parent_id FROM mc_material_class a
                     JOIN mc_material m ON m.id = a.material_id AND m.archived_at IS NULL
                     JOIN mc_classification c ON c.id = a.class_id
+                    UNION ALL
+                    SELECT m.id, 'material-other', NULL FROM mc_material m
+                    WHERE m.archived_at IS NULL AND NOT EXISTS (
+                        SELECT 1 FROM mc_material_class a JOIN mc_classification c ON c.id = a.class_id
+                        WHERE a.material_id = m.id AND c.group_code = 'MATERIAL')
                 ), effective_assignments AS (
                     SELECT material_id, class_id FROM active_assignments
                     UNION

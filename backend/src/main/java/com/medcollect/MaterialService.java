@@ -18,10 +18,12 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Service
 class MaterialService {
     private final Store store;
+    private final Classifications classifications;
     private final TransactionTemplate transactions;
 
-    MaterialService(Store store, TransactionTemplate transactions) {
+    MaterialService(Store store, Classifications classifications, TransactionTemplate transactions) {
         this.store = store;
+        this.classifications = classifications;
         this.transactions = transactions;
     }
 
@@ -252,7 +254,8 @@ class MaterialService {
         } else {
             from += classFilter("classId", classId, filters);
         }
-        from += classFilter("domainId", domainId, filters) + classFilter("materialTypeId", materialTypeId, filters);
+        from += "other".equals(domainId) ? " AND " + withoutClassification("DOMAIN") : classFilter("domainId", domainId, filters);
+        from += classFilter("materialTypeId", materialTypeId, filters);
         var result = store.page("m.*", from, "m.captured_at DESC, m.id", filters, page, size, LibraryItem.class);
         if (result.rows().isEmpty()) return new Page<>(List.of(), result.total(), result.page(), result.size());
         var ids = result.rows().stream().map(LibraryItem::id).toList();
@@ -274,9 +277,45 @@ class MaterialService {
 
     private String classFilter(String key, String id, Map<String, Object> params) {
         if (trim(id).isBlank()) return "";
+        if ("material-other".equals(id) && !"domainId".equals(key)) {
+            return " AND (EXISTS (SELECT 1 FROM mc_material_class a WHERE a.material_id=m.id AND a.class_id='material-other')"
+                    + " OR " + withoutClassification("MATERIAL") + ")";
+        }
         params.put(key, id);
         return " AND EXISTS (SELECT 1 FROM mc_material_class a JOIN mc_classification c ON c.id = a.class_id"
                 + " WHERE a.material_id = m.id AND (c.id = :" + key + " OR c.parent_id = :" + key + "))";
+    }
+
+    private String withoutClassification(String group) {
+        return "NOT EXISTS (SELECT 1 FROM mc_material_class a JOIN mc_classification c ON c.id=a.class_id"
+                + " WHERE a.material_id=m.id AND c.group_code='" + group + "')";
+    }
+
+    record Edit(@jakarta.validation.constraints.Positive int revision,
+                @jakarta.validation.constraints.NotBlank @jakarta.validation.constraints.Size(max=400) String title,
+                @jakarta.validation.constraints.Size(max=600) String authors,
+                @jakarta.validation.constraints.Size(max=320) String publisher,
+                @jakarta.validation.constraints.Size(max=50) String published,
+                @jakarta.validation.constraints.NotNull @jakarta.validation.constraints.Size(max=3)
+                Map<Classifications.Group, @jakarta.validation.constraints.NotNull @jakarta.validation.constraints.Size(max=50)
+                        List<@jakarta.validation.constraints.NotBlank @jakarta.validation.constraints.Size(max=36) String>> classifications) {}
+
+    @Transactional
+    MaterialDetail edit(String id, Edit input, String actor) {
+        if (!input.classifications().isEmpty()) classifications.lock();
+        Material current = store.lockActiveMaterial(id);
+        String title = requireText(input.title(), "请填写原件名称");
+        changed(store.db().sql("""
+                UPDATE mc_material SET title = :title, authors = :authors, publisher = :publisher, published = :published,
+                    revision = revision + 1 WHERE id = :id AND revision = :revision
+                """).param("title", title).param("authors", trim(input.authors()), Types.VARCHAR)
+                .param("publisher", trim(input.publisher()), Types.VARCHAR).param("published", trim(input.published()), Types.VARCHAR)
+                .param("id", id).param("revision", input.revision()).update());
+        input.classifications().forEach((group, selected) -> classifications.assign(
+                new Classifications.Assignment(group, List.of(id), selected), actor));
+        store.event("MATERIAL", id, "UPDATED", actor, current.title().equals(title) ? "更新资料信息" : current.title() + " → " + title);
+        Material updated = store.material(id);
+        return new MaterialDetail(updated, store.extractedText(updated), store.displayFileName(updated));
     }
 
     @Transactional

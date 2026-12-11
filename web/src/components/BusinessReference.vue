@@ -50,16 +50,16 @@ onBeforeUnmount(() => observer?.disconnect())
 <template>
   <article ref="card" class="business-reference">
     <div class="business-reference-heading">
-      <a v-if="candidate.url" :href="candidate.url" target="_blank" rel="noopener noreferrer">{{ candidate.title || '查看 4.23 业务记录' }} <ExternalLink :size="13" aria-hidden="true" /></a>
-      <strong v-else>{{ candidate.title || '4.23 业务记录' }}</strong>
-      <span class="business-reference-status" aria-label="4.23 启用状态"><StateBadge :state="status" :labels="statusLabels" /></span>
+      <a v-if="candidate.url" :href="candidate.url" target="_blank" rel="noopener noreferrer">{{ candidate.title || '查看业务记录' }} <ExternalLink :size="13" aria-hidden="true" /></a>
+      <strong v-else>{{ candidate.title || '业务记录' }}</strong>
+      <span class="business-reference-status" aria-label="业务启用状态"><StateBadge :state="status" :labels="statusLabels" /></span>
     </div>
     <small v-if="candidate.basis" class="subline">{{ candidate.basis }} · {{ candidate.collectorCreated ? '采集系统新增' : '业务原有' }}</small>
     <small class="subline business-id">业务 ID {{ candidate.id }}</small>
     <details class="raw-text" @toggle="e => { if (e.target.open) load() }">
       <summary>查看业务资料和停用位置</summary>
       <div class="form-grid inset">
-        <p v-if="loading" class="muted" role="status">正在读取 4.23 资料</p>
+        <p v-if="loading" class="muted" role="status">正在读取业务资料…</p>
         <p v-if="error" class="message error" role="alert">{{ error }} <button class="link" @click="load">重试</button></p>
         <template v-if="detail">
           <dl class="metadata">
@@ -74,8 +74,8 @@ onBeforeUnmount(() => observer?.disconnect())
           <ul v-if="detail.attachments.length" class="simple-list" aria-label="业务附件">
             <li v-for="(file,i) in detail.attachments" :key="i"><a v-if="file.url" :href="file.url" target="_blank" rel="noopener noreferrer">{{ file.name }}</a><span v-else>{{ file.name }}</span></li>
           </ul>
-          <p class="muted">在 4.23 的「知识管理」进入上述业务入口，按标题找到同一条记录，在「是否启用」列处理。</p>
-          <a :href="detail.managementUrl" target="_blank" rel="noopener noreferrer">打开 4.23 知识管理 <ExternalLink :size="13" aria-hidden="true" /></a>
+          <p class="muted">在业务系统的「知识管理」按标题查找记录，在「是否启用」列处理。</p>
+          <a :href="detail.managementUrl" target="_blank" rel="noopener noreferrer">打开业务知识管理 <ExternalLink :size="13" aria-hidden="true" /></a>
         </template>
       </div>
     </details>

@@ -93,7 +93,8 @@ final class Records {
                       boolean useAi, java.util.UUID requestId, boolean reuseExisting, @jakarta.validation.Valid DraftTarget target) {}
     record DraftEdit(@Positive int revision, @NotBlank @Size(max = 100) String title,
                      @Size(max = 12000) String summary, Map<String, String> fields,
-                     Map<String, List<String>> relations, @Size(max=60) String knowledgeClass) {}
+                     Map<String, List<String>> relations, @Size(max=60) String knowledgeClass,
+                     @Size(max=20) List<@NotNull @Positive Integer> evidencePages) {}
     record Event(String id, String entityType, String entityId, String action, String actor, long occurredAt, String note) {}
     record Dashboard(long tasks, long materials, long pendingMaterials, long pendingKnowledge, long synced, long metadata,
                      long unparsed, long readyToSync, long syncFailed, long written, long skipped, long businessRecords) {}

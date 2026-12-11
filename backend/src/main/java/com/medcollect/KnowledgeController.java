@@ -26,6 +26,7 @@ class KnowledgeController {
     private final ParseJobs parses;
     private final BusinessPublication publication;
     private final BusinessPdfLinks pdfLinks;
+    private final KnowledgeEvidence evidence;
 
     record Change(@Positive int revision, @Size(max = 1000) String note) {}
     record GuideRevision(@Positive int revision, @jakarta.validation.constraints.NotBlank @Size(max = 60) String knowledgeClass) {}
@@ -53,7 +54,7 @@ class KnowledgeController {
 
     KnowledgeController(KnowledgeWorkflow workflow, KnowledgeTemplates templates,
                         Store store, SyncService sync, SyncReviews reviews, ModelService model, ParseJobs parses,
-                        BusinessPublication publication, BusinessPdfLinks pdfLinks) {
+                        BusinessPublication publication, BusinessPdfLinks pdfLinks, KnowledgeEvidence evidence) {
         this.workflow = workflow;
         this.templates = templates;
         this.store = store;
@@ -63,6 +64,7 @@ class KnowledgeController {
         this.parses = parses;
         this.publication = publication;
         this.pdfLinks = pdfLinks;
+        this.evidence = evidence;
     }
 
     @GetMapping("/categories")
@@ -102,9 +104,12 @@ class KnowledgeController {
                         original.formatCode(), original.fileName(), original.sourceUrl(), original.sourceName(),
                         original.capturedAt(), original.status(), original.fetchedUrl(), KnowledgeText.citation(original),
                         original.archivedAt(), original.archivedBy(), original.archiveReason(), store.displayFileName(original)));
-        result.put("events", store.events("KNOWLEDGE", id));
+        var events = store.events("KNOWLEDGE", id);
+        result.put("events", events);
         var draft = store.knowledge(id);
         String note = knowledge.fields().get(KnowledgeText.SOURCE);
+        result.put("modelExcerpts", evidence.modelExcerpts(events));
+        result.put("revisionEvidence", evidence.revisionEvidence(original,note,events));
         result.put("deliverySource", KnowledgeText.businessSource(original, note));
         result.put("deliveryCitation", KnowledgeText.businessCitation(original, note));
         result.put("syncReview", reviews.preview(draft));

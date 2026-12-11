@@ -38,7 +38,7 @@ onMounted(()=>search())
       <label>业务子类<select v-model="cls" @change="search()"><option value="">全部类别</option><option v-for="n in subjects" :key="n.id" :value="n.businessCode">{{ n.name }} · {{ n.businessCode }}</option></select></label>
       <label>文献标题<input v-model.trim="query" placeholder="输入标题关键词" maxlength="100" /></label><button class="button primary" :disabled="loading"><Search :size="15"/>查询</button>
     </form>
-    <p v-if="loading" class="muted" role="status">正在读取 4.23 文献…</p>
+    <p v-if="loading" class="muted" role="status">正在查询业务文献…</p>
     <template v-else><div class="library-total">{{ types[type] }} · {{ rows.total }} 篇</div>
       <button v-for="r in rows.rows" :key="r.id" class="library-row" @click="open(r)"><FileText :size="17"/>
         <span><strong>{{ r.title }}</strong><small>{{ className(r.knowledgeClass) }}<template v-if="r.source"> · {{ r.source }}</template></small></span><span class="link">查看</span></button>
@@ -48,7 +48,7 @@ onMounted(()=>search())
   <section v-else class="form-grid"><button class="link" @click="selected=null;error=''"><ArrowLeft :size="15"/>返回检索结果</button>
     <div><p class="muted">{{ types[selected.item.type] }} · {{ className(selected.item.knowledgeClass) }}</p><h2>{{ selected.item.title }}</h2></div>
     <div><h3>业务摘要</h3><p class="reading-text">{{ selected.summary || '业务记录未填写摘要' }}</p></div>
-    <a :href="selected.item.businessUrl" target="_blank" rel="noopener">打开 4.23 知识记录 <ExternalLink :size="14"/></a>
+    <a :href="selected.item.businessUrl" target="_blank" rel="noopener">打开业务知识 <ExternalLink :size="14"/></a>
     <a v-if="selected.publisherUrl" :href="selected.publisherUrl" target="_blank" rel="noopener">查看原始文献来源 <ExternalLink :size="14"/></a>
     <label>采集内容<select v-model="attachment"><option v-for="f in selected.attachments" :key="f.id" :value="f.id">{{ f.name }}</option><option value="">仅采集来源和摘要</option></select></label>
   </section>

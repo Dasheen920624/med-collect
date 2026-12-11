@@ -1,5 +1,41 @@
 # 医疗文献采集系统 Docker 部署与更新
 
+## 2026-12-11 交付验收
+
+3.27 运行发行 `0.1.36-20261210-151450-4d240cf17ce7`。交付验收核对了容器健康、当前 JAR 指纹、Oracle 表空间、PDF 与 HTML 文件指纹及 SearXNG 连通。程序、静态资源和依赖均与本次干净构建一致。生产回读凭据保存在 `/zoesoft/med-collect/operations/final-delivery-20261211/`。[最终交付与验收](final-delivery.md)
+
+## 2026-12-10 按子类和 ICD-10 解析 PDF
+
+3.27 当前发行 `0.1.36-20261210-151450-4d240cf17ce7`，JAR SHA-256 为 `4d240cf17ce708d6355416a6d2cff622458f69300d30a2411d33e8c516e31c44`。Vue 生产构建通过，后端程序和依赖与通过 49 项测试的解析发行一致。应用容器在 Oracle 配置下健康。模型摘录位置及人工确认的依据页通过现有操作日志表保存。
+
+发行目录为 `/zoesoft/med-collect/releases/0.1.36-20261210-151450-4d240cf17ce7/`，沿用 `operations/manuals-supplement-20261130/deploy_business_metadata.sh` 部署。回退指针 `previous.env` 指向 `0.1.36-20261210-150705-28b1c3385a96`，该版已包含解析功能。回到本节点之前可选 `0.1.36-20261210-141344-8781541fe78f`。操作参见本文的 Docker 发行回退步骤。
+
+现网确认使用已收录的 43 页《中国心肌病综合管理指南2025》，验收记录及截图见开发交接。[采集工作台](http://192.168.3.27:18085/) [开发交接](handoff.md)
+
+## 2026-12-10 原型核查与工作台更新
+
+3.27 运行发行 `0.1.36-20261210-141344-8781541fe78f`，JAR SHA-256 为 `8781541fe78ff2a26002b3c2b0901c85814d9d3f23d37626aacd49feefe8e2ac`。Vue 使用 Node 24 构建，Spring Boot 使用 JDK 21 构建并通过 48 项后端测试。应用沿用现有 Oracle 表结构和原件卷。容器健康，`previous.env` 指向 `0.1.36-20261204-174859-9f4747321fdf`。[采集工作台](http://192.168.3.27:18085/)
+
+发行目录在 `/zoesoft/med-collect/releases/0.1.36-20261210-141344-8781541fe78f/`。使用 `sha256sum -c SHA256SUMS` 校验 JAR，部署脚本为 `/zoesoft/med-collect/operations/manuals-supplement-20261130/deploy_business_metadata.sh`。切换时脚本先校验、构建镜像并等待容器健康，再更新发行指针。需要回退时沿用本页的 Docker 发行回退步骤。
+
+来源列表的创建与修改信息来自既有操作日志。文献「编辑资料」使用 `PUT /api/materials/{id}/metadata` 保存当前修订及本次调整的分类。解析子类多选沿用现有 `POST /api/materials/{id}/parse-jobs` 批量队列。核验清单和截图归档于 `/zoesoft/med-collect/operations/ui-prototype-20261210/`。[逐项核验](collection-audit.md#2026-12-10-原型页面与采集工作台对照)
+
+## 2026-12-08 检验检查说明书来源配置
+
+3.27 在 `/zoesoft/med-collect/config/app.env` 的 `MEDCOLLECT_MANUAL_SOURCE_HOSTS` 中追加 `wap.china-pharmacy.com` 和 `www.hnpa.org.cn`。分别核对《中国药房》单篇原件和湖南省药学会发布的《中南药学》整期原件，并通过采集端核对入库指纹。12 月 4 日续办中另登记了 `journal.china-pharmacy.com`。
+
+本次用 `docker compose --env-file release.env up -d --no-deps --force-recreate app` 重新加载配置，镜像为 `med-collect:0.1.36-20261204-174859-9f4747321fdf`。Docker 健康检查通过，工作台和 CSRF 接口响应正常，管理员仪表盘及两端说明书同步回读通过。[采集工作台](http://192.168.3.27:18085/)
+
+变更前配置备份为 `/zoesoft/med-collect/operations/manual-expansion-20261204/coverage-20261208-app-env.before.sZeMsX`，权限为 `0600`。需要回退这两个来源的配置时，先核对当前配置和备份的差异，恢复所需的来源项后按同一命令重建应用容器。当前来源清单和原文核验记录见交接包中的 `20261208-source-config.json`。[说明书核验记录](manual-coverage-20261208.md)
+
+## 2026-12-04 检验检查说明书续办与 PDF 回读修复
+
+3.27 已部署 `0.1.36-20261204-174859-9f4747321fdf`。服务使用 `/zoesoft/med-collect` 下的 Docker 和 Oracle 配置。JAR SHA-256 为 `9f4747321fdfef1ece9de4f91980c60aac24df4b5d80a904033f7a51089c9c1f`。46 项后端测试通过，现网容器健康。`previous.env` 指向本次中间发行 `0.1.36-20261204-173946-7f0195a56aea`。需要回退整个节点时使用 `0.1.36-20261204-161448-2c6bbb19a265`。[采集工作台](http://192.168.3.27:18085/)
+
+4.23 保存正文时可能将附件文件名中的半角空格和括号转为 URL 编码。新版在比较采集端生成的 PDF 预览链接时按同一个文件名核对，并通过附件接口恢复在新标签页打开的链接。回读仍核对正文、附件所属记录、文件名、预览参数、原件指纹和版本。发布前核对业务和采集两端的回执。
+
+4 份已写入正文的稿件从采集端原修订继续同步。该批的原件、差异、版本与最终回读保存于 `/zoesoft/med-collect/operations/manual-expansion-20261204/`。续办前使用目录内的 `SHA256SUMS` 校验凭据，查看 `final/` 和各批审核依据。[续办清单](manual-expansion-20261204.md)
+
 ## 2026-12-04 PDF 新标签页预览
 
 3.27 部署发行 `0.1.36-20261204-161448-2c6bbb19a265`，JAR SHA-256 为 `2c6bbb19a2657295d06f8e69e4c0c329e6c4c4a1a25e11964ec8c280c0acfbcd`。Docker 使用 Oracle 配置，45 项后端测试通过。回退本次兼容更新时使用 `0.1.36-20261204-155928-2b11026cf9d9`，回退本次 PDF 预览功能时使用 `0.1.36-20261204-140608-5b72bf0f45c9`。本次应用更新沿用既有数据库表。

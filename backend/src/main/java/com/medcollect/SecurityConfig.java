@@ -45,7 +45,8 @@ class SecurityConfig {
                                 "/api/knowledge/*/metadata-revision", "/api/knowledge/*/guide-quality-revision",
                                 "/api/knowledge/*/business-publication", "/api/knowledge/*/pdf-preview-link").hasRole("ADMIN")
                         .requestMatchers(HttpMethod.PUT, "/api/sources/**", "/api/tasks/**",
-                                "/api/classifications/**", "/api/template-profiles/**", "/api/materials/*/provenance").hasRole("ADMIN")
+                                "/api/classifications/**", "/api/template-profiles/**",
+                                "/api/materials/*/metadata", "/api/materials/*/provenance").hasRole("ADMIN")
                         .anyRequest().authenticated())
                 .csrf(csrf -> csrf.csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse())
                         .csrfTokenRequestHandler(new CsrfTokenRequestAttributeHandler()))

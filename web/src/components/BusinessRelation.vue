@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { Search, X } from '@lucide/vue'
 import { api, list } from '../api'
+import { businessText } from '../labels'
 const props=defineProps({ type:String, relation:String, label:String, modelValue:Array, editable:Boolean })
 const emit=defineEmits(['update:modelValue','choose'])
 const term=ref(''), page=ref(1), open=ref(false), result=ref({rows:[],total:0}), known=ref({}), error=ref(''), reading=ref(false)
@@ -22,12 +23,13 @@ watch([term,base],()=>{page.value=1})
 watch([term,page,open,base],([q,p,isOpen,path],_,onCleanup)=>{
   let active=true
   if(!isOpen) return
+  const request = new AbortController()
   reading.value=true; error.value=''; result.value={rows:[],total:0}
   const timer=setTimeout(async()=>{
-    try { const resp=await list(path,{query:q,page:p,size:8}); if(active) result.value=resp }
+    try { const resp=await list(path,{query:q,page:p,size:8},{signal:request.signal}); if(active) result.value=resp }
     catch(e){if(active) error.value=e.message} finally{if(active) reading.value=false}
   }, q ? 250 : 0)
-  onCleanup(()=>{active=false;clearTimeout(timer)})
+  onCleanup(()=>{active=false;clearTimeout(timer);request.abort()})
 })
 function choose(o) {
   known.value={...known.value,[o.value]:o}
@@ -44,9 +46,9 @@ function choose(o) {
       <button v-if="editable" type="button" class="icon-button" :aria-label="'移除'+(known[v]?.name || v)" @click="emit('update:modelValue',selected.filter(i=>i!==v))"><X :size="13" /></button></span></div>
     <small v-else class="muted">尚未关联</small>
     <div v-if="open && editable" class="dict-search"><div class="search"><Search :size="15"/><input v-model.trim="term" :aria-label="'搜索'+label" placeholder="输入名称或编码" @keydown.enter.prevent /></div>
-      <small v-if="reading">正在查询 4.23…</small>
+      <small v-if="reading" role="status">正在查询字典…</small>
       <button v-for="o in result.rows" :key="o.value" type="button" class="option-row" :disabled="selected.includes(o.value)" @click="choose(o)">
-        <span>{{ o.name }} <small>{{ o.source }}</small></span><code>{{ o.code }}</code></button>
+        <span>{{ o.name }} <small>{{ businessText(o.source) }}</small></span><code>{{ o.code }}</code></button>
       <small v-if="!reading && !result.rows.length && !error">没有匹配条目</small>
       <div v-if="result.total>8" class="field-top"><button type="button" class="link" :disabled="page===1" @click="page--">上一页</button>
         <small>{{ page }} / {{ Math.ceil(result.total/8) }}</small><button type="button" class="link" :disabled="page*8>=result.total" @click="page++">下一页</button></div>

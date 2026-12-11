@@ -39,6 +39,13 @@ class TemplateProfiles {
         return schema(code, templates.draftClass(code, selected));
     }
 
+    String className(KnowledgeTemplates.Schema schema) {
+        if (trim(schema.knowledgeClass()).isEmpty()) return "";
+        return templates.classes(schema.category().code()).stream()
+                .filter(option -> schema.knowledgeClass().equals(option.code()))
+                .map(KnowledgeTemplates.ClassOption::name).findFirst().orElse("");
+    }
+
     KnowledgeTemplates.Schema schema(String code, String knowledgeClass) {
         var base = templates.schema(code, knowledgeClass);
         return store.db().sql("SELECT rules_json, revision FROM mc_template_profile WHERE profile_key = :key")

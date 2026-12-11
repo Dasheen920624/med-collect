@@ -2,6 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { Cable, Database, Sparkles } from '@lucide/vue'
 import { api, send } from '../api'
+import { businessText } from '../labels'
 import PageHeader from '../components/PageHeader.vue'
 
 const emit = defineEmits(['notice'])
@@ -37,7 +38,7 @@ async function test(target) {
   try {
     const result = await send('/settings/' + target + '-test')
     if (target === 'model') modelResult.value = result.message + ' · ' + result.model
-    else targetResult.value = result.message + ' · ' + result.categories.length + ' 个业务类别入口'
+    else targetResult.value = businessText(result.message) + ' · ' + result.categories.length + ' 个业务类别入口'
   } catch (e) { issue.value = e.message }
   finally { busy.value = '' }
 }

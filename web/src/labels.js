@@ -4,7 +4,7 @@ export const knowledgeStates = {
   SYNCING: '同步中', SYNC_FAILED: '同步异常', SYNCED: '已同步', REFERENCE_ONLY: '业务原有 · 仅对照', SYNC_DECLINED: '不予同步',
 }
 export const runStates = { RUNNING: '执行中', SUCCEEDED: '已完成', PARTIAL: '部分完成', FAILED: '失败' }
-export const modes = { URL: '指定网址下载', EUROPE_PMC: '文献检索', WEB: '全网搜索', UPLOAD: '手工上传', BUSINESS: '4.23 业务文献' }
+export const modes = { URL: '指定网址下载', EUROPE_PMC: '文献检索', WEB: '全网搜索', UPLOAD: '手工上传', BUSINESS: '业务文献导入' }
 export const resultStates = { CAPTURED: '原文已入库', DUPLICATE: '已有记录', FAILED: '获取失败',
   FILTERED: '资料类型不符',
   CANDIDATE: '搜索结果', METADATA: '仅来源和摘要', REMOVED: '原件已移除' }
@@ -16,7 +16,8 @@ export const relations = {
 }
 export const actions = {
   PROVENANCE_SEPARATED: '分离知识出处与正文', ARCHIVED: '移出工作台', SYNC_DECLINED: '确认不予同步', SIMILAR_ACCEPTED: '核对相似资料后同意新增',
-  AI_REVIEW: 'AI 预审核', PARSE_EVIDENCE: '解析原文依据', CLASSIFIED: '资料分类', CREATED: '创建', UPDATED: '更新', CAPTURED: '采集入库', PARSED: '模型解析', EDITED: '保存草稿',
+  AI_REVIEW: 'AI 预审核', PARSE_EVIDENCE: '模型原始摘录', MODEL_PDF_EXCERPT: '模型原始摘录', REVISION_PDF_PAGES: '保存修订稿依据页',
+  CLASSIFIED: '资料分类', CREATED: '创建', UPDATED: '更新', CAPTURED: '采集入库', PARSED: '模型解析', EDITED: '保存草稿',
   PENDING: '提交人工审核', APPROVED: '审核通过', RETURNED: '审核退回', SYNC_STARTED: '发起同步',
   SYNC_POSTING: '请求新增知识', SYNC_CREATE_REQUESTED: '请求新增知识', SYNC_CREATE_RECEIVED: '收到业务主键',
   SYNC_CREATED: '确认业务新增回执', SYNC_UPLOADED: '上传 PDF',
@@ -57,3 +58,8 @@ export function dateRange(from, until) {
   }
 }
 export const objectId = (id) => encodeURIComponent(id)
+
+// Stored status messages can still use the business system's legacy address label.
+export function businessText(text) {
+  return typeof text === 'string' ? text.replace(/(?:https?:\/\/)?192\.168\.4\.23(?:\b|(?=\/))|\b4\.23\b/g, '业务系统') : text
+}

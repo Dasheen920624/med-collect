@@ -218,6 +218,11 @@ class CollectionController {
         return materials.decide(id, input, actor.getName());
     }
 
+    @PutMapping("/materials/{id}/metadata")
+    MaterialDetail editMaterial(@PathVariable String id, @Valid @RequestBody MaterialService.Edit input, Principal actor) {
+        return materials.edit(id, input, actor.getName());
+    }
+
     @PutMapping("/materials/{id}/provenance")
     MaterialDetail provenance(@PathVariable String id, @Valid @RequestBody MaterialService.Provenance input, Principal actor) {
         return materials.verifyProvenance(id,input,actor.getName());

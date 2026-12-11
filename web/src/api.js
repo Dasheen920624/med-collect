@@ -1,7 +1,9 @@
+import { businessText } from './labels'
+
 let csrf
 const catalog = new Map()
 
-// Only the shared 4.23 category names and class lists are cached. Reviews and drafts are live.
+// Only the shared business category names and class lists are cached.
 export function categoryOptions(path = '/categories') {
   const previous = catalog.get(path)
   if (previous && previous.until > Date.now()) return previous.read
@@ -33,7 +35,7 @@ export async function api(path, options = {}) {
       csrf = null
       window.dispatchEvent(new Event('medcollect:session-expired'))
     }
-    const error = new Error(result?.message || (response.status === 401 ? '请登录后继续' : response.status === 403 ? '权限不足或会话已更新' : '请求失败（' + response.status + '）'))
+    const error = new Error(businessText(result?.message) || (response.status === 401 ? '请登录后继续' : response.status === 403 ? '权限不足或会话已更新' : '请求失败（' + response.status + '）'))
     error.status = response.status
     throw error
   }

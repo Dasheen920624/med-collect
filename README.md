@@ -2,7 +2,7 @@
 
 Java 21、Spring Boot 和 Vue 3 应用。支持指定网址、栏目、Europe PMC 文献检索、可配置的全网搜索、4.23 业务文献选采及手工上传。资料入库后保留原始来源和原件，审核员可以按 4.23 知识模板手工建稿或调用 OpenAI 兼容模型解析。同步前核对重复知识和字段差异，人工审核通过后按处理决定新增、更新原业务记录或登记跳过。
 
-[医疗文献采集功能与验收记录](docs/collection-audit.md) · [原型分析、业务存储和开发计划](docs/implementation.md) · [分节点交接和验收](docs/handoff.md) · [服务器部署与更新](docs/deployment.md)
+[最终交付与验收](docs/final-delivery.md) · [功能与历次验收记录](docs/collection-audit.md) · [原型与业务数据契约](docs/implementation.md) · [分节点交接](docs/handoff.md) · [服务器部署与更新](docs/deployment.md)
 
 ## 构建与本地运行
 
@@ -12,7 +12,8 @@ Java 21、Spring Boot 和 Vue 3 应用。支持指定网址、栏目、Europe PM
 pnpm --dir web install --frozen-lockfile
 pnpm --dir web build
 mvn -f backend/pom.xml clean verify
-& "$env:JAVA_HOME/bin/java.exe" -jar backend/target/med-collect-0.1.12.jar
+$collectorVersion = ([xml](Get-Content -LiteralPath 'backend/pom.xml' -Raw)).project.version
+& "$env:JAVA_HOME/bin/java.exe" -jar "backend/target/med-collect-$collectorVersion.jar" --spring.profiles.active=local
 ~~~
 
 打开 [本地采集工作台](http://127.0.0.1:8085/)。`local` 使用当前运行目录下 `.medcollect/db` 的 H2，原件保存到 `.medcollect/originals`。回环地址的本地体验账户为 `admin`，密码为 `medcollect-local`。运行 Vue 开发服务器可用 `pnpm --dir web dev`，其 `/api` 请求代理到 `127.0.0.1:8085`。更改代理地址时设置 `MEDCOLLECT_DEV_API`。
@@ -33,7 +34,8 @@ $env:MEDCOLLECT_CDSS_PASSWORD = Read-Host '业务账户密码' -MaskInput
 $env:MEDCOLLECT_MODEL_URL = Read-Host 'OpenAI 兼容网关地址'
 $env:MEDCOLLECT_MODEL_KEY = Read-Host '模型 API 密钥' -MaskInput
 $env:MEDCOLLECT_CDSS_CERT_SHA256 = Read-Host '业务系统叶证书 SHA-256 指纹，可留空使用信任链'
-& "$env:JAVA_HOME/bin/java.exe" -jar backend/target/med-collect-0.1.12.jar --spring.profiles.active=oracle
+$collectorVersion = ([xml](Get-Content -LiteralPath 'backend/pom.xml' -Raw)).project.version
+& "$env:JAVA_HOME/bin/java.exe" -jar "backend/target/med-collect-$collectorVersion.jar" --spring.profiles.active=oracle
 ~~~
 
 业务 HTTPS 使用 JVM 信任链，也支持用现场核验的指纹固定叶证书。在系统设置测试业务连接并刷新模板后，可设置 `MEDCOLLECT_CDSS_SYNC_ENABLED=true` 并重启采集服务。

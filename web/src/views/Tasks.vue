@@ -4,7 +4,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { History, Play, RefreshCw, Search, Sparkles, Upload } from '@lucide/vue'
 import { api, list, send } from '../api'
 import { usePagedList } from '../usePagedList'
-import { date, dateRange, modes, resultStates, runStates, scheduleText } from '../labels'
+import { businessText, date, dateRange, modes, resultStates, runStates, scheduleText } from '../labels'
 import Drawer from '../components/Drawer.vue'
 import EmptyState from '../components/EmptyState.vue'
 import UploadOriginal from '../components/UploadOriginal.vue'
@@ -152,7 +152,7 @@ function taskActions(task, latest = task.latestRun) {
   else if (task.selectResults) label = completed ? '重新搜索' : '搜索'
   else if (imported) label = completed ? '重新导入' : '导入'
   else if (completed) label = '再次执行'
-  return { edit, label, inList: task.enabled && !completed }
+  return { edit, label: task.enabled ? label : '', inList: task.enabled && !completed }
 }
 const detailActions = computed(() => selectedTask.value ? taskActions(selectedTask.value.task, selectedTask.value.runs[0]) : {})
 const resultLabel = entry => entry.archivedAt ? 'ARCHIVED' : entry.status
@@ -266,7 +266,7 @@ function resultText(r) {
     <div class="panel-head"><h2>采集任务列表</h2><div class="actions">
       <button class="link" @click="showHistory()"><History :size="15" /> 执行记录</button>
       <button v-if="session.admin" class="link" @click="edit(null,'EUROPE_PMC')">文献检索</button>
-      <button v-if="session.cdssConfigured" class="link" @click="businessLibrary=true">从 4.23 导入文献</button>
+      <button v-if="session.cdssConfigured" class="link" @click="businessLibrary=true">从业务系统导入文献</button>
       <button v-if="session.admin" class="link" @click="openPlanner"><Sparkles :size="15" /> 智能规划</button>
       <button class="icon-button" aria-label="刷新任务" :disabled="loading" @click="load()"><RefreshCw :size="15" /></button></div></div>
     <form class="filters" @submit.prevent="searchTasks">
@@ -324,7 +324,7 @@ function resultText(r) {
   <Drawer v-if="selectedTask" :title="selectedTask.task.name" subtitle="采集任务详情" wide @close="selectedTask = null">
     <dl class="metadata">
       <div><dt>采集方式</dt><dd>{{ modes[selectedTask.task.mode] }}</dd></div>
-      <div v-if="selectedTask.task.mode === 'BUSINESS'"><dt>采集范围</dt><dd>4.23 知识管理 · {{ selectedTask.task.queryText.endsWith('/metadata') ? '来源和摘要' : '选定的文献附件' }}</dd></div>
+      <div v-if="selectedTask.task.mode === 'BUSINESS'"><dt>采集范围</dt><dd>业务知识管理 · {{ selectedTask.task.queryText.endsWith('/metadata') ? '来源和摘要' : '选定的文献附件' }}</dd></div>
       <div v-else><dt>采集范围</dt><dd>{{ [...(selectedTask.sourceIds || []).map(id => sources.find(item => item.id === id)?.name),
         ...(selectedTask.urls || []), selectedTask.task.queryText].filter(Boolean).filter((item, i, all) => all.indexOf(item) === i).join(' · ') ||
         sources.find(item => item.id === selectedTask.task.sourceId)?.url || '—' }}</dd></div>
@@ -351,9 +351,10 @@ function resultText(r) {
       </li></ul>
     </section>
     <details class="raw-text"><summary>操作记录</summary><Events :events="selectedTask.events" /></details>
-    <template v-if="session.admin && detailActions.label" #footer>
-      <button v-if="detailActions.edit" class="button secondary" :disabled="busy" @click="edit(selectedTask.task)">编辑任务</button>
-      <button class="button primary" :disabled="busy" @click="run(selectedTask.task)">
+    <template #footer>
+      <button class="button secondary" :disabled="busy" @click="selectedTask = null">关闭</button>
+      <button v-if="session.admin && detailActions.edit" class="button secondary" :disabled="busy" @click="edit(selectedTask.task)">编辑任务</button>
+      <button v-if="session.admin && detailActions.label" class="button primary" :disabled="busy" @click="run(selectedTask.task)">
         <Upload v-if="selectedTask.task.mode === 'UPLOAD'" :size="17" /><Play v-else :size="17" />
         {{ detailActions.label }}
       </button>
@@ -417,18 +418,18 @@ function resultText(r) {
       <div><dt>处理结果</dt><dd>原文 {{ selectedRun.run.newCount }} · 来源记录 {{ selectedRun.run.metadataCount }} · 重复 {{ selectedRun.run.duplicateCount }} · 失败 {{ selectedRun.run.failureCount }}</dd></div>
       <div v-if="selectedRun.run.parentRunId"><dt>关联搜索</dt><dd><button class="link" @click="openRun(selectedRun.run.parentRunId)">查看搜索结果</button></dd></div>
     </dl>
-    <p v-if="selectedRun.run.note" class="message">{{ selectedRun.run.note }}</p>
+    <p v-if="selectedRun.run.note" class="message">{{ businessText(selectedRun.run.note) }}</p>
     <section class="form-section">
       <h3>资料明细</h3>
       <div v-if="selectedRun.results.length" class="table-wrap">
         <table><thead><tr><th>资料或来源</th><th>结果</th><th>说明</th></tr></thead>
           <tbody><tr v-for="entry in selectedRun.results" :key="entry.id">
-            <td><input v-if="session.admin && entry.status === 'CANDIDATE'" v-model="selectedCandidates" type="checkbox"
+            <td><input v-if="session.admin && selectedRun.run.status !== 'RUNNING' && entry.status === 'CANDIDATE'" v-model="selectedCandidates" type="checkbox"
               :value="entry.id" :aria-label="'选择 ' + (entry.title || entry.url)" />
               <button v-if="entry.materialId" class="link" @click="emit('navigate', 'materials', entry.materialId)">{{ entry.title || '查看原文' }}</button>
               <a v-else-if="entry.url" :href="entry.url" target="_blank" rel="noopener noreferrer" class="table-url">{{ entry.title || entry.url }}</a>
               <span v-else>{{ entry.title || '—' }}</span></td>
-            <td><StateBadge :state="resultLabel(entry)" :labels="detailResultStates" /></td><td>{{ entry.note || '—' }}</td>
+            <td><StateBadge :state="resultLabel(entry)" :labels="detailResultStates" /></td><td>{{ businessText(entry.note) || '—' }}</td>
           </tr></tbody></table>
       </div>
       <p v-else class="muted">{{ selectedRun.run.status === 'RUNNING' ? '等待采集结果…' : '暂无资料明细' }}</p>

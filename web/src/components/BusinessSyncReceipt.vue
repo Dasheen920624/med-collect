@@ -24,7 +24,7 @@ const checks = computed(() => {
     ['业务正文栏目', r.fieldsMatch],
     ['业务字典关联', r.relationsMatch],
     ['采集端原件 SHA-256', r.originalMatches],
-    ['4.23 PDF 原件 SHA-256', r.pdfMatches]
+    ['业务端 PDF 原件 SHA-256', r.pdfMatches]
   ].filter(([, matches]) => typeof matches === 'boolean')
 })
 const enabled = computed(() => ({ '1': '启用', '0': '停用' })[result.value?.enabled] || '未返回')
@@ -39,10 +39,10 @@ async function verify() {
 </script>
 <template>
   <section class="form-section form-grid">
-    <div class="toolbar"><h3>4.23 知识管理回执</h3>
+    <div class="toolbar"><h3>业务同步回执</h3>
       <a class="link" :href="draft.remoteUrl" target="_blank" rel="noopener noreferrer">打开业务知识 <ExternalLink :size="14"/></a></div>
     <p class="hash">业务 ID {{ draft.remoteId }}</p>
-    <button class="button secondary" :disabled="busy" @click="verify">{{ busy ? '正在回读业务记录…' : '核验 4.23 当前内容' }}</button>
+    <button class="button secondary" :disabled="busy" @click="verify">{{ busy ? '正在回读业务记录…' : '核验业务当前内容' }}</button>
     <p v-if="error" class="message error" role="alert">{{ error }}</p>
     <template v-if="result">
       <dl class="metadata">

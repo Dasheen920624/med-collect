@@ -25,6 +25,7 @@ class KnowledgeWorkflow {
     private final TemplateProfiles templates;
     private final ModelService model;
     private final DocumentReader reader;
+    private final KnowledgeEvidence evidence;
     private final ObjectMapper json;
     private final CdssClient cdss;
     private final BusinessDictionaries dictionaries;
@@ -37,12 +38,13 @@ class KnowledgeWorkflow {
                   long createdAt, long updatedAt, String remoteId, String remoteUrl, String syncPhase,
                   Long syncLease, String syncError, String updateTargetId) {}
 
-    KnowledgeWorkflow(Store store, TemplateProfiles templates, ModelService model, DocumentReader reader,
+    KnowledgeWorkflow(Store store, TemplateProfiles templates, ModelService model, DocumentReader reader, KnowledgeEvidence evidence,
                       ObjectMapper json, CdssClient cdss, TransactionTemplate transactions, BusinessDictionaries dictionaries, AppSettings settings) {
         this.store = store;
         this.templates = templates;
         this.model = model;
         this.reader = reader;
+        this.evidence = evidence;
         this.json = json;
         this.cdss = cdss;
         this.dictionaries = dictionaries;
@@ -200,11 +202,11 @@ class KnowledgeWorkflow {
             if (existing != null) return existing;
         }
         String attempt = id();
-        String targetName = resolveParseTarget(plan.schema(), request.target());
+        var target = resolveParseTarget(plan.schema(), request.target());
         String reusable = claimParse(plan, attempt);
         if (reusable != null) return detail(reusable);
         try {
-            return generate(plan, id, actor, targetName, result -> {
+            return generate(plan, id, actor, target, result -> {
                 changed(store.db().sql("""
                         UPDATE mc_parse_attempt SET state='COMPLETED', finished_at=:now
                         WHERE id=:id AND started_at>:since
@@ -229,17 +231,31 @@ class KnowledgeWorkflow {
             return true;
         });
         if (!recovered) {
-            String targetName = resolveParseTarget(plan.schema(), request.target());
-            generate(plan, id, actor, targetName, finish);
+            var target = resolveParseTarget(plan.schema(), request.target());
+            generate(plan, id, actor, target, finish);
         }
     }
 
-    private String resolveParseTarget(KnowledgeTemplates.Schema schema, DraftTarget target) {
+    private BusinessCatalog.Option resolveParseTarget(KnowledgeTemplates.Schema schema, DraftTarget target) {
         if (target == null) return null;
         if (!schema.category().relations().contains(target.relation())) throw bad("该知识模板不支持所选字典");
         var options = dictionaries.resolve(schema.category().code(),target.relation(),List.of(target.value()),true);
         if (options.size() != 1) throw bad("所选解析对象在业务字典中不存在或已停用");
-        return options.getFirst().name();
+        return options.getFirst();
+    }
+
+    private ModelService.Analysis analyze(Material material, KnowledgeTemplates.Schema schema, DraftTarget selected,
+                                          BusinessCatalog.Option target) {
+        var scope = new ParseScope(trim(schema.knowledgeClass()),templates.className(schema),
+                selected == null ? null : selected.relation(),target);
+        if (material.pdf() && (selected != null || List.of("8-1","8-2").contains(schema.category().code()))) {
+            return model.analyze(material,schema,"",scope,reader.pdfForAnalysis(store.bytes(material),scope));
+        }
+        String original = material.pdf() ? reader.pdfForAnalysis(store.bytes(material)) : store.extractedText(material);
+        if (trim(original).isBlank() && (selected != null || trim(material.sourceAbstract()).isBlank())) {
+            throw bad("未取得可读文字，请核验原件或手工录入摘要");
+        }
+        return model.analyze(material,schema,trim(original),scope,null);
     }
 
     Detail reparseRevision(String id, int revision, String actor) {
@@ -250,12 +266,8 @@ class KnowledgeWorkflow {
         Material material = store.requireActive(store.material(knowledge.materialId()));
         if (material.status() != MaterialStatus.APPROVED) throw conflict("请先完成原文审核");
         var schema = schema(knowledge);
-        String targetName = resolveParseTarget(schema,DraftTarget.fromKey(knowledge.parseTargetKey()));
-        String original = material.pdf() ? reader.pdfForAnalysis(store.bytes(material),targetName) : store.extractedText(material);
-        if (trim(original).isBlank() && trim(material.sourceAbstract()).isBlank()) {
-            throw bad("未取得可读文字，请先核验原件内容");
-        }
-        var analysis = model.analyze(material, schema, trim(original),targetName);
+        var selected = DraftTarget.fromKey(knowledge.parseTargetKey());
+        var analysis = analyze(material,schema,selected,resolveParseTarget(schema,selected));
         Map<String, String> parsedFields = validateFields(material, schema, analysis.fields());
         var separated = KnowledgeText.separate(analysis.summary(), parsedFields, material);
         return transactions.execute(tx -> {
@@ -273,7 +285,7 @@ class KnowledgeWorkflow {
                     .param("fields",model.write(separated.fields()),Types.CLOB).param("model",analysis.model())
                     .param("now",store.now()).param("id",id).param("revision",revision).update());
             store.event("KNOWLEDGE",id,"REVISION_REPARSED",actor,analysis.model());
-            if (analysis.evidence() != null) store.event("KNOWLEDGE",id,"PARSE_EVIDENCE",actor,analysis.evidence());
+            evidence.generated(id,actor,revision+1,analysis.evidence());
             return detail(id);
         });
     }
@@ -329,26 +341,22 @@ class KnowledgeWorkflow {
                 .param("state",state).param("now",store.now()).param("id",attempt).update();
     }
 
-    private Detail generate(ParsePlan plan, String id, String actor, String targetName, Consumer<String> finish) {
+    private Detail generate(ParsePlan plan, String id, String actor, BusinessCatalog.Option target, Consumer<String> finish) {
         var material = plan.material();
         var request = plan.request();
         var schema = plan.schema();
         String materialId = material.id();
-        String title = limit(targetName == null ? material.title() : targetName, 100);
-        String summary = targetName == null ? material.sourceAbstract() : "";
+        String title = limit(target == null ? material.title() : target.name(), 100);
+        String summary = target == null ? material.sourceAbstract() : "";
         String modelName = null;
-        String evidence = null;
+        List<PdfAnalysis.Excerpt> excerpts = List.of();
         Map<String, String> fields = Map.of();
         if (request.useAi()) {
-            String text = material.pdf() ? reader.pdfForAnalysis(store.bytes(material),targetName) : store.extractedText(material);
-            if (trim(text).isBlank() && trim(summary).isBlank()) {
-                throw bad("未取得可读文字，请手工录入摘要");
-            }
-            var result = model.analyze(material, schema, trim(text),targetName);
+            var result = analyze(material,schema,request.target(),target);
             title = result.title();
             summary = result.summary();
             modelName = result.model();
-            evidence = result.evidence();
+            excerpts = result.evidence();
             fields = result.fields();
         }
         var text = KnowledgeText.separate(summary, fields, material);
@@ -364,7 +372,7 @@ class KnowledgeWorkflow {
                 .addValue("relations",model.write(links),Types.CLOB).addValue("target",targetKey,Types.VARCHAR)
                 .addValue("model", modelName, Types.VARCHAR).addValue("now", now);
         String usedModel = modelName;
-        String sourceQuote = evidence;
+        var modelExcerpts = excerpts;
         try {
             return transactions.execute(tx -> {
                 store.lockActiveMaterial(materialId);
@@ -375,7 +383,7 @@ class KnowledgeWorkflow {
                       :fields, :relations, 'DRAFT', 1, :model, :now, :now,:target)
                     """).paramSource(params).update();
                 store.event("KNOWLEDGE", id, usedModel == null ? "CREATED" : "PARSED", actor, usedModel);
-                if (sourceQuote != null) store.event("KNOWLEDGE",id,"PARSE_EVIDENCE",actor,sourceQuote);
+                evidence.generated(id,actor,1,modelExcerpts);
                 finish.accept(id);
                 return detail(id);
             });
@@ -417,6 +425,11 @@ class KnowledgeWorkflow {
     Detail edit(String id, DraftEdit input, String actor) {
         Knowledge knowledge = store.knowledge(id);
         Material material = store.lockActiveMaterial(knowledge.materialId());
+        List<Integer> pages = input.evidencePages()==null ? null : input.evidencePages().stream().distinct().sorted().toList();
+        if (pages != null && !pages.isEmpty()
+                && (!material.pdf() || pages.getLast() > reader.pdfPageCount(store.bytes(material)))) {
+            throw bad("依据页码超出原件的 PDF 范围");
+        }
         var selectedSchema = schema(knowledge);
         if (input.knowledgeClass() != null && !trim(knowledge.knowledgeClass()).equals(trim(input.knowledgeClass()))) {
             if (knowledge.updateTargetId() != null) throw conflict("修订稿须沿用原业务知识类别");
@@ -440,6 +453,7 @@ class KnowledgeWorkflow {
                 .param("classCode",selectedSchema.knowledgeClass(),Types.VARCHAR).param("schema",model.write(selectedSchema),Types.CLOB)
                 .param("now", store.now()).param("id", id).param("revision", input.revision()).update());
         store.event("KNOWLEDGE", id, "EDITED", actor, null);
+        if (pages != null && material.pdf()) evidence.revised(id,actor,pages);
         return detail(id);
     }
 

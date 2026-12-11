@@ -51,7 +51,7 @@ class ModelService {
     record View(String baseUrl, String model, double temperature, int timeoutSeconds, boolean keyConfigured,
                 boolean keyEditable, boolean savedKey, boolean webSearchEnabled,
                 boolean cdssConfigured, boolean cdssSyncEnabled) {}
-    record Analysis(String title, String summary, Map<String, String> fields, String model, String evidence) {}
+    record Analysis(String title, String summary, Map<String, String> fields, String model, List<PdfAnalysis.Excerpt> evidence) {}
     record Plan(@NotBlank @Size(max = 3000) String instruction) {}
     record Suggestion(String name, Records.Mode mode, String queryText) {}
 
@@ -94,8 +94,10 @@ class ModelService {
         return Map.of("model", active.model(), "message", "模型调用成功");
     }
 
-    Analysis analyze(Records.Material material, KnowledgeTemplates.Schema schema, String original, String targetName) {
+    Analysis analyze(Records.Material material, KnowledgeTemplates.Schema schema, String original, ParseScope scope,
+                     PdfAnalysis.Selection pdf) {
         Saved active = saved();
+        String targetName = scope.targetName();
         var allowed = json.createObjectNode();
         boolean manualKnowledge = List.of("8-1", "8-2").contains(schema.category().code());
         if (!material.pdf()) {
@@ -109,6 +111,7 @@ class ModelService {
         }
         var input = json.createObjectNode()
                 .put("knowledgeType", schema.category().name()).put("sourceTitle", material.title())
+                .put("knowledgeClass", scope.className()).put("knowledgeClassCode", scope.classCode())
                 .put("sourceUrl", material.sourceUrl()).put("sourceAbstract", material.sourceAbstract())
                 .put("sourceExcerpt", limit(excerpt, 42_000));
         input.set("allowedFields", allowed);
@@ -126,6 +129,7 @@ class ModelService {
                 title 和 summary 都是非空字符串。即使 allowedFields 为空，也必须从原文提取中文摘要，
                 此时只把 fields 设为 {}。摘要写成一段简明中文，概括用途、适用对象及原件明确的限制。
                 只摘取与当前项目有关的信息，避免导航、推荐文章和无关列表。不要输出代码围栏或 HTML。
+                knowledgeClass 指定本稿内容范围，题名、摘要及所有正文均须符合该子类。按子类准确取舍多主题文献。
                 摘要和正文直接陈述医学内容。文献题录、发布机构、来源地址、DOI 及许可由系统在知识出处单独保存。
                 使用可跨医院理解的专业术语。标题、摘要、正文和参考文献栏不写入公司、品牌名或采集处理说明。
                 若医学结论依赖某个厂商方法或产品，保留必要的方法限定，避免把厂商参数改写成通用标准，也不要猜测发布机构或出处。
@@ -156,41 +160,63 @@ class ModelService {
                     ? "\n本原件为 PDF，按业务规则只在摘要写入基于原文的知识概述，fields 必须为空。不得把 PDF 全文或结构化字段写入业务正文。\n"
                     : "\n将临床意义、检查方法、检查过程、检查前准备、正常值及注意事项分别放入对应字段。\n";
         }
-        List<String> passages = List.of();
+        List<PdfAnalysis.Excerpt> passages = List.of();
         if (targetName != null || manualKnowledge) {
-            passages = evidencePassages(input.remove("sourceExcerpt").asText());
-            if (passages.isEmpty()) throw bad("原件缺少可核对的正文，请补充可读原件后再解析");
+            String source = input.remove("sourceExcerpt").asText();
+            passages = pdf == null ? evidencePassages(source).stream()
+                    .map(text -> new PdfAnalysis.Excerpt(0,"",text,true)).toList() : pdf.excerpts();
+            if (passages.isEmpty()) {
+                throw bad(scope.hasClassFocus() ? "原文未定位到与所选知识子类和 ICD-10 对象对应的正文，请核对选题或手工建稿"
+                        : "原件缺少可核对的正文，请补充可读原件后再解析");
+            }
+            if (pdf != null && scope.hasClassFocus()) input.remove("sourceAbstract");
             var candidates=input.putArray("sourcePassages");
-            for (int i=0;i<passages.size();i++) candidates.addObject().put("id",i+1).put("text",passages.get(i));
+            for (int i=0;i<passages.size();i++) {
+                var passage = passages.get(i);
+                var candidate = candidates.addObject().put("id",i+1).put("text",passage.text());
+                if (passage.page()>0) candidate.put("pdfPage",passage.page()).put("section",passage.section())
+                        .put("targetPassage",passage.direct());
+            }
             prompt += """
 
-                    sourcePassages 按原文顺序提供编号和正文。返回整数 evidenceId，选出最直接支持摘要核心用途与对象的原文段落。
-                    只有题名、导航、宣传或背景时，填 0。不要用来源摘要替代原件正文作为证据。
+                    sourcePassages 提供原文段落。返回 evidenceIds 整数数组，选一至三段最直接支持摘要核心内容的原文。
+                    每项应是现有段落 id。缺少直接证据时返回空数组。只概括这些段落能支持的医学内容。
+                    不要用题名、导航、宣传或来源摘要代替证据。
                     """;
         }
         if (targetName != null) {
-            input.put("targetName",targetName);
+            input.put("targetName",targetName).put("targetCode",scope.target().code()).put("targetRelation",scope.relation());
+            input.set("targetAliases",json.valueToTree(pdf==null ? scope.names() : pdf.aliases()));
             prompt += """
 
-                    targetName 是唯一的本稿对象。另返回布尔值 targetSupported。
+                    targetName 是唯一的本稿对象，targetAliases 列出同一对象的其他写法或缩写。另返回布尔值 targetSupported。
                     仅当具体段落能支持这个项目的医学内容时，设置 targetSupported 为 true。
-                    若原文仅列名称、与该项目无关或依据不足，返回 targetSupported 为 false，evidenceId 为 0。
+                    若原文仅列名称、与该项目无关或依据不足，返回 targetSupported 为 false，evidenceIds 为空。
                     请保留原件的对象和限制，勿拼接其他项目。系统从所选段落取出原文，模型无需转抄引文。
                     """;
+            if (scope.hasClassFocus()) {
+                prompt += "\n" + scope.instruction() + """
+
+                        返回布尔值 knowledgeClassSupported，只有原文同时符合所选子类和对象时才为 true。
+                        若段落有 targetPassage 标记，所选证据须至少包含一段标记为 true 的原文，共用建议只能作补充。
+                        分清同一段的并列条件、排除条件及推荐强度，避免把观察结果或其他病种的限制写进本稿。
+                        """;
+            }
         }
         JsonNode data = analysisResponse(active, prompt, input.toString());
         if (manualKnowledge && !"GENERAL".equalsIgnoreCase(trim(data.path("sourceScope").asText()))) {
             throw bad("原件仅支持机构专属操作或医学依据不足，未生成通用知识稿。请补充国家或行业规范、学会指南/共识等多机构依据后重试");
         }
-        String evidence = null;
+        List<PdfAnalysis.Excerpt> evidence = List.of();
         if (!passages.isEmpty()) {
-            var chosen=data.path("evidenceId");
-            int index=chosen.asInt(0);
             boolean unsupportedTarget = targetName != null && (!data.path("targetSupported").isBoolean() || !data.path("targetSupported").asBoolean());
-            if (unsupportedTarget || !chosen.isIntegralNumber() || !chosen.canConvertToInt() || index<1 || index>passages.size()) {
+            boolean unsupportedClass = scope.hasClassFocus() && (!data.path("knowledgeClassSupported").isBoolean()
+                    || !data.path("knowledgeClassSupported").asBoolean());
+            evidence = selectedEvidence(data,passages);
+            if (unsupportedTarget || unsupportedClass || evidence.isEmpty()
+                    || (scope.hasClassFocus() && evidence.stream().noneMatch(PdfAnalysis.Excerpt::direct))) {
                 throw bad("模型未返回可核对的原文依据，请核对选题与原件后重试");
             }
-            evidence=passages.get(index-1);
         }
         String summary = data.path("summary").textValue().strip();
         var fields = new java.util.LinkedHashMap<String, String>();
@@ -203,7 +229,20 @@ class ModelService {
                 limit(summary, 12000), fields, active.model(), evidence);
     }
 
-    private static List<String> evidencePassages(String text) {
+    private List<PdfAnalysis.Excerpt> selectedEvidence(JsonNode response, List<PdfAnalysis.Excerpt> passages) {
+        JsonNode ids = response.path("evidenceIds");
+        if (ids.isMissingNode()) ids = json.createArrayNode().add(response.path("evidenceId"));
+        if (!ids.isArray() || ids.size()>3) return List.of();
+        var selected = new java.util.LinkedHashSet<PdfAnalysis.Excerpt>();
+        for (JsonNode value : ids) {
+            int id = value.asInt(0);
+            if (!value.isIntegralNumber() || !value.canConvertToInt() || id<1 || id>passages.size()) return List.of();
+            selected.add(passages.get(id-1));
+        }
+        return List.copyOf(selected);
+    }
+
+    static List<String> evidencePassages(String text) {
         var passages=new java.util.ArrayList<String>();
         for (int start=0;start<text.length();) {
             int end=Math.min(start+280,text.length());

@@ -8,10 +8,10 @@ defineProps({
 <template>
   <div v-if="differences.length" class="table-wrap">
     <table class="difference-table">
-      <thead><tr><th scope="col">字段</th><th scope="col">4.23 当前内容</th><th scope="col">{{ expectedLabel }}</th></tr></thead>
+      <thead><tr><th scope="col">字段</th><th scope="col">业务当前内容</th><th scope="col">{{ expectedLabel }}</th></tr></thead>
       <tbody>
         <tr v-for="(item, index) in differences" :key="index">
-          <th scope="row">{{ item.field }}</th><td>{{ item.before || '—' }}</td><td>{{ item.after || '—' }}</td>
+          <th scope="row">{{ item.field }}</th><td>{{ item.before==='4.23 未分类' ? '业务记录未分类' : item.before || '—' }}</td><td>{{ item.after || '—' }}</td>
         </tr>
       </tbody>
     </table>

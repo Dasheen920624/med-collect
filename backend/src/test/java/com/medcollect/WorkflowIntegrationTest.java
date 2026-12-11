@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.io.ByteArrayOutputStream;
@@ -1165,6 +1166,64 @@ class WorkflowIntegrationTest {
     }
 
     @Test
+    void sourceListShowsCreatorAndLastEditorFromRecordedEvents() throws Exception {
+        String query = "/api/sources/page?query=AuditFixtureSource";
+        var source = adminPost("/api/sources", Map.of("name", "AuditFixtureSource", "url", "https://example.org/source", "enabled", true));
+        String id = source.path("id").asText();
+        var first = getBody(query).path("rows").get(0);
+        assertThat(first.path("createdBy").asText()).isEqualTo("collector");
+        assertThat(first.path("createdAt").asLong()).isEqualTo(source.path("createdAt").asLong());
+        assertThat(first.path("updatedAt").isNull()).isTrue();
+
+        mvc.perform(put("/api/sources/" + id + "/state").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"enabled\":false}").with(user("source-editor").roles("ADMIN")).with(csrf())).andExpect(status().isOk());
+        var updated = getBody(query).path("rows").get(0);
+        assertThat(updated.path("createdBy").asText()).isEqualTo("collector");
+        assertThat(updated.path("updatedBy").asText()).isEqualTo("source-editor");
+        assertThat(updated.path("updatedAt").asLong()).isGreaterThanOrEqualTo(first.path("createdAt").asLong());
+        assertThat(updated.path("enabled").asBoolean()).isFalse();
+    }
+
+    @Test
+    void editingAnOriginalUpdatesItsMetadataAndClassificationAtomically() throws Exception {
+        byte[] original = "Document metadata fixture".getBytes(StandardCharsets.UTF_8);
+        String name = "ReviewOriginalFixture";
+        var uploaded = body(mvc.perform(multipart("/api/materials/upload")
+                .file(new MockMultipartFile("file", "metadata-edit.txt", "text/plain", original))
+                .param("title", name).param("sourceUrl", "https://example.org/original-fixture")
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String path = "/api/materials/" + uploaded.path("materialId").asText();
+        var before = getBody(path).path("material");
+        postBody(path + "/decision", Map.of("revision", before.path("revision").asInt(), "approved", true));
+        var approved = getBody(path).path("material");
+        assertThat(getBody("/api/materials?query=" + name + "&materialTypeId=material-other&domainId=other")
+                .path("total").asInt()).isOne();
+        var update = new java.util.LinkedHashMap<String,Object>();
+        update.put("revision", approved.path("revision").asInt());
+        update.put("title", name + " updated");
+        update.put("authors", "Fixture editor");
+        update.put("classifications", Map.of("DOMAIN", List.of("material-guideline")));
+        mvc.perform(put(path + "/metadata").contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(update))
+                .with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isBadRequest());
+        assertThat(getBody(path).path("material").path("title").asText()).isEqualTo(name);
+
+        update.put("classifications", Map.of("MATERIAL", List.of("material-guideline")));
+        var edited = body(mvc.perform(put(path + "/metadata").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(update)).with(user("collector").roles("ADMIN")).with(csrf())));
+        assertThat(edited.path("title").asText()).isEqualTo(name + " updated");
+        assertThat(edited.path("status").asText()).isEqualTo("APPROVED");
+        assertThat(edited.path("sourceUrl").asText()).isEqualTo(before.path("sourceUrl").asText());
+        assertThat(edited.path("sha256").asText()).isEqualTo(before.path("sha256").asText());
+        assertThat(getBody("/api/materials?query=" + name + "&materialTypeId=material-other").path("total").asInt()).isZero();
+        assertThat(getBody("/api/materials?query=" + name + "&materialTypeId=material-guideline").path("total").asInt()).isOne();
+        mvc.perform(get(path + "/original").with(user("reviewer").roles("REVIEWER")))
+                .andExpect(status().isOk()).andExpect(content().bytes(original));
+        mvc.perform(put(path + "/metadata").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(update)).with(user("collector").roles("ADMIN")).with(csrf()))
+                .andExpect(status().isConflict());
+    }
+
+    @Test
     void persistsClassificationFiltersAndAppliesVersionedTemplateRules() throws Exception {
         String classId = adminPost("/api/classifications", Map.of("groupCode", "MATERIAL", "name", "回归资料类型",
                 "enabled", true, "displayOrder", 10)).path("id").asText();
@@ -1519,7 +1578,75 @@ class WorkflowIntegrationTest {
             document.save(out);
             var reader=new DocumentReader();
             assertThat(reader.pdfForAnalysis(out.toByteArray())).doesNotContain("Target project");
-            assertThat(reader.pdfForAnalysis(out.toByteArray(),"Target project")).contains("only on the last page");
+            var scope = new ParseScope("08","检验检查","itemIds",new BusinessCatalog.Option("fixture","Target project","T1",""));
+            assertThat(reader.pdfForAnalysis(out.toByteArray(),scope).excerpts()).singleElement().satisfies(excerpt -> {
+                assertThat(excerpt.page()).isEqualTo(41);
+                assertThat(excerpt.text()).contains("only on the last page");
+            });
+        }
+    }
+
+    @Test
+    void scopesPdfCandidatesAndKeepsModelAndRevisionEvidenceSeparate() throws Exception {
+        try (var document = new PDDocument(); var out = new ByteArrayOutputStream()) {
+            writePdfPage(document, "1.1 HCM", "1.1.1 Diagnosis", "HCM diagnostic fixture.",
+                    "1.2 DCM", "1.2.1 Definition", "DCM definition fixture.",
+                    "Figure 1 ICD implantation", "An unrelated illustration of device therapy.", "5 year risk value");
+            writePdfPage(document, "1.2.2 Clinical diagnosis", "DCM clinical diagnosis fixture.",
+                    "1.2.3 Treatment", "DCM device therapy fixture.");
+            writePdfPage(document, "Table 3 Exercise recommendations", "HCM", "HCM exercise fixture.",
+                    "DCM", "DCM exercise fixture.", "2.1 Other chapter", "An unrelated chapter.");
+            document.save(out);
+            var upload = body(mvc.perform(multipart("/api/materials/upload").file(new MockMultipartFile(
+                    "file","focused-fixture.pdf","application/pdf",out.toByteArray()))
+                    .with(user("collector").roles("ADMIN")).with(csrf())));
+            String material = "/api/materials/"+upload.path("materialId").asText();
+            postBody(material+"/decision",Map.of("revision",1,"approved",true));
+            for (String classCode : List.of("1001","1005")) {
+                String draft = postBody(material+"/drafts",Map.of("typeCode","1","knowledgeClass",classCode,"useAi",true,
+                        "target",Map.of("relation","icd10Ids","value","fixture-dcm"))).path("id").asText();
+                String endpoint = "/api/knowledge/"+draft;
+                JsonNode prompt = json.readTree(json.readTree(MODEL_REQUEST.get()).path("messages").get(1).path("content").asText());
+                assertThat(prompt.path("targetCode").asText()).isEqualTo("I42.000");
+                assertThat(prompt.path("targetAliases").toString()).contains("\"DCM\"");
+                assertThat(prompt.path("knowledgeClass").asText()).isEqualTo(classCode.equals("1001") ? "诊断依据" : "健康教育");
+                assertThat(prompt.path("sourcePassages").toString()).doesNotContain("device therapy","HCM diagnostic fixture","HCM exercise fixture");
+                var parsed = getBody(endpoint);
+                JsonNode modelExcerpts = parsed.path("modelExcerpts");
+                assertThat(modelExcerpts.get(0).path("page").asInt()).isEqualTo(classCode.equals("1001") ? 2 : 3);
+                assertThat(modelExcerpts.get(0).path("text").asText()).contains(classCode.equals("1001")
+                        ? "DCM clinical diagnosis fixture" : "DCM exercise fixture");
+                assertThat(parsed.path("revisionEvidence").path("pages")).isEmpty();
+                var edit = new LinkedHashMap<String,Object>(Map.of("revision",1,"title","核对后的稿件","summary","核对后的摘要",
+                        "fields",Map.of("laiyuan","本原件依据另核 PDF 第 1 页"),"relations",Map.of("icd10Ids",List.of("fixture-dcm"))));
+                edit.put("evidencePages",List.of(4));
+                mvc.perform(put(endpoint).contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(edit))
+                        .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isBadRequest());
+                edit.put("evidencePages",List.of(1));
+                body(mvc.perform(put(endpoint).contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(edit))
+                        .with(user("reviewer").roles("REVIEWER")).with(csrf())));
+                var reread = getBody(endpoint);
+                assertThat(reread.path("modelExcerpts")).isEqualTo(modelExcerpts);
+                assertThat(reread.path("revisionEvidence").path("pages").toString()).isEqualTo("[1]");
+                assertThat(reread.path("revisionEvidence").path("citation").asText()).contains("PDF 第 1 页");
+            }
+            assertThat(KnowledgeEvidence.citedPages("出处，第 4.1 节，PDF 第 7–9 页（期刊第 426–428 页）"))
+                    .containsExactly(7,8,9);
+        }
+    }
+
+    private void writePdfPage(PDDocument document, String... lines) throws IOException {
+        var page = new PDPage();
+        document.addPage(page);
+        try (var stream = new PDPageContentStream(document,page)) {
+            stream.beginText();
+            stream.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA),12);
+            stream.newLineAtOffset(32,710);
+            for (String line : lines) {
+                stream.showText(line);
+                stream.newLineAtOffset(0,-17);
+            }
+            stream.endText();
         }
     }
 
@@ -1916,6 +2043,8 @@ class WorkflowIntegrationTest {
                                 Map.of("itemClass","6","itemName","药品说明书"),Map.of("itemClass","17","itemName","临床指南")));
                         case "/api/knowledge/get-class-tree" -> ok(referenceFailure?List.of():List.of(
                                 Map.of("knowledgeClass","01","knowledgeClassName","疾病","upperClass","00"),
+                                Map.of("knowledgeClass","1001","knowledgeClassName","诊断依据","upperClass","01"),
+                                Map.of("knowledgeClass","1005","knowledgeClassName","健康教育","upperClass","01"),
                                 Map.of("knowledgeClass","08","knowledgeClassName","检验检查","upperClass","00"),
                                 Map.of("knowledgeClass","17","knowledgeClassName","临床指南知识","upperClass","00"),
                                 Map.of("knowledgeClass","1701","knowledgeClassName","心血管内科","upperClass","17"),
@@ -1925,8 +2054,11 @@ class WorkflowIntegrationTest {
                         case "/api/dict/findMapPage" -> ok(List.of(Map.of("code","1","name","是","id","fixture-one","validFlag",1)));
                         case "/api/knowledge-dict/icd10/query" -> Map.of("code",0,"success",true,"total",1,"data",
                                 List.of(Map.of("id","fixture-icd","name","Test condition","code","T01","source","国家临床版2.0","validFlag",1)));
-                        case "/api/knowledge-dict/icd10/find-by-id" -> ok("fixture-icd".equals(form(request).get("id"))?
-                                Map.of("id","fixture-icd","name","Test condition","code","T01","source","国家临床版2.0","validFlag",1):Map.of());
+                        case "/api/knowledge-dict/icd10/find-by-id" -> ok(switch (form(request).get("id")) {
+                            case "fixture-icd" -> Map.of("id","fixture-icd","name","Test condition","code","T01","source","国家临床版2.0","validFlag",1);
+                            case "fixture-dcm" -> Map.of("id","fixture-dcm","name","扩张型心肌病","code","I42.000","source","国家临床版2.0","validFlag",1);
+                            case null, default -> Map.of();
+                        });
                         case "/api/knowledge-dict/lab/find-labItem-by-id" -> {
                             String id = form(request).get("id");
                             yield ok(List.of("lab-A","lab-B","lab-C").contains(id)
@@ -1934,6 +2066,18 @@ class WorkflowIntegrationTest {
                         }
                         case "/v1/chat/completions" -> {
                             MODEL_REQUEST.set(new String(request, StandardCharsets.UTF_8));
+                            if (MODEL_REQUEST.get().contains("focused-fixture")) {
+                                var focus = WIRE.readTree(WIRE.readTree(request).path("messages").get(1).path("content").asText());
+                                int page = focus.path("knowledgeClassCode").asText().equals("1001") ? 2 : 3;
+                                int id = 0;
+                                for (JsonNode passage : focus.path("sourcePassages")) if (passage.path("pdfPage").asInt()==page) {
+                                    id = passage.path("id").asInt();
+                                    break;
+                                }
+                                yield Map.of("choices",List.of(Map.of("finish_reason","stop","message",Map.of("content",WIRE.writeValueAsString(
+                                        Map.of("title","Scoped model title","summary","Scoped model summary","fields",Map.of(),
+                                                "targetSupported",true,"knowledgeClassSupported",true,"evidenceIds",List.of(id)))))));
+                            }
                             if (EMPTY_ANALYSIS.compareAndSet(1,0)) {
                                 yield Map.of("choices",List.of(Map.of("finish_reason","stop","message",Map.of("content","{}"))));
                             }

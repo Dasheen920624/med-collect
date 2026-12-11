@@ -1,7 +1,18 @@
 <script setup>
 import { Clock3 } from '@lucide/vue'
-import { actions, date } from '../labels'
+import { actions, businessText, date } from '../labels'
 defineProps({ events: Array })
+function note(event) {
+  if (event.action==='MODEL_PDF_EXCERPT') {
+    const entry=JSON.parse(event.note)
+    return ['PDF 第 '+entry.page+' 页',entry.section].filter(Boolean).join(' · ')
+  }
+  if (event.action==='REVISION_PDF_PAGES') {
+    const pages=JSON.parse(event.note).pages
+    return pages.length ? 'PDF 第 '+pages.join('、')+' 页' : ''
+  }
+  return event.action.startsWith('SYNC') || event.entityType==='RUN' ? businessText(event.note) : event.note
+}
 </script>
 
 <template>
@@ -11,7 +22,7 @@ defineProps({ events: Array })
     <ol v-else class="events">
       <li v-for="event in events" :key="event.id">
         <div><strong>{{ actions[event.action] || event.action }}</strong><span>{{ event.actor }} · {{ date(event.occurredAt, true) }}</span></div>
-        <p v-if="event.note">{{ event.note }}</p>
+        <p v-if="event.note">{{ note(event) }}</p>
       </li>
     </ol>
   </section>
