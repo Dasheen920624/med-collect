@@ -61,7 +61,7 @@ final class Records {
     record MaterialDetail(@JsonUnwrapped Material material, String rawText, String displayFileName) {}
     record Acquired(String title, String formatCode, String fileName, String mimeType, String sourceUrl,
                     String fetchedUrl, String sourceName, String authors, String publisher, String published,
-                    String externalRef, String sourceAbstract, String rawText, byte[] bytes) {}
+                    String externalRef, String sourceAbstract, String rawText, String bodyHash, byte[] bytes) {}
     record Registration(String materialId, boolean duplicate) {}
     record Decision(@Positive int revision, boolean approved, @Size(max = 1000) String note,
                     @Size(max = 36) String reviewId, boolean acceptSimilar) {}

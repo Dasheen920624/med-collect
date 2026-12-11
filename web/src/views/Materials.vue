@@ -18,6 +18,7 @@ import PageHeader from '../components/PageHeader.vue'
 import ProcessingMode from '../components/ProcessingMode.vue'
 import BusinessRelation from '../components/BusinessRelation.vue'
 import MaterialTools from '../components/MaterialTools.vue'
+import RelatedOriginals from '../components/RelatedOriginals.vue'
 import Knowledge from './Knowledge.vue'
 
 const props = defineProps({ session: Object, detail: String, parseOnly: Boolean, directory: Array, subjectId: String })
@@ -551,6 +552,7 @@ watch(() => props.subjectId, () => {
       </div>
     </div>
     <p v-if="item.material.archivedAt" class="message">移除时间 {{ date(item.material.archivedAt,true) }} · {{ item.material.archivedBy }}<br>{{ item.material.archiveReason }}</p>
+    <RelatedOriginals :rows="item.relatedOriginals" :disabled="busy" @open="openMaterial($event,'preview')" />
     <div class="original-file-line">
       <OriginalLink :material="item.material" />
       <small class="muted">{{ item.material.formatCode }} · {{ size(item.material.sizeBytes) }}</small>

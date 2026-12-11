@@ -160,7 +160,7 @@ class Acquisition {
                             "application/pdf", candidate.url(), download.uri().toString(), "Europe PMC", title);
                     return new Result(new Acquired(pdf.title(), pdf.formatCode(), pdf.fileName(), pdf.mimeType(),
                             pdf.sourceUrl(), pdf.fetchedUrl(), pdf.sourceName(), authors, publisher, date, ref,
-                            withDefault(summary, pdf.sourceAbstract()), null, pdf.bytes()), null);
+                            withDefault(summary, pdf.sourceAbstract()), null, null, pdf.bytes()), null);
                 } catch (IOException | org.springframework.web.server.ResponseStatusException e) {
                     note = "开放获取 PDF 暂不可下载，已保存检索元数据和摘要";
                 }
@@ -169,6 +169,6 @@ class Acquisition {
         byte[] metadata = json.writeValueAsBytes(article);
         return new Result(new Acquired(title, "METADATA", safeName(article.path("id").asText()) + ".json",
                 "application/json", candidate.url(), EUROPE_PMC, "Europe PMC", authors, publisher, date,
-                ref, summary, null, metadata), note);
+                ref, summary, null, null, metadata), note);
     }
 }

@@ -205,7 +205,7 @@ class CollectionController {
         var material = store.material(id);
         String parseState = materials.parseState(id);
         return Map.of("material", detail(material), "runs", materials.runs(id), "parseState", parseState, "parseJobs", parses.list(id),
-                "events", store.events("MATERIAL", id), "classificationIds", classifications.materialClasses(id),
+                "events", store.events("MATERIAL", id), "classificationIds", classifications.materialClasses(id), "relatedOriginals", materials.relatedOriginals(id),
                 "knowledge", knowledge.forMaterial(id, material.archivedAt() != null), "removal", removal.options(material, "RUNNING".equals(parseState)));
     }
 

@@ -619,6 +619,9 @@ class KnowledgeWorkflow {
     Detail submit(String id, int revision, String actor) {
         Knowledge existing = store.knowledge(id);
         Material material = store.lockActiveMaterial(existing.materialId());
+        existing = store.knowledge(id);
+        if (existing.revision() == revision && duplicateDraft(existing) != null)
+            throw conflict("同一原文已有内容和字典关联一致的审核稿，请打开已有稿件");
         requireText(existing.summary(), "请填写摘要后再提交审核");
         var schema = schema(existing);
         if (schema.category().classRequired() && trim(existing.knowledgeClass()).isBlank()) {
@@ -636,6 +639,50 @@ class KnowledgeWorkflow {
             }
         }
         return transition(id, revision, "('DRAFT', 'RETURNED')", KnowledgeStatus.PENDING, actor, null);
+    }
+
+    record DuplicateDraft(String id, String title, KnowledgeStatus status) {}
+
+    DuplicateDraft duplicateDraft(Knowledge draft) {
+        if ((draft.status() != KnowledgeStatus.DRAFT && draft.status() != KnowledgeStatus.RETURNED)
+                || draft.remoteId() != null || draft.updateTargetId() != null || trim(draft.summary()).isEmpty()) return null;
+        var candidates = store.db().sql("""
+                SELECT * FROM mc_knowledge WHERE material_id=:material AND id<>:id AND type_code=:type
+                    AND (knowledge_class=:category OR (knowledge_class IS NULL AND :category IS NULL))
+                    AND (parse_target_key=:target OR (parse_target_key IS NULL AND :target IS NULL))
+                    AND status IN ('PENDING','APPROVED','SYNCING','SYNC_FAILED','SYNCED')
+                ORDER BY CASE WHEN status='PENDING' THEN 1 ELSE 0 END, updated_at DESC, id
+                """).param("material", draft.materialId()).param("id", draft.id()).param("type", draft.typeCode())
+                .param("category", draft.knowledgeClass(), Types.VARCHAR).param("target", draft.parseTargetKey(), Types.VARCHAR)
+                .query(Knowledge.class).list();
+        if (candidates.isEmpty()) return null;
+        String title = CaptureIdentity.normalized(draft.title());
+        String summary = CaptureIdentity.normalized(draft.summary());
+        var content = comparableFields(draft);
+        var scope = comparableRelations(draft);
+        for (var candidate : candidates) {
+            if (title.equals(CaptureIdentity.normalized(candidate.title())) && summary.equals(CaptureIdentity.normalized(candidate.summary()))
+                    && content.equals(comparableFields(candidate)) && scope.equals(comparableRelations(candidate)))
+                return new DuplicateDraft(candidate.id(), candidate.title(), candidate.status());
+        }
+        return null;
+    }
+
+    private Map<String, String> comparableFields(Knowledge draft) {
+        var comparable = new HashMap<String, String>();
+        fields(draft).forEach((key, value) -> {
+            String normalized = CaptureIdentity.normalized(value);
+            if (!normalized.isEmpty()) comparable.put(key, normalized);
+        });
+        return comparable;
+    }
+
+    private Map<String, java.util.Set<String>> comparableRelations(Knowledge draft) {
+        var comparable = new HashMap<String, java.util.Set<String>>();
+        relations(draft).forEach((key, values) -> {
+            if (!values.isEmpty()) comparable.put(key, new java.util.HashSet<>(values));
+        });
+        return comparable;
     }
 
     @Transactional

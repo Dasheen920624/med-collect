@@ -21,6 +21,7 @@ import StateBadge from '../components/StateBadge.vue'
 import PageHeader from '../components/PageHeader.vue'
 import ProcessingMode from '../components/ProcessingMode.vue'
 import DraftEvidence from '../components/DraftEvidence.vue'
+import RelatedOriginals from '../components/RelatedOriginals.vue'
 
 const props = defineProps({ session: Object, detail: String, subjectId: String, directory: Array, materialData:Object,
   initialFlow:{type:String,default:'single'}, startReview:Boolean, backLabel:{type:String,default:'返回审核列表'} })
@@ -219,6 +220,7 @@ const changedFields = computed(() => pendingReviewChanged.value || (editable.val
   || form.value.knowledgeClass !== (draft.value.knowledgeClass || '') || form.value.summary !== (draft.value.summary || '') || JSON.stringify(form.value.fields) !== JSON.stringify(draft.value.fields)
   || pagesChanged.value
   || Object.entries(form.value.relations).some(([k,v]) => JSON.stringify(v) !== JSON.stringify(draft.value.relations[k] || [])))))
+const duplicateDraft = computed(() => !changedFields.value && content.value?.duplicateDraft)
 const otherFields = computed(() => draft.value?.schema.fields.filter(field => field.id !== draft.value.schema.summaryKey
   && !['laiyuan','references'].includes(field.id)) || [])
 const canSync = computed(() => !archived.value && (['APPROVED', 'SYNC_FAILED'].includes(draft.value?.status)
@@ -757,6 +759,10 @@ watch(() => props.detail, applyDetail)
       <strong>{{ draft.schema.category.name }}<span v-if="draft.knowledgeClass"> › {{ classLabel || draft.knowledgeClass }}</span></strong>
     </div>
     <p v-if="archived" class="message">移除时间 {{ date(content.material.archivedAt,true) }} · {{ content.material.archivedBy }}<br>{{ content.material.archiveReason }}</p>
+    <div v-if="!archived && duplicateDraft" class="message" role="status">
+      同一原文已有内容和字典关联一致的稿件，状态为「{{ knowledgeStates[duplicateDraft.status] }}」。
+      <button type="button" class="link" :disabled="busy || switchBusy" @click="openDraft(duplicateDraft.id)">打开已有稿件</button>
+    </div>
     <p v-if="declined" class="message"><strong>已决定不予同步</strong> · {{ declined.actor }} · {{ date(declined.occurredAt,true) }}<br>{{ declined.note }}</p>
     <BusinessSyncReceipt v-if="draft.remoteUrl && draft.status === 'SYNCED'" :key="draft.id" :draft="draft" />
     <details class="review-metadata"><summary>资料信息</summary>
@@ -781,6 +787,7 @@ watch(() => props.detail, applyDetail)
         <div v-if="content.material.fetchedUrl && content.material.fetchedUrl!==content.material.sourceUrl"><dt>获取来源</dt><dd><a :href="content.material.fetchedUrl" :title="content.material.fetchedUrl" target="_blank" rel="noopener noreferrer">查看实际获取页面</a></dd></div>
         <div v-if="content.material.citation"><dt>原件题录</dt><dd>{{ content.material.citation }}</dd></div>
       </dl>
+      <RelatedOriginals :rows="content.relatedOriginals" :disabled="busy || changedFields" @open="emit('navigate','materials',$event)" />
       <div class="toolbar">
         <h3>知识出处</h3>
         <button v-if="canEditEvidence && (!content.deliverySource || !form.fields.laiyuan)" type="button" class="button secondary"
@@ -945,7 +952,7 @@ watch(() => props.detail, applyDetail)
       <button v-if="resultsView" class="button primary" @click="step('review')">{{ ['DRAFT','PENDING','RETURNED'].includes(draft.status)?'继续审核':draft.status==='SYNCED'?'查看同步结果':'查看审核详情' }}</button>
       <template v-else-if="editable">
         <button class="button secondary" form="knowledge-form" :disabled="busy">保存草稿</button>
-        <button class="button primary" :disabled="busy || !form.title.trim() || !form.summary.trim() || (draft.schema.category.classRequired && !form.knowledgeClass)" @click="save(true)"><Send :size="16" /> 保存并提交审核</button>
+        <button class="button primary" :disabled="busy || duplicateDraft || !form.title.trim() || !form.summary.trim() || (draft.schema.category.classRequired && !form.knowledgeClass)" @click="save(true)"><Send :size="16" /> 保存并提交审核</button>
       </template>
       <template v-else-if="pending || canDecline">
         <button v-if="pending" class="button secondary" :disabled="busy || pendingReviewChanged" @click="act('decision', false)">退回修改</button>

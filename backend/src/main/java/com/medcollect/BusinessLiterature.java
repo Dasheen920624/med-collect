@@ -90,7 +90,7 @@ class BusinessLiterature {
         String date=Jsoup.parse(body.path("publishTime").asText("")).text();
         String origin="4.23 知识管理";
         if(parts[1].equals("metadata")) return new Acquisition.Result(new Records.Acquired(item.title(),"METADATA",
-                null,null,source,item.businessUrl(),origin,authors,publisher,date,ref,summary,null,new byte[0]),"已保留业务出处和摘要");
+                null,null,source,item.businessUrl(),origin,authors,publisher,date,ref,summary,null,null,new byte[0]),"已保留业务出处和摘要");
         var file=files(item.id()).stream().filter(f->parts[1].equals(f.path("id").asText())).findFirst()
                 .orElseThrow(()->bad("此附件已不在这条文献中，请刷新后重新选择"));
         String path=DocumentReader.withDefault(file.path("knowledgeAffix").asText(""),file.path("url").asText(""));
@@ -101,7 +101,7 @@ class BusinessLiterature {
         var doc=reader.read(bytes,filename,"",source,cdss.attachmentUrl(path),origin,item.title());
         return new Acquisition.Result(new Records.Acquired(doc.title(),doc.formatCode(),doc.fileName(),doc.mimeType(),doc.sourceUrl(),
                 doc.fetchedUrl(),origin,DocumentReader.withDefault(authors,doc.authors()),DocumentReader.withDefault(publisher,doc.publisher()),
-                DocumentReader.withDefault(date,doc.published()),ref,DocumentReader.withDefault(summary,doc.sourceAbstract()),doc.rawText(),bytes),
+                DocumentReader.withDefault(date,doc.published()),ref,DocumentReader.withDefault(summary,doc.sourceAbstract()),doc.rawText(),null,bytes),
                 "从 4.23 文献取得原件，业务类别 "+item.knowledgeClass());
     }
 }

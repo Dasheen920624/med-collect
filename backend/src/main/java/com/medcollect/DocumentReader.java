@@ -58,6 +58,7 @@ class DocumentReader {
         String external = null;
         String summary = null;
         String raw = null;
+        String bodyHash = null;
         try {
             if (head.startsWith("%PDF-")) {
                 format = "PDF";
@@ -92,8 +93,9 @@ class DocumentReader {
                 format = "HTML";
                 media = "text/html";
                 Document document = html(data, fetchedUrl, contentType);
+                String pageTitle = downloadedPageTitle(document, "");
                 if (preferPageTitle) {
-                    title = downloadedPageTitle(document, withDefault(givenTitle, title));
+                    title = withDefault(pageTitle, withDefault(givenTitle, title));
                     givenTitle = null;
                 } else title = withDefault(meta(document, "citation_title"), withDefault(document.title(), title));
                 authors = String.join("、", document.select("meta[name=citation_author]").eachAttr("content"));
@@ -101,6 +103,7 @@ class DocumentReader {
                 published = withDefault(meta(document, "citation_publication_date"), meta(document, "article:published_time"));
                 external = meta(document, "citation_doi");
                 summary = withDefault(meta(document, "description"), meta(document, "og:description"));
+                bodyHash = CaptureIdentity.bodyHash(document, pageTitle);
                 document.select("script, style, nav, footer, header, aside, noscript").remove();
                 var article = document.selectFirst("article, main, [role=main]");
                 var content = article == null ? document.body() : article;
@@ -126,7 +129,7 @@ class DocumentReader {
         if (!"PDF".equals(format) && trim(summary).isBlank()) summary = abstractFrom(raw);
         return new Records.Acquired(limit(withDefault(givenTitle, title), 400), format, fileName, media,
                 sourceUrl, fetchedUrl, sourceName, authors, publisher, published, external, limit(summary, 12000),
-                limit(trim(raw).replaceAll("(?m)^[\\t ]+$", "").replaceAll("\\n{3,}", "\n\n"), MAX_TEXT), data);
+                limit(trim(raw).replaceAll("(?m)^[\\t ]+$", "").replaceAll("\\n{3,}", "\n\n"), MAX_TEXT), bodyHash, data);
     }
 
     Document html(byte[] bytes, String url, String contentType) throws IOException {
@@ -136,7 +139,7 @@ class DocumentReader {
         return Jsoup.parse(new ByteArrayInputStream(bytes), charset, trim(url));
     }
 
-    private String downloadedPageTitle(Document document, String fallback) {
+    String downloadedPageTitle(Document document, String fallback) {
         var heading = document.selectFirst("article h1, main h1, [itemprop=headline], h1");
         String headingText = heading == null ? "" : heading.text();
         return java.util.stream.Stream.of(meta(document, "citation_title"), meta(document, "ArticleTitle"),

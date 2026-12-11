@@ -1601,6 +1601,74 @@ class WorkflowIntegrationTest {
     }
 
     @Test
+    void reusesCrossSourceFilesAndHtmlBodiesAndLinksChangedPublications() throws Exception {
+        var first = collectIdentity("/identity-primary");
+        assertThat(first.path("status").asText()).isEqualTo("CAPTURED");
+        String original = first.path("materialId").asText();
+        String digest = getBody("/api/materials/"+original).path("material").path("sha256").asText();
+
+        var sameFile = collectIdentity("/identity-file-mirror");
+        assertThat(sameFile.path("materialId").asText()).isEqualTo(original);
+        assertThat(sameFile.path("note").asText()).contains("原件指纹相同");
+        var sameBody = collectIdentity("/identity-body-mirror");
+        assertThat(sameBody.path("materialId").asText()).isEqualTo(original);
+        assertThat(sameBody.path("note").asText()).contains("网页题名及正文指纹相同");
+        assertThat(sameBody.path("url").asText()).endsWith("/identity-body-mirror");
+        var saved = getBody("/api/materials/"+original);
+        assertThat(saved.path("runs")).hasSize(3);
+        assertThat(saved.path("material").path("sha256").asText()).isEqualTo(digest);
+        assertThat(saved.path("material").path("sourceUrl").asText()).endsWith("/identity-primary");
+
+        var revised = collectIdentity("/identity-body-mirror?utm_source=change");
+        assertThat(revised.path("status").asText()).isEqualTo("CAPTURED");
+        assertThat(revised.path("materialId").asText()).isNotEqualTo(original);
+        assertThat(revised.path("note").asText()).contains("核对内容变化");
+        var revisedDetail = getBody("/api/materials/"+revised.path("materialId").asText());
+        assertThat(revisedDetail.path("relatedOriginals").get(0).path("id").asText()).isEqualTo(original);
+        assertThat(revisedDetail.path("relatedOriginals").get(0).path("matchKind").asText()).isEqualTo("SAME_ORIGIN");
+        assertThat(revisedDetail.path("material").path("status").asText()).isEqualTo("PENDING");
+
+        var doi = collectIdentity("/identity-doi-version");
+        assertThat(doi.path("status").asText()).isEqualTo("CAPTURED");
+        var doiDetail = getBody("/api/materials/"+doi.path("materialId").asText());
+        assertThat(doiDetail.path("relatedOriginals").findValuesAsText("matchKind")).containsOnly("SAME_DOI");
+
+        mvc.perform(post("/api/materials/"+original+"/archive").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"revision\":1,\"reason\":\"归档原文\"}").with(user("collector").roles("ADMIN")).with(csrf()))
+                .andExpect(status().isNoContent());
+        var archived = collectIdentity("/identity-primary?utm_source=old");
+        assertThat(archived.path("materialId").asText()).isEqualTo(original);
+        assertThat(archived.path("note").asText()).contains("已归档");
+    }
+
+    private JsonNode collectIdentity(String path) throws Exception {
+        var task = adminPost("/api/tasks",Map.of("name","重复原文回归 "+path,"mode","URL", "captureMode","SINGLE",
+                "queryText",base()+path,"resultLimit",1,"enabled",true));
+        String id = adminPost("/api/tasks/"+task.path("id").asText()+"/runs",null).path("id").asText();
+        await("/api/runs/"+id,"run","SUCCEEDED");
+        return getBody("/api/runs/"+id).path("results").get(0);
+    }
+
+    @Test
+    void rejectsASecondIdenticalSubmissionWhileAcceptingRevisedKnowledge() throws Exception {
+        String material = uploadGuideFile("重复审核测试指南", "Unique repeat review test source", "用于重复送审核对的摘要。");
+        String drafts = "/api/materials/"+material+"/drafts";
+        var settings = Map.of("typeCode","31","knowledgeClass","17","useAi",false);
+        var first = postBody(drafts,settings);
+        var second = postBody(drafts,settings);
+        String path = "/api/knowledge/"+second.path("id").asText();
+        String existing = "/api/knowledge/"+first.path("id").asText();
+        assertThat(postBody(existing+"/submit",Map.of("revision",1)).path("status").asText()).isEqualTo("PENDING");
+        assertThat(getBody(path).path("duplicateDraft").path("id").asText()).isEqualTo(first.path("id").asText());
+        expectConflict(path+"/submit",Map.of("revision",1));
+        var updated = body(mvc.perform(put(path).contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("revision",1,"title",second.path("title").asText(),"summary","已核对实际正文变化的新版摘要。")))
+                .with(user("reviewer").roles("REVIEWER")).with(csrf())));
+        assertThat(getBody(path).path("duplicateDraft").isNull()).isTrue();
+        assertThat(postBody(path+"/submit",Map.of("revision",updated.path("revision").asInt())).path("status").asText()).isEqualTo("PENDING");
+    }
+
+    @Test
     void batchArchivesEachAvailableOriginalAndReportsConflicts() throws Exception {
         var ids = new ArrayList<String>();
         for (String name : List.of("unneeded", "edited", "processing")) {
@@ -2297,6 +2365,21 @@ class WorkflowIntegrationTest {
                 try (exchange) {
                     String path = exchange.getRequestURI().getPath();
                     byte[] request = exchange.getRequestBody().readAllBytes();
+                    if (path.startsWith("/identity-")) {
+                        boolean mirror = path.equals("/identity-body-mirror");
+                        String variant = path.equals("/identity-doi-version") ? "同行校对的替代版。"
+                                : mirror && exchange.getRequestURI().getRawQuery() != null ? "出版方更正了原文实质内容。" : "";
+                        String chrome = mirror ? "镜像站页脚修订" : "原发布站导航";
+                        byte[] page = """
+                                <html><head><title>同一文献指纹回归</title><meta name="citation_doi" content="10.60000/medcapture.fixture"></head>
+                                <body><nav>%s</nav><main><h1>同一文献指纹回归</h1><p>%s</p><p>%s</p></main><footer>%s</footer></body></html>
+                                """.formatted(chrome, "该段为测试采集查重的公开文献结构样本，包含可读取的完整医学原文正文。".repeat(8),variant,chrome)
+                                .getBytes(StandardCharsets.UTF_8);
+                        exchange.getResponseHeaders().set("Content-Type", "text/html;charset=utf-8");
+                        exchange.sendResponseHeaders(200, page.length);
+                        exchange.getResponseBody().write(page);
+                        return;
+                    }
                     String sample = switch (path) {
                         case "/quality-list" -> """
                                 <html><body><a href="/col/col620/index.html">更多</a>
@@ -2331,7 +2414,9 @@ class WorkflowIntegrationTest {
                             exchange.sendResponseHeaders(503, -1);
                             return;
                         }
-                        byte[] page = "<html><head><title>Fixture article</title></head><body><article>Fixture article text</article></body></html>"
+                        String variant = path.equals("/source") ? "" : " " + path;
+                        byte[] page = ("<html><head><title>Fixture article</title></head><body><article>Fixture article text"
+                                + variant + "</article></body></html>")
                                 .getBytes(StandardCharsets.UTF_8);
                         exchange.getResponseHeaders().set("Content-Type", "text/html;charset=utf-8");
                         exchange.sendResponseHeaders(200, page.length);

@@ -27,6 +27,7 @@ class KnowledgeController {
     private final BusinessPublication publication;
     private final BusinessPdfLinks pdfLinks;
     private final KnowledgeEvidence evidence;
+    private final MaterialService materials;
 
     record Change(@Positive int revision, @Size(max = 1000) String note) {}
     record GuideRevision(@Positive int revision, @jakarta.validation.constraints.NotBlank @Size(max = 60) String knowledgeClass) {}
@@ -54,7 +55,7 @@ class KnowledgeController {
 
     KnowledgeController(KnowledgeWorkflow workflow, KnowledgeTemplates templates,
                         Store store, SyncService sync, SyncReviews reviews, ModelService model, ParseJobs parses,
-                        BusinessPublication publication, BusinessPdfLinks pdfLinks, KnowledgeEvidence evidence) {
+                        BusinessPublication publication, BusinessPdfLinks pdfLinks, KnowledgeEvidence evidence, MaterialService materials) {
         this.workflow = workflow;
         this.templates = templates;
         this.store = store;
@@ -65,6 +66,7 @@ class KnowledgeController {
         this.publication = publication;
         this.pdfLinks = pdfLinks;
         this.evidence = evidence;
+        this.materials = materials;
     }
 
     @GetMapping("/categories")
@@ -107,6 +109,8 @@ class KnowledgeController {
         var events = store.events("KNOWLEDGE", id);
         result.put("events", events);
         var draft = store.knowledge(id);
+        result.put("relatedOriginals", materials.relatedOriginals(original.id()));
+        result.put("duplicateDraft", workflow.duplicateDraft(draft));
         String note = knowledge.fields().get(KnowledgeText.SOURCE);
         var excerpts = evidence.modelExcerpts(events);
         result.put("modelExcerpts", excerpts);

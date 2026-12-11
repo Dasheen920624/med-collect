@@ -18,4 +18,5 @@
   <include file="014-parse-queue.sql" relativeToChangelogFile="true"/>
   <include file="015-review-lists.sql" relativeToChangelogFile="true"/>
   <include file="016-source-archive.sql" relativeToChangelogFile="true"/>
+  <include file="017-collection-identity.xml" relativeToChangelogFile="true"/>
 </databaseChangeLog>

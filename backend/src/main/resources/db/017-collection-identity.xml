@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog https://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
+  <changeSet id="017-collection-identifiers" author="medcollect">
+    <addColumn tableName="mc_material">
+      <column name="body_sha256" type="VARCHAR(64)"/>
+      <column name="capture_file_key" type="VARCHAR(64)"/>
+      <column name="capture_body_key" type="VARCHAR(64)"/>
+      <column name="origin_key" type="VARCHAR(64)"/>
+      <column name="doi_key" type="VARCHAR(64)"/>
+    </addColumn>
+  </changeSet>
+  <changeSet id="017-result-origin" author="medcollect">
+    <addColumn tableName="mc_run_result"><column name="origin_key" type="VARCHAR(64)"/></addColumn>
+  </changeSet>
+  <changeSet id="017-index-legacy-identifiers" author="medcollect">
+    <customChange class="com.medcollect.CaptureIdentityMigration">
+      <param name="originalDir" value="${originalDir}"/>
+    </customChange>
+  </changeSet>
+  <changeSet id="017-material-file-sha" author="medcollect">
+    <createIndex tableName="mc_material" indexName="mc_material_file_sha_ix"><column name="format_code"/><column name="sha256"/></createIndex>
+  </changeSet>
+  <changeSet id="017-material-body-sha" author="medcollect">
+    <createIndex tableName="mc_material" indexName="mc_material_body_sha_ix"><column name="body_sha256"/></createIndex>
+  </changeSet>
+  <changeSet id="017-material-origin" author="medcollect">
+    <createIndex tableName="mc_material" indexName="mc_material_origin_ix"><column name="origin_key"/></createIndex>
+  </changeSet>
+  <changeSet id="017-material-doi" author="medcollect">
+    <createIndex tableName="mc_material" indexName="mc_material_doi_ix"><column name="doi_key"/></createIndex>
+  </changeSet>
+  <changeSet id="017-unique-new-file" author="medcollect">
+    <createIndex tableName="mc_material" indexName="mc_material_file_key_uq" unique="true"><column name="capture_file_key"/></createIndex>
+  </changeSet>
+  <changeSet id="017-unique-new-body" author="medcollect">
+    <createIndex tableName="mc_material" indexName="mc_material_body_key_uq" unique="true"><column name="capture_body_key"/></createIndex>
+  </changeSet>
+  <changeSet id="017-run-result-origin-index" author="medcollect">
+    <createIndex tableName="mc_run_result" indexName="mc_run_result_origin_ix"><column name="origin_key"/><column name="material_id"/></createIndex>
+  </changeSet>
+</databaseChangeLog>

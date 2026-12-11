@@ -30,7 +30,11 @@ class MaterialService {
     Registration register(Acquired input, String actor, String runId, String observation, String selectedType, String sourceId) {
         String sha256 = sha(input.bytes());
         String identity = trim(input.sourceUrl());
-        boolean business = "4.23 知识管理".equals(input.sourceName()) && trim(input.externalRef()).startsWith("CDSS:");
+        boolean business = CaptureIdentity.business(input.sourceName(), input.externalRef());
+        boolean comparable = CaptureIdentity.comparableFile(input.formatCode(), input.sourceName(), input.externalRef());
+        String bodyHash = comparable ? input.bodyHash() : null;
+        String originKey = business ? null : CaptureIdentity.originKey(input.sourceUrl());
+        String doiKey = business ? null : CaptureIdentity.doiKey(input.externalRef(), input.sourceUrl());
         String version = business ? sha(sha256+"\n"+input.externalRef()+"\n"+input.title()+"\n"+trim(input.sourceAbstract()))
                 : "METADATA".equals(input.formatCode())
                 ? sha(trim(input.title()) + "\n" + trim(input.sourceAbstract()) + "\n" + trim(input.externalRef()))
@@ -50,11 +54,11 @@ class MaterialService {
                                 """).param("remote",link[2]).param("sha",sha256).param("kind",link[1])
                                 .param("classCode",link[3],Types.VARCHAR).query(ReviewedSource.class).list();
                         for(var known:matches) if(known.title().equals(input.title()) && normalized(known.summary()).equals(normalized(input.sourceAbstract())))
-                            return duplicate(input,runId,observation,known.id(),sourceId);
+                            return duplicate(input,actor,runId,observation,known.id(),sourceId);
                     }
                 }
-                var existing = store.existingMaterial(fingerprint);
-                if (existing.isPresent()) return duplicate(input, runId, observation, existing.get(),sourceId);
+                var existing = existing(input, sha256, bodyHash, fingerprint, comparable);
+                if (existing != null) return reuse(input, actor, runId, sourceId, observation, existing);
                 String id = id();
                 MapSqlParameterSource vars = new MapSqlParameterSource()
                         .addValue("id", id).addValue("fingerprint", fingerprint).addValue("sha", sha256)
@@ -68,13 +72,18 @@ class MaterialService {
                         .addValue("publisher", limit(input.publisher(), 320), Types.VARCHAR)
                         .addValue("published", limit(input.published(), 50), Types.VARCHAR)
                         .addValue("external", limit(input.externalRef(), 320), Types.VARCHAR)
-                        .addValue("abstract", input.sourceAbstract(), Types.CLOB);
+                        .addValue("abstract", input.sourceAbstract(), Types.CLOB)
+                        .addValue("body", bodyHash, Types.VARCHAR)
+                        .addValue("fileKey", comparable ? sha(input.formatCode() + "\n" + sha256) : null, Types.VARCHAR)
+                        .addValue("originKey", originKey, Types.VARCHAR).addValue("doiKey", doiKey, Types.VARCHAR);
                 store.db().sql("""
                         INSERT INTO mc_material (id, fingerprint, sha256, title, format_code, file_name, mime_type,
                           size_bytes, source_url, fetched_url, source_name, authors, publisher, published, external_ref,
-                          source_abstract, status, captured_at, revision)
+                          source_abstract, status, captured_at, revision, body_sha256,
+                          capture_file_key, capture_body_key, origin_key, doi_key)
                         VALUES (:id, :fingerprint, :sha, :title, :format, :file, :mime, :bytes, :url, :fetched, :source,
-                          :authors, :publisher, :published, :external, :abstract, 'PENDING', :captured, 1)
+                          :authors, :publisher, :published, :external, :abstract, 'PENDING', :captured, 1,
+                          :body, :fileKey, :body, :originKey, :doiKey)
                         """).paramSource(vars).update();
                 requireAvailable(fingerprint);
                 store.saveOriginal(id, input);
@@ -95,15 +104,83 @@ class MaterialService {
                     if (assigned==0 && !trim(selectedType).isBlank()) throw bad("所选资料类型已停用");
                 }
                 store.event("MATERIAL", id, "CAPTURED", actor, input.sourceUrl());
+                String note = observation;
+                if ((originKey != null || doiKey != null) && !relatedOriginals(id).isEmpty()) {
+                    note = appendNote(observation, "已有同来源或同 DOI 原文，核对内容变化后审核");
+                }
                 result(runId, id, input.title(), input.sourceUrl(),
-                        "METADATA".equals(input.formatCode()) ? "METADATA" : "CAPTURED", observation, sourceId);
+                        "METADATA".equals(input.formatCode()) ? "METADATA" : "CAPTURED", note, sourceId);
                 return new Registration(id, false);
             });
         } catch (DuplicateKeyException e) {
-            return transactions.execute(tx -> duplicate(input, runId, observation,
-                    store.existingMaterial(fingerprint).orElseThrow(() -> e),sourceId));
+            return transactions.execute(tx -> {
+                var existing = existing(input, sha256, bodyHash, fingerprint, comparable);
+                if (existing == null) throw e;
+                return reuse(input, actor, runId, sourceId, observation, existing);
+            });
         }
     }
+
+    private static final String ORDINARY_MATERIAL = """
+            (m.source_name IS NULL OR m.source_name <> '4.23 知识管理' OR m.external_ref IS NULL OR m.external_ref NOT LIKE 'CDSS:%')
+            """;
+
+    private record ExistingOriginal(String id, String matchKind, Long archivedAt) {}
+
+    private ExistingOriginal existing(Acquired input, String sha256, String bodyHash, String fingerprint, boolean comparable) {
+        if (comparable) {
+            var match = store.db().sql("""
+                    SELECT m.id, CASE WHEN m.sha256=:sha THEN 'FILE' ELSE 'BODY' END match_kind, m.archived_at
+                    FROM mc_material m WHERE m.format_code=:format AND (m.sha256=:sha OR m.body_sha256=:body) AND %s
+                    ORDER BY CASE WHEN m.archived_at IS NULL THEN 0 ELSE 1 END,
+                      CASE WHEN EXISTS (SELECT 1 FROM mc_knowledge k WHERE k.material_id=m.id
+                        AND k.status IN ('APPROVED','SYNCING','SYNC_FAILED','SYNCED')) THEN 0
+                        WHEN EXISTS (SELECT 1 FROM mc_knowledge k WHERE k.material_id=m.id) THEN 1
+                        WHEN m.status='APPROVED' THEN 2 ELSE 3 END,
+                      m.captured_at, m.id FETCH FIRST 1 ROW ONLY
+                    """.formatted(ORDINARY_MATERIAL)).param("format", input.formatCode()).param("sha", sha256)
+                    .param("body", bodyHash, Types.VARCHAR).query(ExistingOriginal.class).optional();
+            if (match.isPresent()) return match.get();
+        }
+        return store.existingMaterial(fingerprint).map(id -> new ExistingOriginal(id, "RECORD", store.material(id).archivedAt())).orElse(null);
+    }
+
+    private Registration reuse(Acquired input, String actor, String runId, String sourceId, String observation, ExistingOriginal match) {
+        String reason = switch (match.matchKind()) {
+            case "FILE" -> "原件指纹相同，已关联原有资料";
+            case "BODY" -> "网页题名及正文指纹相同，已关联原有资料";
+            default -> "来源记录内容一致，已关联原有资料";
+        };
+        if (match.archivedAt() != null) reason += "（已归档）";
+        return duplicate(input, actor, runId, appendNote(observation, reason), match.id(), sourceId);
+    }
+
+    record RelatedOriginal(String id, String title, String formatCode, MaterialStatus status,
+                           long capturedAt, Long archivedAt, String matchKind) {}
+
+    List<RelatedOriginal> relatedOriginals(String id) {
+        return store.db().sql("""
+                SELECT m.id, m.title, m.format_code, m.status, m.captured_at, m.archived_at,
+                    CASE WHEN %s THEN 'SAME_CONTENT'
+                         WHEN %s THEN 'SAME_ORIGIN' ELSE 'SAME_DOI' END match_kind
+                FROM mc_material original JOIN mc_material m ON m.id <> original.id
+                  AND (%s OR %s OR m.doi_key=original.doi_key)
+                WHERE original.id=:id AND %s AND %s
+                ORDER BY CASE WHEN m.archived_at IS NULL THEN 0 ELSE 1 END,
+                    CASE WHEN (%s) THEN 0 ELSE 1 END, m.captured_at DESC, m.id FETCH FIRST 15 ROWS ONLY
+                """.formatted(SAME_ORIGINAL_CONTENT, SAME_ORIGIN, SAME_ORIGINAL_CONTENT, SAME_ORIGIN, ORDINARY_MATERIAL,
+                ORDINARY_MATERIAL.replace("m.", "original."), SAME_ORIGINAL_CONTENT))
+                .param("id", id).query(RelatedOriginal.class).list();
+    }
+
+    private static final String SAME_ORIGINAL_CONTENT = """
+            (m.format_code = original.format_code AND m.format_code <> 'METADATA'
+             AND (m.sha256=original.sha256 OR m.body_sha256=original.body_sha256))
+            """;
+    private static final String SAME_ORIGIN = """
+            (m.origin_key=original.origin_key OR EXISTS (SELECT 1 FROM mc_run_result r
+             WHERE r.origin_key=original.origin_key AND r.material_id=m.id))
+            """;
 
     private record ReviewedSource(String id,String title,String summary) {}
 
@@ -125,21 +202,28 @@ class MaterialService {
     }
     private String normalized(String value) { return trim(value).replaceAll("\\s+"," "); }
 
-    private Registration duplicate(Acquired input, String runId, String observation, String materialId, String sourceId) {
+    private String appendNote(String note, String message) {
+        return trim(note).isEmpty() ? message : note + " · " + message;
+    }
+
+    private Registration duplicate(Acquired input, String actor, String runId, String observation, String materialId, String sourceId) {
         result(runId, materialId, input.title(), input.sourceUrl(), "DUPLICATE", observation, sourceId);
+        if (runId == null) store.event("MATERIAL", materialId, "CAPTURE_REUSED", actor,
+                appendNote(observation, DocumentReader.withDefault(input.sourceUrl(), input.fileName())));
         return new Registration(materialId, true);
     }
 
     void result(String runId, String materialId, String title, String url, String status, String note, String sourceId) {
         if (runId == null) return;
         store.db().sql("""
-                INSERT INTO mc_run_result (id, run_id, material_id, title, url, status, note, source_id)
-                VALUES (:id, :run, :material, :title, :url, :status, :note, :source)
+                INSERT INTO mc_run_result (id, run_id, material_id, title, url, status, note, source_id, origin_key)
+                VALUES (:id, :run, :material, :title, :url, :status, :note, :source, :origin)
                 """).paramSource(new MapSqlParameterSource()
                 .addValue("id", id()).addValue("run", runId).addValue("material", materialId, Types.VARCHAR)
                 .addValue("title", limit(title, 400), Types.VARCHAR).addValue("url", limit(url, 1000), Types.VARCHAR)
                 .addValue("status", status).addValue("note", limit(note, 1000), Types.VARCHAR)
-                .addValue("source", sourceId, Types.VARCHAR)).update();
+                .addValue("source", sourceId, Types.VARCHAR)
+                .addValue("origin", materialId == null ? null : CaptureIdentity.originKey(url), Types.VARCHAR)).update();
     }
 
     record LibraryItem(String id, String title, String formatCode, String fileName, String sourceUrl, String sourceName,
