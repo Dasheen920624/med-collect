@@ -135,7 +135,7 @@ class Acquisition {
         } catch (IllegalArgumentException ignored) {
             // The final URL still provides a usable name.
         }
-        return new Result(reader.read(download.bytes(), fileName, download.contentType(),
+        return new Result(reader.readDownloaded(download.bytes(), fileName, download.contentType(),
                 candidate.url(), download.uri().toString(), source == null ? download.uri().getHost() : source.name(),
                 candidate.title()), null);
     }

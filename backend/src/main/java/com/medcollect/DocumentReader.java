@@ -21,6 +21,7 @@ import org.apache.poi.xwpf.extractor.XWPFWordExtractor;
 import org.apache.poi.xwpf.usermodel.XWPFDocument;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
+import org.jsoup.nodes.TextNode;
 import org.springframework.stereotype.Component;
 
 @Component
@@ -32,6 +33,17 @@ class DocumentReader {
 
     Records.Acquired read(byte[] data, String name, String contentType, String sourceUrl,
                           String fetchedUrl, String sourceName, String givenTitle) {
+        return read(data, name, contentType, sourceUrl, fetchedUrl, sourceName, givenTitle, false);
+    }
+
+    Records.Acquired readDownloaded(byte[] data, String name, String contentType, String sourceUrl,
+                                    String fetchedUrl, String sourceName, String linkTitle) {
+        String title = CaptureQuality.genericLabel(linkTitle) ? null : linkTitle;
+        return read(data, name, contentType, sourceUrl, fetchedUrl, sourceName, title, true);
+    }
+
+    private Records.Acquired read(byte[] data, String name, String contentType, String sourceUrl,
+                                  String fetchedUrl, String sourceName, String givenTitle, boolean preferPageTitle) {
         if (data.length == 0 || data.length > MAX_BYTES) throw bad("文件大小须在 1 字节至 20 MB 之间");
         String fileName = safeName(name);
         String lower = fileName.toLowerCase(Locale.ROOT);
@@ -80,7 +92,10 @@ class DocumentReader {
                 format = "HTML";
                 media = "text/html";
                 Document document = html(data, fetchedUrl, contentType);
-                title = withDefault(meta(document, "citation_title"), withDefault(document.title(), title));
+                if (preferPageTitle) {
+                    title = downloadedPageTitle(document, withDefault(givenTitle, title));
+                    givenTitle = null;
+                } else title = withDefault(meta(document, "citation_title"), withDefault(document.title(), title));
                 authors = String.join("、", document.select("meta[name=citation_author]").eachAttr("content"));
                 publisher = withDefault(meta(document, "citation_journal_title"), meta(document, "og:site_name"));
                 published = withDefault(meta(document, "citation_publication_date"), meta(document, "article:published_time"));
@@ -88,7 +103,10 @@ class DocumentReader {
                 summary = withDefault(meta(document, "description"), meta(document, "og:description"));
                 document.select("script, style, nav, footer, header, aside, noscript").remove();
                 var article = document.selectFirst("article, main, [role=main]");
-                raw = (article == null ? document.body() : article).wholeText();
+                var content = article == null ? document.body() : article;
+                if (preferPageTitle) content.select("h1,h2,h3,h4,h5,h6,p,li")
+                        .forEach(block -> block.before(new TextNode("\n")));
+                raw = content.wholeText();
                 if (!lower.endsWith(".html") && !lower.endsWith(".htm")) fileName = safeName(fileName + ".html");
             } else if (lower.endsWith(".txt") || lower.endsWith(".csv") || mime.startsWith("text/plain")
                     || mime.startsWith("text/csv")) {
@@ -116,6 +134,14 @@ class DocumentReader {
         var match = Pattern.compile("(?i)charset\\s*=\\s*[\"']?([\\w.-]+)").matcher(trim(contentType));
         if (match.find() && Charset.isSupported(match.group(1))) charset = match.group(1);
         return Jsoup.parse(new ByteArrayInputStream(bytes), charset, trim(url));
+    }
+
+    private String downloadedPageTitle(Document document, String fallback) {
+        var heading = document.selectFirst("article h1, main h1, [itemprop=headline], h1");
+        String headingText = heading == null ? "" : heading.text();
+        return java.util.stream.Stream.of(meta(document, "citation_title"), meta(document, "ArticleTitle"),
+                        headingText, meta(document, "og:title"), document.title())
+                .filter(value -> !CaptureQuality.genericLabel(value)).findFirst().orElse(fallback);
     }
 
     String pdfForAnalysis(byte[] data) {

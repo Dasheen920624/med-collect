@@ -1,12 +1,20 @@
 package com.medcollect;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotEmpty;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
+import jakarta.validation.constraints.Size;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.server.ResponseStatusException;
 import static com.medcollect.Support.*;
 import static com.medcollect.Records.*;
 
@@ -25,6 +33,10 @@ class MaterialRemoval {
 
     record PendingFile(String materialId,String pendingPath) {}
     record Options(boolean archive, boolean purge) {}
+    record ArchiveItem(@NotBlank @Size(max=36) String id, @Positive int revision) {}
+    record ArchiveBatch(@NotBlank @Size(max=400) String reason,
+                        @NotEmpty @Size(max=100) List<@NotNull @Valid ArchiveItem> items) {}
+    record ArchiveOutcome(String id, boolean archived, String message) {}
 
     Options options(Material material, boolean parsing) {
         if (material.archivedAt() != null || parsing) return new Options(false,false);
@@ -70,6 +82,21 @@ class MaterialRemoval {
                     """).param("id",id).param("revision",revision).param("now",store.now()).param("actor",actor).param("note",note).update());
             store.event("MATERIAL",id,"ARCHIVED",actor,note);
         });
+    }
+
+    List<ArchiveOutcome> archiveBatch(ArchiveBatch input, String actor) {
+        if (input.items().stream().map(ArchiveItem::id).distinct().count() != input.items().size())
+            throw bad("所选资料存在重复项，请刷新后重试");
+        var outcomes = new ArrayList<ArchiveOutcome>(input.items().size());
+        for (var item : input.items()) {
+            try {
+                archive(item.id(), item.revision(), input.reason(), actor);
+                outcomes.add(new ArchiveOutcome(item.id(), true, null));
+            } catch (ResponseStatusException e) {
+                outcomes.add(new ArchiveOutcome(item.id(), false, e.getReason()));
+            }
+        }
+        return outcomes;
     }
 
     void remove(String id,int revision,String reason,String actor) {

@@ -22,26 +22,8 @@ import Knowledge from './Knowledge.vue'
 
 const props = defineProps({ session: Object, detail: String, parseOnly: Boolean, directory: Array, subjectId: String })
 const emit = defineEmits(['navigate', 'notice', 'scope', 'directory-changed'])
-const removalReason = ref('')
-const confirmingRemoval = ref(false)
-const archive = computed(() => !item.value?.removal.purge)
-async function removeMaterial() {
-  const material = item.value.material
-  if (!removalReason.value.trim() || busy.value) return
-  busy.value = true
-  panelError.value = ''
-  try {
-    await send('/materials/' + material.id + (archive.value ? '/archive' : ''),
-      { revision: material.revision, reason: removalReason.value.trim() }, archive.value ? 'POST' : 'DELETE')
-    item.value = null
-    await load()
-    emit('directory-changed')
-    emit('notice', '资料及关联稿件已移出工作台')
-  } catch (e) { panelError.value = e.message }
-  finally { busy.value = false }
-}
 const freshFilters = () => ({ query: '', status: '', format: '', classId: '', originalsOnly: false,
-  domainId: '', materialTypeId: '', acquireMode: '', parsed: '', parseState:'', from: '', until: '' })
+  domainId: '', materialTypeId: '', acquireMode: '', parsed: '', parseState:'', from: '', until: '', runId: '' })
 const parseStates = { UNPARSED:'未解析', RUNNING:'处理中', COMPLETED:'已完成', CHECK:'需核对', FAILED:'失败' }
 const filters = ref(freshFilters())
 const detailMode = ref('original')
@@ -146,7 +128,7 @@ function closeMore() {
 function chooseMore(event, row) {
   moreRow.value = row
   const box = event.currentTarget.getBoundingClientRect()
-  const flip = window.innerHeight - box.bottom < 146
+  const flip = window.innerHeight - box.bottom < (props.session.admin ? 180 : 146)
   morePosition.value = { right:Math.max(10,window.innerWidth-box.right)+'px',
     ...(flip ? {bottom:window.innerHeight-box.top+4+'px'} : {top:box.bottom+4+'px'}) }
 }
@@ -182,6 +164,7 @@ const { table, loading, scrollKey, search, load, resize } = usePagedList('/mater
   selectedRows.value = replaced ? [] : selectedRows.value.filter(id => result.rows.some(row => row.id === id))
 })
 const busy = ref(false)
+const removalForm = ref(null)
 const category = computed(() => categories.value.find(entry => entry.code === chosen.value.typeCode))
 const currentClassOptions = computed(() => classifications.value.filter(node => node.groupCode === classificationForm.value?.groupCode
   && node.enabled && (!node.parentId || classifications.value.some(parent => parent.id === node.parentId && parent.enabled))))
@@ -189,6 +172,35 @@ const currentClassOptions = computed(() => classifications.value.filter(node => 
 function classPath(node) {
   const parent = classifications.value.find(entry => entry.id === node.parentId)
   return parent ? parent.name + ' / ' + node.name : node.name
+}
+
+function confirmRemoval(rows) {
+  if (!rows.length || busy.value) return
+  closeMore()
+  removalForm.value = { rows, reason: '', error: '', report: null }
+}
+
+async function archiveSelection() {
+  const form = removalForm.value
+  if (!form.reason.trim() || busy.value) return
+  busy.value = true
+  form.error = ''
+  try {
+    const items = form.rows.map(({ id, revision }) => ({ id, revision }))
+    const outcomes = await send('/materials/batch-archive', { items, reason: form.reason.trim() })
+    const removed = outcomes.filter(row => row.archived)
+    if (removed.some(row => row.id === item.value?.material.id)) closeMaterial()
+    if (removed.length) {
+      emit('directory-changed')
+      emit('notice', `已移出工作台 ${removed.length} 份资料`)
+    }
+    const skipped = outcomes.filter(row => !row.archived)
+      .map(row => ({ ...row, title: form.rows.find(entry => entry.id === row.id)?.title || '所选资料' }))
+    if (skipped.length) form.report = { removed: removed.length, skipped }
+    else removalForm.value = null
+    await load()
+  } catch (e) { form.error = e.message }
+  finally { busy.value = false }
 }
 
 function editClassifications(materialIds, current = [], title = '') {
@@ -245,8 +257,6 @@ async function openMaterial(id, purpose = '') {
     summary.value = item.value.material.sourceAbstract || ''
     notes.value = ''
     queue.value = []
-    confirmingRemoval.value = false
-    removalReason.value = ''
     const action = parseAction(detail.parseState, detail.knowledge.total, detail.material.status)
     if (detail.material.archivedAt) detailMode.value = 'original'
     else if (purpose === 'results' && detail.knowledge.total) detailMode.value = 'results'
@@ -404,6 +414,7 @@ function listFilter(detail) {
   } else if (detail === 'unparsed') {
     filters.value.parsed = 'false'
   } else if (detail?.startsWith('class:')) filters.value.classId=detail.slice(6)
+  else if (detail?.startsWith('run:')) filters.value.runId=detail.slice(4)
   else if (detail==='originals') filters.value.originalsOnly=true
   else return false
   return true
@@ -435,6 +446,7 @@ watch(() => props.detail, async detail => {
   uploadForm.value = null
   classificationForm.value = null
   materialTool.value = null
+  removalForm.value = null
   toolRequest++
   filters.value = freshFilters()
   if (listFilter(detail) || !detail) await searchMaterials()
@@ -449,7 +461,9 @@ watch(() => props.subjectId, () => {
 
 <template>
   <PageHeader :title="parseOnly ? '静态知识解析' : '文献原文管理'">
-    <div v-if="!parseOnly" class="actions"><button class="button secondary" :disabled="!selectedRows.length" @click="editClassifications(selectedRows)">批量分类</button>
+    <div v-if="!parseOnly" class="actions"><button v-if="session.admin" class="button secondary"
+      :disabled="!selectedRows.length || loading" @click="confirmRemoval(table.rows.filter(row => selectedRows.includes(row.id)))">批量移除</button>
+      <button class="button secondary" :disabled="!selectedRows.length" @click="editClassifications(selectedRows)">批量分类</button>
       <button v-if="session.admin" class="button primary" @click="openUpload()"><Upload :size="16" /> 手工上传</button></div>
   </PageHeader>
   <p v-if="error" class="message error" role="alert">{{ error }}</p>
@@ -471,8 +485,13 @@ watch(() => props.subjectId, () => {
         </template>
         <select v-model="filters.status" aria-label="原文审核状态"><option value="">全部原文审核状态</option><option v-for="s in selection(materialStates)" :key="s.value" :value="s.value">{{ s.label }}</option></select>
         <label v-if="!parseOnly" class="check"><input v-model="filters.originalsOnly" type="checkbox" /> 仅含原件</label>
-        <button class="button primary" :disabled="loading">查询</button><button type="button" class="button secondary" @click="filters = freshFilters(); searchMaterials()">重置</button>
+        <button class="button primary" :disabled="loading">查询</button><button type="button" class="button secondary"
+          @click="filters = {...freshFilters(), runId: filters.runId}; searchMaterials()">重置</button>
         <button v-if="filters.classId" type="button" class="link" @click="filters.classId = ''; searchMaterials()">清除分类筛选</button>
+        <template v-if="filters.runId">
+          <button type="button" class="link" @click="emit('navigate','tasks','run:'+filters.runId)">返回采集批次</button>
+          <button type="button" class="link" @click="emit('navigate','materials')">查看全部原文</button>
+        </template>
       </form>
       <ListViewport v-if="table.rows.length" :label="parseOnly ? '解析列表' : '原文列表'" :reset-key="scrollKey" :busy="loading" @scroll="closeMore">
         <table :class="parseOnly ? 'production-list' : 'materials-list'"><thead><tr><th v-if="!parseOnly"><input type="checkbox" aria-label="选择当前页资料" :checked="selectedRows.length === table.rows.length"
@@ -509,6 +528,7 @@ watch(() => props.subjectId, () => {
     <button class="link" @click="openTool('info')">资料信息</button>
     <button class="link" @click="openTool('edit')">编辑资料</button>
     <button class="link" @click="openTool('usage')">使用记录</button>
+    <button v-if="session.admin && moreRow && moreRow.parseState !== 'RUNNING'" class="link" @click="confirmRemoval([moreRow])">移除资料</button>
   </div>
   <UploadOriginal v-if="uploadForm" :task-id="uploadForm.taskId" :directory="directory" @close="uploadForm = null" @notice="emit('notice',$event)" @complete="uploaded" />
 
@@ -526,6 +546,8 @@ watch(() => props.subjectId, () => {
         <button v-if="item.material.formatCode === 'PDF'" class="button secondary" @click="preview = !preview"><FileText :size="16" /> {{ preview ? '收起 PDF' : '预览 PDF' }}</button>
         <a class="button secondary" :href="original(item.material.id)"><Download :size="16" />
           {{ item.material.formatCode === 'METADATA' ? '下载来源记录' : '下载原件' }}</a>
+        <button v-if="!parseFocus && session.admin && item.removal.archive" class="button secondary" :disabled="busy"
+          @click="confirmRemoval([item.material])">移除资料</button>
       </div>
     </div>
     <p v-if="item.material.archivedAt" class="message">移除时间 {{ date(item.material.archivedAt,true) }} · {{ item.material.archivedBy }}<br>{{ item.material.archiveReason }}</p>
@@ -640,15 +662,6 @@ watch(() => props.subjectId, () => {
         <button v-if="item.knowledge.total" class="link" :disabled="busy" @click="openMaterial(item.material.id,'results')">返回已有结果</button>
       </div>
     </section>
-    <section v-if="!parseFocus && item.parseState !== 'RUNNING' && session.admin && (item.removal.purge || item.removal.archive)" class="form-section">
-      <button v-if="!confirmingRemoval" class="link" @click="confirmingRemoval = true">移除这份资料</button>
-      <template v-else>
-        <p>{{ archive ? '原件和关联稿件将移出工作台，历史原件及业务回执可继续查阅。' : '将永久移除本地原件和关联的未审批稿件。' }}</p>
-        <label>移除原因<input v-model="removalReason" maxlength="400" /></label>
-        <button class="button secondary" :disabled="busy" @click="confirmingRemoval = false">取消</button>
-        <button class="button secondary" :disabled="busy || !removalReason.trim()" @click="removeMaterial">确认移除</button>
-      </template>
-    </section>
     <p v-if="panelError" class="message error" role="alert">{{ panelError }}</p>
     <section v-if="!parseFocus && item.runs.length" class="form-section">
       <h3>采集任务执行</h3>
@@ -667,6 +680,24 @@ watch(() => props.subjectId, () => {
   </Drawer>
   <MaterialTools v-if="materialTool" :record="materialTool.record" :mode="materialTool.mode" :directory="classifications"
     @close="materialTool=null" @saved="materialSaved" @navigate="(view,id)=>{ materialTool=null; emit('navigate',view,id) }" />
+  <Drawer v-if="removalForm" :title="removalForm.rows.length === 1 ? '移除资料' : '批量移除资料'" :busy="busy" @close="removalForm=null">
+    <template v-if="removalForm.report">
+      <p class="message" role="status">已移除 {{ removalForm.report.removed }} 份，未移除 {{ removalForm.report.skipped.length }} 份。</p>
+      <ul class="simple-list"><li v-for="row in removalForm.report.skipped" :key="row.id">
+        <strong>{{ row.title }}</strong><span>{{ row.message }}</span>
+      </li></ul>
+    </template>
+    <form v-else id="archive-originals" class="form-grid" @submit.prevent="archiveSelection">
+      <p>将 {{ removalForm.rows.length }} 份资料及关联稿件移出工作台。历史原件、关联和日志可继续查阅。</p>
+      <ul class="simple-list"><li v-for="row in removalForm.rows" :key="row.id">{{ row.title }}</li></ul>
+      <label>移除原因<textarea v-model.trim="removalForm.reason" required maxlength="400" rows="2" :disabled="busy"></textarea></label>
+      <p v-if="removalForm.error" class="message error" role="alert">{{ removalForm.error }}</p>
+    </form>
+    <template #footer>
+      <button class="button secondary" :disabled="busy" @click="removalForm=null">{{ removalForm.report ? '关闭' : '取消' }}</button>
+      <button v-if="!removalForm.report" class="button primary" form="archive-originals" :disabled="busy || !removalForm.reason.trim()">确认移除</button>
+    </template>
+  </Drawer>
   <Drawer v-if="classificationForm" :title="classificationForm.title || (classificationForm.materialIds.length > 1 ? '批量分类' : '资料分类')"
     :busy="busy" @close="classificationForm = null">
     <form id="assign-classification" class="form-grid" @submit.prevent="saveClassifications">

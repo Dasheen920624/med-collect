@@ -187,9 +187,10 @@ class CollectionController {
                                  @RequestParam(required = false) String materialTypeId, @RequestParam(required = false) Mode acquireMode,
                                  @RequestParam(required = false) Boolean parsed, @RequestParam(required = false) String parseState, @RequestParam(required = false) Long fromTime,
                                  @RequestParam(required = false) Long untilTime,
+                                 @RequestParam(required = false) @Size(max=36) String runId,
                                  @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "20") int size) {
         return materials.list(query, status, format, classId, originalsOnly, subjectId, domainId, materialTypeId,
-                acquireMode, parsed, parseState, fromTime, untilTime, page, size);
+                acquireMode, parsed, parseState, fromTime, untilTime, runId, page, size);
     }
 
     @GetMapping("/materials/choices")
@@ -257,6 +258,11 @@ class CollectionController {
     @ResponseStatus(org.springframework.http.HttpStatus.NO_CONTENT)
     void archive(@PathVariable String id, @Valid @RequestBody Remove input, Principal actor) {
         removal.archive(id,input.revision(),input.reason(),actor.getName());
+    }
+
+    @PostMapping("/materials/batch-archive")
+    List<MaterialRemoval.ArchiveOutcome> archiveBatch(@Valid @RequestBody MaterialRemoval.ArchiveBatch input, Principal actor) {
+        return removal.archiveBatch(input, actor.getName());
     }
 
     private MaterialDetail detail(Material material) { return new MaterialDetail(material, store.extractedText(material), store.displayFileName(material)); }

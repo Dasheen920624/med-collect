@@ -143,7 +143,8 @@ class MaterialService {
     }
 
     record LibraryItem(String id, String title, String formatCode, String fileName, String sourceUrl, String sourceName,
-                       long capturedAt, MaterialStatus status, String acquireMode, int knowledgeCount, Long lastParsedAt, String parseState) {}
+                       long capturedAt, MaterialStatus status, String acquireMode, int knowledgeCount, Long lastParsedAt,
+                       String parseState, int revision) {}
     record LibraryRow(@com.fasterxml.jackson.annotation.JsonUnwrapped LibraryItem material, List<String> classIds, List<String> generatedTypes) {}
     private record Assignment(String materialId, String classId, String kind) {}
 
@@ -194,7 +195,7 @@ class MaterialService {
                       WHEN status='RETURNED' THEN 'CHECK' WHEN knowledge_count>0 THEN 'COMPLETED' ELSE 'UNPARSED' END parse_state,
                     CASE WHEN last_attempt_at IS NULL OR last_attempt_at < generated_at THEN generated_at ELSE last_attempt_at END last_parsed_at
                   FROM (SELECT m.id, m.title, m.format_code, m.file_name, m.source_url, m.source_name, m.captured_at,
-                    m.status, m.authors, m.publisher, m.external_ref, m.archived_at,
+                    m.status, m.authors, m.publisher, m.external_ref, m.archived_at, m.revision,
                     COALESCE((SELECT t.collection_mode FROM mc_run_result p JOIN mc_run r ON r.id = p.run_id
                       JOIN mc_task t ON t.id = r.task_id WHERE p.material_id = m.id AND p.status IN ('CAPTURED','METADATA')
                       ORDER BY r.started_at, r.id FETCH FIRST 1 ROW ONLY),
@@ -219,10 +220,15 @@ class MaterialService {
 
     Page<LibraryRow> list(String query, MaterialStatus status, String format, String classId, boolean originalsOnly,
                           String subjectId, String domainId, String materialTypeId, Mode acquireMode, Boolean parsed, String parseState,
-                          Long fromTime, Long untilTime, int page, int size) {
+                          Long fromTime, Long untilTime, String runId, int page, int size) {
         var filters = new HashMap<String, Object>();
         filters.put("activeSince", store.now() - PARSE_TIMEOUT);
         String from = LIBRARY_FROM + " AND m.archived_at IS NULL";
+        if (!trim(runId).isBlank()) {
+            from += " AND EXISTS (SELECT 1 FROM mc_run_result r WHERE r.run_id=:runId AND r.material_id=m.id"
+                    + " AND r.status IN ('CAPTURED','METADATA'))";
+            filters.put("runId", runId);
+        }
         if (!trim(query).isBlank()) {
             from += " AND (INSTR(LOWER(title), :query) > 0 OR INSTR(LOWER(source_name), :query) > 0"
                     + " OR INSTR(LOWER(authors), :query) > 0 OR INSTR(LOWER(publisher), :query) > 0"

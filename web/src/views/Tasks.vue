@@ -423,7 +423,10 @@ function resultText(r) {
     </dl>
     <p v-if="selectedRun.run.note" class="message">{{ businessText(selectedRun.run.note) }}</p>
     <section class="form-section">
-      <h3>资料明细</h3>
+      <div class="toolbar"><h3>资料明细</h3>
+        <button v-if="selectedRun.results.some(entry => entry.materialId && !entry.archivedAt && ['CAPTURED','METADATA'].includes(entry.status))"
+          class="link" @click="emit('navigate','materials','run:'+selectedRun.run.id)">查看本次入库原文</button>
+      </div>
       <div v-if="selectedRun.results.length" class="table-wrap">
         <table><thead><tr><th>资料或来源</th><th>结果</th><th>说明</th></tr></thead>
           <tbody><tr v-for="entry in selectedRun.results" :key="entry.id">

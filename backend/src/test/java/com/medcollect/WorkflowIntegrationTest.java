@@ -1576,6 +1576,64 @@ class WorkflowIntegrationTest {
     }
 
     @Test
+    void screensCategoryPagesAndNewsWhileKeepingFullPublicationTitlesAndAttachments() throws Exception {
+        String task = adminPost("/api/tasks", Map.of("name","栏目筛选回归", "mode","URL", "captureMode","LINKS",
+                "queryText",base()+"/quality-list", "enabled",true, "resultLimit",0)).path("id").asText();
+        String run = adminPost("/api/tasks/"+task+"/runs",null).path("id").asText();
+        await("/api/runs/"+run,"run","SUCCEEDED");
+        var result = getBody("/api/runs/"+run);
+        assertThat(result.path("run").path("newCount").asInt()).isEqualTo(3);
+        assertThat(result.path("run").path("note").asText()).contains("已过滤 4 条");
+        var rows = getBody("/api/materials?runId="+run).path("rows");
+        assertThat(rows.findValuesAsText("title")).containsExactlyInAnyOrder("心血管研究完整题名", "医学检查须知", "quality-guide");
+        assertThat(rows.findValuesAsText("revision")).containsOnly("1");
+        var filtered = new ArrayList<JsonNode>();
+        result.path("results").forEach(row -> { if ("FILTERED".equals(row.path("status").asText())) filtered.add(row); });
+        assertThat(filtered).hasSize(4).allMatch(row -> !row.path("materialId").isTextual());
+        assertThat(filtered.stream().map(row -> row.path("note").asText())).containsExactlyInAnyOrder(
+                "站点首页、栏目或检索入口", "会务报道、名单、机构介绍或公告", "会务报道、名单、机构介绍或公告",
+                "未找到足够的文献正文、引文或临床说明，确认有效后可按单一网址采集");
+
+        String second = adminPost("/api/tasks/"+task+"/runs",null).path("id").asText();
+        await("/api/runs/"+second,"run","SUCCEEDED");
+        assertThat(getBody("/api/runs/"+second).path("run").path("duplicateCount").asInt()).isEqualTo(3);
+        assertThat(getBody("/api/materials?runId="+second).path("total").asInt()).isZero();
+    }
+
+    @Test
+    void batchArchivesEachAvailableOriginalAndReportsConflicts() throws Exception {
+        var ids = new ArrayList<String>();
+        for (String name : List.of("unneeded", "edited", "processing")) {
+            ids.add(body(mvc.perform(multipart("/api/materials/upload")
+                    .file(new MockMultipartFile("file",name+".txt","text/plain",("batch archive "+name).getBytes(StandardCharsets.UTF_8)))
+                    .param("title","批量归档测试 "+name).with(user("collector").roles("ADMIN")).with(csrf())))
+                    .path("materialId").asText());
+        }
+        store.db().sql("UPDATE mc_material SET revision=2 WHERE id=:id").param("id",ids.get(1)).update();
+        store.db().sql("""
+                INSERT INTO mc_parse_attempt(id,material_id,type_code,state,started_at)
+                VALUES ('batch-archive-in-flight',:id,'8-1','RUNNING',:now)
+                """).param("id",ids.get(2)).param("now",store.now()).update();
+        String endpoint = "/api/materials/batch-archive";
+        var payload = Map.of("reason","批量移出无关原文", "items",ids.stream().map(id -> Map.of("id",id,"revision",1)).toList());
+        mvc.perform(post(endpoint).contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(payload))
+                .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isForbidden());
+        var outcome = adminPost(endpoint,payload);
+        assertThat(outcome).hasSize(3);
+        assertThat(outcome.get(0).path("archived").asBoolean()).isTrue();
+        assertThat(outcome.get(1).path("message").asText()).contains("已变更");
+        assertThat(outcome.get(2).path("message").asText()).contains("正在解析");
+        String archived = "/api/materials/"+ids.getFirst();
+        assertThat(getBody("/api/materials?query=批量归档测试").path("rows").findValuesAsText("id"))
+                .containsExactlyInAnyOrder(ids.get(1),ids.get(2));
+        assertThat(getBody(archived).path("material").path("archiveReason").asText()).isEqualTo("批量移出无关原文");
+        mvc.perform(get(archived+"/original").with(user("reviewer").roles("REVIEWER")))
+                .andExpect(status().isOk()).andExpect(content().bytes("batch archive unneeded".getBytes(StandardCharsets.UTF_8)));
+        assertThat(adminPost(endpoint,payload).get(0).path("archived").asBoolean()).isTrue();
+        assertThat(getBody(archived).path("events").findValuesAsText("action")).containsExactly("ARCHIVED","CAPTURED");
+    }
+
+    @Test
     void synchronizesReferenceDataAndVerifiesBusinessSelections() throws Exception {
         mvc.perform(post("/api/business-catalog/refresh").with(user("reader").roles("REVIEWER")).with(csrf()))
                 .andExpect(status().isForbidden());
@@ -2239,6 +2297,34 @@ class WorkflowIntegrationTest {
                 try (exchange) {
                     String path = exchange.getRequestURI().getPath();
                     byte[] request = exchange.getRequestBody().readAllBytes();
+                    String sample = switch (path) {
+                        case "/quality-list" -> """
+                                <html><body><a href="/col/col620/index.html">更多</a>
+                                <a href="/quality-announcement">2026年第三批指南共识立项公示</a>
+                                <a href="/quality-interview">心血管领域研究进展</a>
+                                <a href="/quality-empty">健康资料</a>
+                                <a href="/quality-publication">更多</a><a href="/quality-instructions">医学检查…</a>
+                                <a href="/quality-guide.txt">更多</a></body></html>
+                                """;
+                        case "/quality-interview" -> "<html><body><h1>张教授专访：心血管领域研究进展</h1><p>会务访谈</p></body></html>";
+                        case "/quality-empty" -> "<html><body><h1>网站资料</h1><p>欢迎浏览网站</p></body></html>";
+                        case "/quality-publication" -> """
+                                <html><head><title>网站栏目</title><meta name="ArticleTitle" content="心血管研究完整题名"></head>
+                                <body><article><h1>心血管研究完整题名</h1><p>%s</p><h2>参考文献</h2><p>期刊引文</p></article></body></html>
+                                """.formatted("这是一篇用于测试采集规则的心血管医学研究，记录学术综述结构与引文格式。".repeat(6));
+                        case "/quality-instructions" -> """
+                                <html><body><main><h1>医学检查须知</h1><p>%s</p></main></body></html>
+                                """.formatted("检查前准备与检查方法。此段为用于回归测试的示例文本，用以覆盖无期刊引文的检查须知。".repeat(5));
+                        case "/quality-guide.txt" -> "synthetic attachment";
+                        default -> null;
+                    };
+                    if (sample != null) {
+                        byte[] bytes = sample.getBytes(StandardCharsets.UTF_8);
+                        exchange.getResponseHeaders().set("Content-Type", path.endsWith(".txt") ? "text/plain" : "text/html;charset=utf-8");
+                        exchange.sendResponseHeaders(200,bytes.length);
+                        exchange.getResponseBody().write(bytes);
+                        return;
+                    }
                     if (path.startsWith("/source")) {
                         if (path.equals("/source-transient") && SOURCE_ATTEMPTS.incrementAndGet() == 1) {
                             exchange.getResponseHeaders().set("Retry-After","0");

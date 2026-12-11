@@ -33,7 +33,7 @@ class CollectionService {
     private record Target(String url, Source source) {}
     private record MaterialKind(String id,String name) {}
     private static class Counts {
-        int added, duplicate, failed, metadata, candidates;
+        int added, duplicate, failed, metadata, candidates, filtered;
         long renewAt;
         int total() { return added + duplicate + failed + metadata + candidates; }
     }
@@ -457,9 +457,9 @@ class CollectionService {
                 var candidate = new Acquisition.Candidate(row.title(), row.url(), null);
                 Source source = row.sourceId() == null ? null : store.source(row.sourceId());
                 renewLease(run,counts);
-                acquire(run, candidate, source, counts,types);
+                acquire(run, candidate, source, counts, types, false);
             }
-            if (counts.total() == 0) note = "没有匹配的检索结果";
+            if (counts.total() == 0) note = counts.filtered == 0 ? "没有匹配的检索结果" : "没有原文入库";
             if (counts.candidates > 0) note = "搜索完成，选择结果后采集";
         } catch (Exception e) {
             counts.failed++;
@@ -470,6 +470,7 @@ class CollectionService {
         }
         RunStatus status = counts.failed == 0 ? RunStatus.SUCCEEDED
                 : counts.total() == counts.failed ? RunStatus.FAILED : RunStatus.PARTIAL;
+        if (counts.filtered > 0) note = (note == null ? "" : note + " · ") + "已过滤 " + counts.filtered + " 条";
         finish(run, counts.added, counts.duplicate, counts.failed, counts.metadata, note, status);
     }
 
@@ -483,6 +484,8 @@ class CollectionService {
 
     private void discover(Run run, Counts counts, List<MaterialKind> types) {
         Task task = store.task(run.taskId());
+        boolean screenLinks = task.collectionMode() == Mode.WEB
+                || (task.collectionMode() == Mode.URL && task.captureMode() == CaptureMode.LINKS);
         var seen = new HashSet<String>();
         for (Target target : targets(task)) {
             if (task.resultLimit()>0 && counts.added + counts.candidates >= task.resultLimit()) break;
@@ -493,12 +496,16 @@ class CollectionService {
                     if (task.resultLimit()>0 && counts.added + counts.candidates >= task.resultLimit()) break;
                     if (!seen.add(candidate.url())) continue;
                     renewLease(run,counts);
-                    if (task.selectResults()) {
+                    String excluded = screenLinks ? CaptureQuality.linkIssue(candidate.title(), candidate.url()) : null;
+                    String sourceId = target.source() == null ? null : target.source().id();
+                    if (excluded != null) {
+                        filtered(run, counts, candidate.title(), candidate.url(), excluded, sourceId);
+                    } else if (task.selectResults()) {
                         materials.result(run.id(), null, candidate.title(), candidate.url(), "CANDIDATE", null,
-                                target.source() == null ? null : target.source().id());
+                                sourceId);
                         counts.candidates++;
                     } else {
-                        acquire(run, candidate, target.source(), counts,types);
+                        acquire(run, candidate, target.source(), counts, types, screenLinks);
                     }
                 }
             } catch (IOException | ResponseStatusException e) {
@@ -509,19 +516,27 @@ class CollectionService {
         }
     }
 
-    private void acquire(Run run, Acquisition.Candidate candidate, Source source, Counts counts, List<MaterialKind> types) {
+    private void acquire(Run run, Acquisition.Candidate candidate, Source source, Counts counts, List<MaterialKind> types,
+                         boolean screenAutomaticPage) {
         String sourceId = source == null ? null : source.id();
         try {
             available(source);
             var captured = acquisition.acquire(candidate, source);
             var material=captured.material();
+            if (candidate.article() == null && candidate.businessRef() == null) {
+                String excluded = CaptureQuality.pageIssue(material, screenAutomaticPage);
+                if (excluded != null) {
+                    filtered(run, counts, material.title(), candidate.url(), excluded, sourceId);
+                    return;
+                }
+            }
             String selectedType=null;
             if (!types.isEmpty()) {
                 String inferred=MaterialService.inferredType(material.title(),material.externalRef(),material.sourceUrl());
                 selectedType=types.stream().filter(t -> t.id().equals(inferred) || trim(material.title()).contains(t.name()))
                         .map(MaterialKind::id).findFirst().orElse(null);
                 if (selectedType==null) {
-                    materials.result(run.id(),null,material.title(),candidate.url(),"FILTERED","资料类型与所选范围不符",sourceId);
+                    filtered(run, counts, material.title(), candidate.url(), "资料类型与所选范围不符", sourceId);
                     return;
                 }
             }
@@ -533,6 +548,11 @@ class CollectionService {
             counts.failed++;
             materials.result(run.id(), null, candidate.title(), candidate.url(), "FAILED", message(e), sourceId);
         }
+    }
+
+    private void filtered(Run run, Counts counts, String title, String url, String reason, String sourceId) {
+        materials.result(run.id(), null, title, url, "FILTERED", reason, sourceId);
+        counts.filtered++;
     }
 
     private List<Target> targets(Task task) {

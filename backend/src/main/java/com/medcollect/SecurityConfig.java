@@ -40,7 +40,7 @@ class SecurityConfig {
                         .requestMatchers("/api/users", "/api/users/**", "/api/settings/**").hasRole("ADMIN")
                         .requestMatchers(HttpMethod.POST, "/api/sources/**", "/api/tasks/**", "/api/classifications",
                                 "/api/business-catalog/refresh", "/api/business-literature/*/collect", "/api/plans/**",
-                                "/api/materials/upload", "/api/materials/*/archive", "/api/runs/*/capture",
+                                "/api/materials/upload", "/api/materials/*/archive", "/api/materials/batch-archive", "/api/runs/*/capture",
                                 "/api/knowledge/*/guide-revision", "/api/knowledge/*/content-revision",
                                 "/api/knowledge/*/metadata-revision", "/api/knowledge/*/guide-quality-revision",
                                 "/api/knowledge/*/business-publication", "/api/knowledge/*/pdf-preview-link").hasRole("ADMIN")
