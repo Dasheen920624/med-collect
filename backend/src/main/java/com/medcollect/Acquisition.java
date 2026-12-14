@@ -44,7 +44,7 @@ class Acquisition {
 
     List<Candidate> discover(Task task, Source source, String target, List<String> materialTypes) throws IOException {
         return switch (task.collectionMode()) {
-            case URL -> fromUrl(task, target);
+            case URL -> fromUrl(task.captureMode(), target);
             case EUROPE_PMC -> fromLiterature(task);
             case WEB -> fromWeb(task, source, materialTypes);
             case BUSINESS -> List.of(new Candidate(task.name(),business.urlFor(task.queryText()),null,task.queryText()));
@@ -52,13 +52,14 @@ class Acquisition {
         };
     }
 
-    private List<Candidate> fromUrl(Task task, String target) throws IOException {
+    List<Candidate> fromUrl(CaptureMode mode, String target) throws IOException {
         String url = httpUri(target).toString();
-        if (task.captureMode() == CaptureMode.SINGLE) return List.of(new Candidate(null, url, null));
+        if (mode == CaptureMode.SINGLE) return List.of(new Candidate(null, url, null));
 
         SourceHttp.Download page = http.get(url);
         if (!trim(page.contentType()).contains("html")) throw bad("栏目采集需要一个可读取的网页地址");
         var document = reader.html(page.bytes(), page.uri().toString(), page.contentType());
+        CaptureQuality.requireContentPage(document.title());
         var links = new LinkedHashMap<String, Candidate>();
         var section = document.selectFirst("article, main, [role=main]");
         for (var link : (section == null ? document : section).select("a[href]")) {

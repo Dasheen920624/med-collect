@@ -93,6 +93,7 @@ class DocumentReader {
                 format = "HTML";
                 media = "text/html";
                 Document document = html(data, fetchedUrl, contentType);
+                if (preferPageTitle) CaptureQuality.requireContentPage(document.title());
                 String pageTitle = downloadedPageTitle(document, "");
                 if (preferPageTitle) {
                     title = withDefault(pageTitle, withDefault(givenTitle, title));

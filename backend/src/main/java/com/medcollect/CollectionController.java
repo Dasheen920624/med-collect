@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ContentDisposition;
@@ -148,6 +149,13 @@ class CollectionController {
     @PostMapping("/tasks")
     Task addTask(@Valid @RequestBody TaskInput input, Principal actor) {
         return collection.saveTask(null, input, actor.getName());
+    }
+
+    record TargetCheck(@Size(max=1000) String url, @Size(max=36) String sourceId, @NotNull CaptureMode captureMode) {}
+
+    @PostMapping("/tasks/check-target")
+    Map<String, String> checkTarget(@Valid @RequestBody TargetCheck input) {
+        return Map.of("message", collection.checkTarget(input.url(), input.sourceId(), input.captureMode()));
     }
 
     @PutMapping("/tasks/{id}")

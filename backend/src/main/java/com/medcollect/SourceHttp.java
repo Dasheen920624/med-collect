@@ -73,7 +73,14 @@ class SourceHttp {
             }
             Hop hop = fetchHop(uri);
             if (hop.download() != null) return hop.download();
-            if (hop.location() == null) throw new IOException("来源返回 HTTP " + hop.status());
+            if (hop.location() == null) {
+                int status = hop.status();
+                if (status == 401 || status == 403) {
+                    throw new IOException("来源拒绝服务器访问（HTTP " + status
+                            + "）。请换用可直接下载的原文地址，或手工上传已取得的原件");
+                }
+                throw new IOException("来源返回 HTTP " + status);
+            }
             uri = httpUri(uri.resolve(hop.location()).toString());
         }
         throw new IOException("来源重定向次数过多");

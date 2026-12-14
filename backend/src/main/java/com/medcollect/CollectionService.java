@@ -18,6 +18,7 @@ import java.util.concurrent.Executor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -248,6 +249,28 @@ class CollectionService {
 
     List<String> materialTypes(String id) {
         return store.db().sql("SELECT class_id FROM mc_task_material_type WHERE task_id=:id ORDER BY class_id").param("id",id).query(String.class).list();
+    }
+
+    String checkTarget(String url, String sourceId, CaptureMode mode) {
+        boolean useSource = !trim(sourceId).isEmpty();
+        boolean useAddress = !trim(url).isEmpty();
+        if (useSource == useAddress) throw bad("请选择一个来源或输入一个资料网址");
+        Source source = useSource ? store.source(sourceId) : null;
+        available(source);
+        try {
+            var candidates = acquisition.fromUrl(mode, useSource ? source.url() : url);
+            if (mode == CaptureMode.LINKS) {
+                long count = candidates.stream().filter(row -> CaptureQuality.linkIssue(row.title(), row.url()) == null).count();
+                if (count == 0) throw bad("栏目未发现可采集的站内资料链接");
+                return "已读取栏目，发现 " + count + " 个候选链接。实际采集时逐条检查正文。";
+            }
+            var material = acquisition.acquire(candidates.getFirst(), source).material();
+            String issue = CaptureQuality.pageIssue(material, false);
+            if (issue != null) throw bad(issue);
+            return "服务器可读取 " + material.formatCode() + " 原件 · " + material.title();
+        } catch (IOException e) {
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, message(e), e);
+        }
     }
 
     @Transactional

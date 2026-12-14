@@ -5,6 +5,7 @@ import static org.springframework.security.test.web.servlet.request.SecurityMock
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.io.ByteArrayOutputStream;
@@ -1296,6 +1297,45 @@ class WorkflowIntegrationTest {
     }
 
     @Test
+    void checksTaskSourcesAndKeepsAccessResponsesOutOfTheOriginalLibrary() throws Exception {
+        String readable = base() + "/target-check-paper";
+        String forbidden = base() + "/target-check-denied";
+        String challenge = base() + "/target-check-verification";
+        String source = adminPost("/api/sources", Map.of("name", "地址检测来源", "url", readable,
+                "enabled", true)).path("id").asText();
+        String endpoint = "/api/tasks/check-target";
+        var checkSource = Map.of("sourceId", source, "captureMode", "SINGLE");
+        mvc.perform(post(endpoint).contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(checkSource))
+                .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isForbidden());
+        assertThat(adminPost(endpoint, checkSource).path("message").asText()).contains("可读取 HTML", "地址检测样本文献");
+        assertThat(adminPost(endpoint, Map.of("url", base() + "/quality-list", "captureMode", "LINKS"))
+                .path("message").asText()).contains("候选链接");
+        mvc.perform(post(endpoint).contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("url", forbidden, "captureMode", "SINGLE")))
+                .with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isBadGateway())
+                .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("HTTP 403")));
+        mvc.perform(post(endpoint).contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("url", challenge, "captureMode", "LINKS")))
+                .with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("访问验证页")));
+        assertThat(getBody("/api/materials?query=地址检测样本文献").path("total").asInt()).isZero();
+
+        var task = adminPost("/api/tasks", Map.of("name", "采集地址诊断", "mode", "URL", "captureMode", "SINGLE",
+                "enabled", true, "resultLimit", 0, "sourceIds", List.of(source), "urls", List.of(forbidden, challenge)));
+        var run = adminPost("/api/tasks/" + task.path("id").asText() + "/runs", null);
+        String runPath = "/api/runs/" + run.path("id").asText();
+        var done = await(runPath, "run", "PARTIAL");
+        assertThat(done.path("newCount").asInt()).isOne();
+        assertThat(done.path("failureCount").asInt()).isEqualTo(2);
+        var results = getBody(runPath).path("results");
+        assertThat(results.findValuesAsText("status")).containsExactlyInAnyOrder("CAPTURED", "FAILED", "FAILED");
+        assertThat(results.findValuesAsText("note")).anyMatch(note -> note.contains("HTTP 403") && note.contains("手工上传"))
+                .anyMatch(note -> note.contains("访问验证页"));
+        assertThat(getBody("/api/materials?query=地址检测样本文献").path("total").asInt()).isOne();
+        assertThat(getBody("/api/materials?query=百度安全验证").path("total").asInt()).isZero();
+    }
+
+    @Test
     void managesMultiTargetPlansAndCollectsOnlySelectedSearchResults() throws Exception {
         String source = adminPost("/api/sources", Map.of("name", "Test source directory", "url", base() + "/source-a",
                 "enabled", true, "accessState", "AUTHORIZED")).path("id").asText();
@@ -2482,7 +2522,13 @@ class WorkflowIntegrationTest {
                         exchange.getResponseBody().write(page);
                         return;
                     }
+                    if (path.equals("/target-check-denied")) {
+                        exchange.sendResponseHeaders(403, -1);
+                        return;
+                    }
                     String sample = switch (path) {
+                        case "/target-check-paper" -> "<html><head><title>地址检测样本文献</title></head><body><article>完整样本正文。</article></body></html>";
+                        case "/target-check-verification" -> "<html><head><title>百度安全验证</title></head><body><h1>请验证</h1><a href=\"/verify\">继续</a></body></html>";
                         case "/quality-list" -> """
                                 <html><body><a href="/col/col620/index.html">更多</a>
                                 <a href="/quality-announcement">2026年第三批指南共识立项公示</a>

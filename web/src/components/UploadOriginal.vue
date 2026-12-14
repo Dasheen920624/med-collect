@@ -4,13 +4,13 @@ import { Upload } from '@lucide/vue'
 import { send } from '../api'
 import Drawer from './Drawer.vue'
 
-const props = defineProps({ taskId: String, directory: Array })
+const props = defineProps({ taskId: String, sourceUrl: String, directory: Array })
 const emit = defineEmits(['close','complete','notice'])
 const files = ref([])
 const task = ref(props.taskId || '')
 const title = ref('')
 const materialTypeId = ref('')
-const url = ref('')
+const url = ref(props.sourceUrl || '')
 const busy = ref(false)
 const error = ref('')
 const receipts = []

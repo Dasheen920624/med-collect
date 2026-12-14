@@ -25,11 +25,19 @@ final class CaptureQuality {
             "(?i)指南|共识|临床路径|诊疗方案|技术规范|操作规范|检查(?:说明|须知)|检验(?:说明|须知)|标本采集|\\b(?:guidelines?|consensus statement|clinical pathway)\\b");
     private static final Pattern CLINICAL_CONTENT = Pattern.compile(
             "(?i)适用范围|适应证|推荐意见|推荐等级|诊断|治疗|技术要求|检查方法|检查前|标本|\\b(?:scope|recommendations|indications)\\b");
+    private static final Pattern ACCESS_PAGE = Pattern.compile(
+            "(?i)^(?:百度安全验证|安全验证|访问验证|请完成安全验证|Access Denied|Just a moment)[\\s.!。！…]*$");
 
     private CaptureQuality() {}
 
     static boolean genericLabel(String title) {
         return trim(title).isBlank() || LABEL.matcher(title.strip()).matches();
+    }
+
+    static void requireContentPage(String title) {
+        if (ACCESS_PAGE.matcher(trim(title)).matches()) {
+            throw bad("来源返回访问验证页。请换用可直接下载的原文地址，或手工上传已取得的原件");
+        }
     }
 
     static String linkIssue(String title, String url) {
