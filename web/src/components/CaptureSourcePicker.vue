@@ -38,9 +38,9 @@ function remove(id) {
         <input v-model="query" type="search" aria-label="搜索来源名称或网址" placeholder="搜索来源名称或网址" />
       </label>
       <div v-if="visible.length" class="source-options">
-        <label v-for="source in visible" :key="source.id" class="check source-option">
-          <input v-model="selectedIds" type="checkbox" :value="source.id" :aria-label="source.name" />
-          <span><strong>{{ source.name }}</strong><small>{{ source.url }}</small></span>
+        <label v-for="source in visible" :key="source.id" class="check source-option" :title="source.url">
+          <input v-model="selectedIds" type="checkbox" :value="source.id" :aria-label="source.name" :aria-description="source.url" />
+          <strong>{{ source.name }}</strong>
         </label>
       </div>
       <p v-else class="muted">{{ query ? '未找到匹配的来源' : '暂无可选来源' }}</p>
@@ -61,7 +61,6 @@ summary .muted { margin-left: 8px; }
 .source-options { max-height: 176px; overflow-y: auto; border: 1px solid var(--line); border-radius: 6px; }
 .source-option { padding: 7px 9px; cursor: pointer; }
 .source-option:not(:last-child) { border-bottom: 1px solid var(--line); }
-.source-option span { min-width: 0; overflow-wrap: anywhere; }
-.source-option strong, .source-option small { display: block; }
+.source-option strong { min-width: 0; overflow-wrap: anywhere; }
 .source-option input { flex: 0 0 auto; }
 </style>
