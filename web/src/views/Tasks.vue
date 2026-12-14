@@ -6,6 +6,7 @@ import { api, list, send } from '../api'
 import { usePagedList } from '../usePagedList'
 import { businessText, date, dateRange, modes, resultStates, runStates, scheduleText } from '../labels'
 import Drawer from '../components/Drawer.vue'
+import CaptureAddressCheck from '../components/CaptureAddressCheck.vue'
 import CaptureSourcePicker from '../components/CaptureSourcePicker.vue'
 import EmptyState from '../components/EmptyState.vue'
 import UploadOriginal from '../components/UploadOriginal.vue'
@@ -32,19 +33,16 @@ const selectedCandidates = ref([])
 const history = ref(null)
 const editing = ref(null)
 const taskSources = ref([])
-const recentFailures = ref([])
-const addressChecks = ref({})
-const checkingAddress = ref('')
+const addressCheck = ref(null)
 const editingSources = computed(() => [...new Map([...sources.value, ...taskSources.value].map(item => [item.id,item])).values()])
-const captureTargets = computed(() => {
+const selectedTargets = computed(() => {
   const form = editing.value
   if (form?.mode !== 'URL') return []
   const chosen = new Set(formSourceIds(form))
-  return [
-    ...editingSources.value.filter(source => chosen.has(source.id)).map(source => ({ sourceId: source.id, name: source.name, url: source.url })),
-    ...formUrls(form).map(url => ({ url })),
-  ]
+  return editingSources.value.filter(source => chosen.has(source.id))
+    .map(source => ({ sourceId: source.id, name: source.name, url: source.url }))
 })
+const enteredTargets = computed(() => editing.value?.mode === 'URL' ? formUrls(editing.value).map(url => ({ url })) : [])
 const sourceLabel = item => item.name + (item.archivedAt ? '（已归档）' : !item.enabled ? '（已停用）' : item.accessState === 'PENDING' ? '（待授权）' : '')
 const planner = ref(false)
 const instruction = ref('')
@@ -76,8 +74,6 @@ async function edit(task, quick = '') {
     loadSources()
     const detail = task ? await api('/tasks/' + task.id) : null
     taskSources.value = detail?.sources || []
-    recentFailures.value = (detail?.latestResults || []).filter(row => row.status === 'FAILED' || row.status === 'FILTERED')
-    addressChecks.value = {}
     const entry = detail?.task || taskInput(quick || 'URL')
     const urls = detail?.urls?.length ? detail.urls : entry.mode === 'URL' && entry.queryText ? [entry.queryText] : []
     const ids = detail?.sourceIds?.length ? detail.sourceIds : entry.sourceId ? [entry.sourceId] : []
@@ -102,27 +98,8 @@ function formUrls(form) {
 function formSourceIds(form) {
   return form.quick === 'URL' && form.targetMode === 'address' ? [] : form.sourceIds
 }
-function checkKey(target) {
-  return JSON.stringify([editing.value.captureMode, target.sourceId, target.url])
-}
-function addressCheck(target) {
-  return addressChecks.value[checkKey(target)]
-}
-function previousFailure(target) {
-  return recentFailures.value.find(row => row.url === target.url && (row.sourceId || '') === (target.sourceId || ''))
-}
-async function testAddress(target) {
-  const form = editing.value
-  const key = checkKey(target)
-  checkingAddress.value = key
-  delete addressChecks.value[key]
-  try {
-    const input = target.sourceId ? { sourceId: target.sourceId } : { url: target.url }
-    const result = await send('/tasks/check-target', { ...input, captureMode: form.captureMode })
-    if (editing.value === form) addressChecks.value[key] = { message: result.message }
-  } catch (e) {
-    if (editing.value === form) addressChecks.value[key] = { error: true, message: e.message }
-  } finally { checkingAddress.value = '' }
+function checkAddresses(targets) {
+  addressCheck.value = { targets, captureMode: editing.value.captureMode }
 }
 function openUpload(taskId = '', sourceUrl = '') {
   uploadTask.value = { taskId, sourceUrl }
@@ -295,6 +272,7 @@ watch(() => props.detail, async detail => {
   selectedRun.value = null
   history.value = null
   editing.value = null
+  addressCheck.value = null
   filters.value = initialFilters()
   if (!detail?.startsWith('source:')) searchTasks()
   await applyDetail(detail)
@@ -430,8 +408,18 @@ function resultText(r) {
         <label class="check"><input type="radio" value="source" v-model="editing.targetMode" />选择已配置来源</label>
       </div></fieldset>
       <CaptureSourcePicker v-if="(editing.mode === 'URL' && (editing.quick !== 'URL' || editing.targetMode === 'source')) || editing.mode === 'WEB'"
-        v-model="editing.sourceIds" :sources="editingSources" :disabled="busy" />
-      <label v-if="editing.mode === 'URL' && (editing.quick !== 'URL' || editing.targetMode === 'address')">资料地址（每行一个）<textarea v-model="editing.targetUrls" rows="3" :required="editing.quick === 'URL' || !editing.sourceIds.length" placeholder="https://…" /></label>
+        v-model="editing.sourceIds" :sources="editingSources" :disabled="busy">
+        <template v-if="selectedTargets.length" #selected-actions>
+          <button type="button" class="button secondary" @click="checkAddresses(selectedTargets)">检测所选地址</button>
+        </template>
+      </CaptureSourcePicker>
+      <div v-if="editing.mode === 'URL' && (editing.quick !== 'URL' || editing.targetMode === 'address')" class="task-address-field">
+        <div class="toolbar">
+          <label for="task-target-urls">资料地址（每行一个）</label>
+          <button v-if="enteredTargets.length" type="button" class="button secondary" :disabled="busy" @click="checkAddresses(enteredTargets)">检测输入地址</button>
+        </div>
+        <textarea id="task-target-urls" v-model="editing.targetUrls" rows="3" :required="editing.quick === 'URL' || !editing.sourceIds.length" placeholder="https://…" />
+      </div>
       <label v-if="editing.mode === 'EUROPE_PMC' || editing.mode === 'WEB'">检索关键词<input v-model.trim="editing.queryText" required maxlength="1000" placeholder="例如 hypertension guideline" /></label>
       <details v-if="['URL','WEB'].includes(editing.mode)" class="raw-text"><summary>资料类型 · {{ editing.materialTypeIds.length ? editing.materialTypeIds.map(id=>directory.find(n=>n.id===id)?.name).filter(Boolean).join('、') : '不限' }}</summary>
         <div class="choice-row"><label v-for="n in directory.filter(n=>n.groupCode==='MATERIAL' && n.enabled)" :key="n.id" class="check"><input v-model="editing.materialTypeIds" type="checkbox" :value="n.id"/>{{ n.name }}</label></div></details>
@@ -439,28 +427,6 @@ function resultText(r) {
         <label class="check"><input v-model="editing.captureMode" type="radio" value="SINGLE" /> 单一网页或文件</label>
         <label class="check"><input v-model="editing.captureMode" type="radio" value="LINKS" /> 栏目内链接</label>
       </div>
-      <details v-if="captureTargets.length" :open="captureTargets.length === 1" class="raw-text capture-checks">
-        <summary>采集地址检测<template v-if="captureTargets.length > 1"> · {{ captureTargets.length }} 个地址</template></summary>
-        <ul class="simple-list">
-          <li v-for="target in captureTargets" :key="checkKey(target)">
-            <div class="toolbar">
-              <strong>{{ target.name || (captureTargets.length === 1 ? '当前地址' : target.url) }}</strong>
-              <div class="actions">
-                <a v-if="/^https?:\/\/[^\s]+$/i.test(target.url)" :href="target.url" :title="target.url" target="_blank" rel="noopener noreferrer" class="link">打开网页 ↗</a>
-                <button type="button" class="button secondary" :disabled="busy || !!checkingAddress" @click="testAddress(target)">
-                  {{ checkingAddress === checkKey(target) ? '正在检测…' : '检测地址' }}
-                </button>
-              </div>
-            </div>
-            <p v-if="addressCheck(target)" class="message" :class="{ error: addressCheck(target).error }" role="status">{{ addressCheck(target).message }}</p>
-            <p v-else-if="previousFailure(target)" class="message error">
-              {{ previousFailure(target).status === 'FILTERED' ? '上次已过滤' : '上次采集失败' }} · {{ businessText(previousFailure(target).note) }}
-            </p>
-            <button v-if="addressCheck(target)?.error || (!addressCheck(target) && previousFailure(target)?.status === 'FAILED')" type="button" class="link"
-              :disabled="busy" @click="openUpload('', target.url)">手工上传原件</button>
-          </li>
-        </ul>
-      </details>
       <label v-if="editing.mode === 'WEB'" class="check"><input v-model="editing.selectResults" type="checkbox" /> 先搜索，再人工选择结果采集</label>
       <div v-if="editing.mode !== 'UPLOAD'" class="form-grid">
         <label>执行计划<select v-model="editing.scheduleMode">
@@ -482,6 +448,8 @@ function resultText(r) {
       <button class="button primary" form="task-form" :disabled="busy">{{ editing.quick && editing.scheduleMode === 'MANUAL' ? (editing.mode === 'WEB' ? '开始搜索' : '立即采集') : '保存任务' }}</button>
     </template>
   </Drawer>
+
+  <CaptureAddressCheck v-if="addressCheck" v-bind="addressCheck" @close="addressCheck = null" @upload="openUpload('', $event)" />
 
   <Drawer v-if="selectedRun" :title="selectedRun.task.name" subtitle="采集执行详情" wide @close="selectedRun = null">
     <dl class="metadata">
@@ -538,7 +506,5 @@ function resultText(r) {
 </template>
 
 <style scoped>
-.capture-checks li { display: grid; gap: 8px; }
-.capture-checks strong { min-width: 0; overflow-wrap: anywhere; }
-.capture-checks li > .link { justify-self: start; }
+.task-address-field { display: grid; gap: 6px; }
 </style>

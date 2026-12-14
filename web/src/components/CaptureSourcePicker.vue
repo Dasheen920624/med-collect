@@ -26,11 +26,14 @@ function remove(id) {
 <template>
   <fieldset class="form-choice source-picker" :disabled="disabled">
     <legend>资料来源（可多选）</legend>
-    <div v-if="selected.length" class="source-selections" aria-label="已选来源">
-      <button v-for="source in selected" :key="source.id" type="button" class="source-selection"
-        :aria-label="'移除 ' + source.name" :title="source.url" @click="remove(source.id)">
-        <span>{{ source.name }}<template v-if="status(source)"> · {{ status(source) }}</template></span><X :size="14" aria-hidden="true" />
-      </button>
+    <div v-if="selected.length" class="source-selection-tools">
+      <div class="source-selections" aria-label="已选来源">
+        <button v-for="source in selected" :key="source.id" type="button" class="source-selection"
+          :aria-label="'移除 ' + source.name" :title="source.url" @click="remove(source.id)">
+          <span>{{ source.name }}<template v-if="status(source)"> · {{ status(source) }}</template></span><X :size="14" aria-hidden="true" />
+        </button>
+      </div>
+      <slot name="selected-actions" />
     </div>
     <details open>
       <summary>选择资料来源 <span class="muted" aria-live="polite">已选 {{ selectedIds.length }} 项</span></summary>
@@ -50,7 +53,8 @@ function remove(id) {
 
 <style scoped>
 .source-picker { min-width: 0; }
-.source-selections { display: flex; flex-wrap: wrap; gap: 6px; margin: 2px 0 10px; }
+.source-selection-tools { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 8px; margin: 2px 0 10px; }
+.source-selections { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; gap: 6px; }
 .source-selection { display: inline-flex; max-width: 100%; align-items: center; gap: 6px; border: 1px solid var(--line);
   border-radius: 6px; padding: 4px 8px; background: #eef5ff; color: var(--ink); cursor: pointer; }
 .source-selection span { min-width: 0; overflow-wrap: anywhere; }
