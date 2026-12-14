@@ -102,6 +102,7 @@ class KnowledgeController {
         var original = store.material(knowledge.materialId());
         var result = new LinkedHashMap<String, Object>();
         result.put("knowledge", knowledge);
+        result.put("libraryMaterialId", original.libraryId());
         result.put("material", new MaterialList(original.id(), original.title(),
                         original.formatCode(), original.fileName(), original.sourceUrl(), original.sourceName(),
                         original.capturedAt(), original.status(), original.fetchedUrl(), KnowledgeText.citation(original),

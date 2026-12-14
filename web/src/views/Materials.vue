@@ -118,6 +118,7 @@ function addTemplate(useAi = true) {
   return true
 }
 const item = ref(null)
+const historicalOriginal = computed(() => !!(item.value?.material.archivedAt || item.value?.material.mergedIntoId))
 const moreMenu = ref(null), moreRow = ref(null), morePosition = ref({})
 const materialTool = ref(null)
 let toolRequest = 0
@@ -259,7 +260,7 @@ async function openMaterial(id, purpose = '') {
     notes.value = ''
     queue.value = []
     const action = parseAction(detail.parseState, detail.knowledge.total, detail.material.status)
-    if (detail.material.archivedAt) detailMode.value = 'original'
+    if (detail.material.archivedAt || detail.material.mergedIntoId) detailMode.value = 'original'
     else if (purpose === 'results' && detail.knowledge.total) detailMode.value = 'results'
     else if (purpose === 'history') detailMode.value = 'progress'
     else if (['append','reparse'].includes(purpose) && detail.material.status === 'APPROVED' && action !== 'progress') detailMode.value = 'parse'
@@ -535,13 +536,14 @@ watch(() => props.subjectId, () => {
 
   <Knowledge v-if="item && detailMode==='results' && resultId" :session="session" :detail="resultId" :material-data="item"
     :initial-flow="flow" :start-review="startReview" :back-label="parseOnly?'返回解析列表':'返回原文列表'" :directory="directory"
-    @flow="flow=$event" @reparse="openMaterial(item.material.id,'reparse')" @parse-history="openMaterial(item.material.id,'history')" @close="closeMaterial"
+    @flow="flow=$event" @reparse="openMaterial(item.material.mergedIntoId || item.material.id,'reparse')" @parse-history="openMaterial(item.material.id,'history')" @close="closeMaterial"
     @changed="load(table.page)" @notice="emit('notice',$event)" @navigate="(view,id)=>emit('navigate',view,id)" />
   <Drawer v-else-if="item" :title="item.material.title" :subtitle="({parse:'AI解析 · 选择知识模板',results:'解析结果',progress:'解析进度'})[detailMode] || '原文详情'" wide :busy="busy" @close="closeMaterial">
-    <ProcessingMode v-if="!item.material.archivedAt" v-model="flow" :stage="parseFocus?'results':'original'" :busy="busy"
+    <ProcessingMode v-if="!historicalOriginal" v-model="flow" :stage="parseFocus?'results':'original'" :busy="busy"
       :approved="item.material.status==='APPROVED'" :has-results="!!item.knowledge.total" :results="item.knowledge.total" @step="chooseStep" />
     <div class="toolbar">
-      <StateBadge :state="item.material.archivedAt ? 'ARCHIVED' : item.material.status" :labels="{...materialStates,ARCHIVED:'已移除'}" />
+      <StateBadge :state="item.material.archivedAt ? 'ARCHIVED' : item.material.mergedIntoId ? 'MERGED' : item.material.status"
+        :labels="{...materialStates,ARCHIVED:'已移除',MERGED:'已并入'}" />
       <div class="actions">
         <a v-if="item.material.sourceUrl" class="button secondary" :href="item.material.sourceUrl" target="_blank" rel="noopener noreferrer"><ExternalLink :size="16" /> 原始来源</a>
         <button v-if="item.material.formatCode === 'PDF'" class="button secondary" @click="preview = !preview"><FileText :size="16" /> {{ preview ? '收起 PDF' : '预览 PDF' }}</button>
@@ -552,6 +554,7 @@ watch(() => props.subjectId, () => {
       </div>
     </div>
     <p v-if="item.material.archivedAt" class="message">移除时间 {{ date(item.material.archivedAt,true) }} · {{ item.material.archivedBy }}<br>{{ item.material.archiveReason }}</p>
+    <p v-if="item.material.mergedIntoId" class="message">此记录保留为历史来源。<button class="link" @click="openMaterial(item.material.mergedIntoId,'preview')">查看合并后的原文</button></p>
     <RelatedOriginals :rows="item.relatedOriginals" :disabled="busy" @open="openMaterial($event,'preview')" />
     <div class="original-file-line">
       <OriginalLink :material="item.material" />
@@ -568,11 +571,11 @@ watch(() => props.subjectId, () => {
         <dt>获取来源</dt><dd><a :href="item.material.fetchedUrl" :title="item.material.fetchedUrl" target="_blank" rel="noopener noreferrer">查看实际获取页面</a></dd></div>
       <div><dt>SHA-256</dt><dd class="hash">{{ item.material.sha256 }}</dd></div>
       <div><dt>资料分类</dt><dd>{{ classifications.filter(node => item.classificationIds.includes(node.id)).map(classPath).join('、') || '未分类' }}
-        <button v-if="!item.material.archivedAt" class="link" @click="editClassifications([item.material.id], item.classificationIds)">修改分类</button></dd></div>
+        <button v-if="!historicalOriginal" class="link" @click="editClassifications([item.material.id], item.classificationIds)">修改分类</button></dd></div>
     </dl>
     <section v-if="!parseFocus" class="form-section">
       <h3>原文摘要</h3>
-      <p v-if="item.material.status === 'APPROVED' || item.material.archivedAt" class="reading-text">{{ item.material.sourceAbstract || '暂无原文摘要' }}</p>
+      <p v-if="item.material.status === 'APPROVED' || historicalOriginal" class="reading-text">{{ item.material.sourceAbstract || '暂无原文摘要' }}</p>
       <textarea v-else v-model="summary" aria-label="原文摘要" rows="5" maxlength="12000" placeholder="可根据已核验的原件补充摘要"></textarea>
       <details v-if="item.material.rawText" class="raw-text" :open="showExtract"><summary>提取文本</summary><pre>{{ item.material.rawText }}</pre></details>
     </section>
@@ -587,21 +590,21 @@ watch(() => props.subjectId, () => {
           <div class="actions">
             <StateBadge :state="job.state" :labels="jobStates" />
             <button v-if="job.resultId" class="link" :disabled="busy" @click="showResult(job.resultId)">查看知识</button>
-            <button v-else-if="job.state === 'FAILED' && !item.material.archivedAt" class="link" :disabled="busy"
+            <button v-else-if="job.state === 'FAILED' && !historicalOriginal" class="link" :disabled="busy"
               @click="retryJob(job)">重试此项</button>
             <span v-else-if="job.state === 'COMPLETED'" class="muted">稿件已移除</span>
           </div>
         </li>
       </ul>
       <p v-else-if="item.parseState === 'RUNNING'" class="muted">正在处理本次解析请求。</p>
-      <button v-if="!item.material.archivedAt && item.parseState !== 'RUNNING' && !item.knowledge.total"
+      <button v-if="!historicalOriginal && item.parseState !== 'RUNNING' && !item.knowledge.total"
         class="button secondary" @click="openMaterial(item.material.id,'append')">选择解析模板</button>
     </section>
     <section v-if="item.knowledge.total && detailMode !== 'parse'" class="form-section" aria-label="已生成的知识">
       <div class="toolbar"><h3>已生成的知识 · {{ item.knowledge.total }} 条</h3>
         <div class="actions">
           <button v-if="item.parseJobs.length && detailMode !== 'progress'" class="link" @click="detailMode='progress'">解析记录</button>
-          <button v-if="!item.material.archivedAt && item.material.status === 'APPROVED' && item.parseState !== 'RUNNING'"
+          <button v-if="!historicalOriginal && item.material.status === 'APPROVED' && item.parseState !== 'RUNNING'"
             class="link" @click="openMaterial(item.material.id,'append')">追加解析模板</button>
         </div></div>
       <ul class="simple-list"><li v-for="entry in item.knowledge.rows" :key="entry.id">
@@ -611,7 +614,7 @@ watch(() => props.subjectId, () => {
       </li></ul>
       <button v-if="item.knowledge.total > item.knowledge.rows.length" class="link" @click="emit('navigate','knowledge','material:' + item.material.id)">查看全部 {{ item.knowledge.total }} 条</button>
     </section>
-    <section v-if="!item.material.archivedAt && item.material.status !== 'APPROVED'" class="form-section form-grid">
+    <section v-if="!historicalOriginal && item.material.status !== 'APPROVED'" class="form-section form-grid">
       <h3>原文审核</h3>
       <label>原件显示名称<input v-model.trim="reviewedTitle" maxlength="400" :disabled="busy" /></label>
       <label>审核意见<textarea v-model.trim="notes" rows="3" maxlength="1000" placeholder="退回时需填写原因"></textarea></label>
@@ -672,11 +675,11 @@ watch(() => props.subjectId, () => {
       </li></ul>
     </section>
     <Events v-if="!parseFocus" :events="item.events" />
-    <template v-if="!item.material.archivedAt && item.material.status !== 'APPROVED'" #footer>
+    <template v-if="!historicalOriginal && item.material.status !== 'APPROVED'" #footer>
       <button v-if="item.material.status === 'PENDING'" class="button secondary" :disabled="busy" @click="review(false)">退回原文</button>
       <button class="button primary" :disabled="busy" @click="review(true)">原文审核通过</button>
     </template>
-    <template v-else-if="!item.material.archivedAt && !parseFocus && !item.knowledge.total" #footer>
+    <template v-else-if="!historicalOriginal && !parseFocus && !item.knowledge.total" #footer>
       <button class="button primary" @click="openMaterial(item.material.id,'parse')">{{ item.parseState === 'RUNNING' ? '查看进度' : item.parseState === 'FAILED' ? '重试解析' : 'AI解析' }}</button>
     </template>
   </Drawer>

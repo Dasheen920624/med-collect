@@ -19,4 +19,5 @@
   <include file="015-review-lists.sql" relativeToChangelogFile="true"/>
   <include file="016-source-archive.sql" relativeToChangelogFile="true"/>
   <include file="017-collection-identity.xml" relativeToChangelogFile="true"/>
+  <include file="018-original-merge.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

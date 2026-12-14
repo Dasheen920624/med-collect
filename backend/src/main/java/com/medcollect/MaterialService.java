@@ -133,6 +133,7 @@ class MaterialService {
                     SELECT m.id, CASE WHEN m.sha256=:sha THEN 'FILE' ELSE 'BODY' END match_kind, m.archived_at
                     FROM mc_material m WHERE m.format_code=:format AND (m.sha256=:sha OR m.body_sha256=:body) AND %s
                     ORDER BY CASE WHEN m.archived_at IS NULL THEN 0 ELSE 1 END,
+                      CASE WHEN m.merged_into_id IS NULL THEN 0 ELSE 1 END,
                       CASE WHEN EXISTS (SELECT 1 FROM mc_knowledge k WHERE k.material_id=m.id
                         AND k.status IN ('APPROVED','SYNCING','SYNC_FAILED','SYNCED')) THEN 0
                         WHEN EXISTS (SELECT 1 FROM mc_knowledge k WHERE k.material_id=m.id) THEN 1
@@ -142,7 +143,8 @@ class MaterialService {
                     .param("body", bodyHash, Types.VARCHAR).query(ExistingOriginal.class).optional();
             if (match.isPresent()) return match.get();
         }
-        return store.existingMaterial(fingerprint).map(id -> new ExistingOriginal(id, "RECORD", store.material(id).archivedAt())).orElse(null);
+        return store.existingMaterial(fingerprint).map(store::material)
+                .map(m -> new ExistingOriginal(m.libraryId(), "RECORD", m.archivedAt())).orElse(null);
     }
 
     private Registration reuse(Acquired input, String actor, String runId, String sourceId, String observation, ExistingOriginal match) {
@@ -161,12 +163,15 @@ class MaterialService {
     List<RelatedOriginal> relatedOriginals(String id) {
         return store.db().sql("""
                 SELECT m.id, m.title, m.format_code, m.status, m.captured_at, m.archived_at,
-                    CASE WHEN %s THEN 'SAME_CONTENT'
+                    CASE WHEN m.merged_into_id=original.id THEN 'MERGED_SOURCE'
+                         WHEN original.merged_into_id=m.id THEN 'MERGED_TARGET'
+                         WHEN %s THEN 'SAME_CONTENT'
                          WHEN %s THEN 'SAME_ORIGIN' ELSE 'SAME_DOI' END match_kind
                 FROM mc_material original JOIN mc_material m ON m.id <> original.id
                   AND (%s OR %s OR m.doi_key=original.doi_key)
                 WHERE original.id=:id AND %s AND %s
-                ORDER BY CASE WHEN m.archived_at IS NULL THEN 0 ELSE 1 END,
+                ORDER BY CASE WHEN m.merged_into_id=original.id OR original.merged_into_id=m.id THEN 0 ELSE 1 END,
+                    CASE WHEN m.archived_at IS NULL THEN 0 ELSE 1 END,
                     CASE WHEN (%s) THEN 0 ELSE 1 END, m.captured_at DESC, m.id FETCH FIRST 15 ROWS ONLY
                 """.formatted(SAME_ORIGINAL_CONTENT, SAME_ORIGIN, SAME_ORIGINAL_CONTENT, SAME_ORIGIN, ORDINARY_MATERIAL,
                 ORDINARY_MATERIAL.replace("m.", "original."), SAME_ORIGINAL_CONTENT))
@@ -241,7 +246,7 @@ class MaterialService {
 
     @Transactional
     MaterialDetail verifyProvenance(String id, Provenance input, String actor) {
-        Material original = store.lockActiveMaterial(id);
+        Material original = store.lockUnmergedMaterial(id);
         String url = requireText(input.sourceUrl(),"请填写发布方原件网址");
         var address = httpUri(url);
         String publisher = requireText(input.publisher(),"请填写发布机构");
@@ -262,7 +267,11 @@ class MaterialService {
 
     Page<Choice> choices(String query, String subjectId, int page, int size) {
         var params = new HashMap<String,Object>();
-        String from = "FROM mc_material m WHERE m.archived_at IS NULL AND EXISTS (SELECT 1 FROM mc_knowledge k WHERE k.material_id=m.id)";
+        String from = """
+                FROM mc_material m WHERE m.archived_at IS NULL AND m.merged_into_id IS NULL
+                  AND EXISTS (SELECT 1 FROM mc_knowledge k JOIN mc_material o ON o.id=k.material_id
+                    WHERE k.material_id=m.id OR o.merged_into_id=m.id)
+                """;
         if (!trim(query).isBlank()) {
             from += " AND INSTR(LOWER(m.title),:q)>0";
             params.put("q",query.strip().toLowerCase(Locale.ROOT));
@@ -279,13 +288,15 @@ class MaterialService {
                       WHEN status='RETURNED' THEN 'CHECK' WHEN knowledge_count>0 THEN 'COMPLETED' ELSE 'UNPARSED' END parse_state,
                     CASE WHEN last_attempt_at IS NULL OR last_attempt_at < generated_at THEN generated_at ELSE last_attempt_at END last_parsed_at
                   FROM (SELECT m.id, m.title, m.format_code, m.file_name, m.source_url, m.source_name, m.captured_at,
-                    m.status, m.authors, m.publisher, m.external_ref, m.archived_at, m.revision,
+                    m.status, m.authors, m.publisher, m.external_ref, m.archived_at, m.revision, m.merged_into_id,
                     COALESCE((SELECT t.collection_mode FROM mc_run_result p JOIN mc_run r ON r.id = p.run_id
                       JOIN mc_task t ON t.id = r.task_id WHERE p.material_id = m.id AND p.status IN ('CAPTURED','METADATA')
                       ORDER BY r.started_at, r.id FETCH FIRST 1 ROW ONLY),
                       CASE WHEN m.source_name = '手工上传' THEN 'UPLOAD' END) acquire_mode,
-                    (SELECT COUNT(*) FROM mc_knowledge k WHERE k.material_id = m.id) knowledge_count,
-                    (SELECT MAX(k.created_at) FROM mc_knowledge k WHERE k.material_id = m.id) generated_at,
+                    (SELECT COUNT(*) FROM mc_knowledge k JOIN mc_material o ON o.id=k.material_id
+                      WHERE k.material_id=m.id OR o.merged_into_id=m.id) knowledge_count,
+                    (SELECT MAX(k.created_at) FROM mc_knowledge k JOIN mc_material o ON o.id=k.material_id
+                      WHERE k.material_id=m.id OR o.merged_into_id=m.id) generated_at,
                     (SELECT COUNT(*) FROM mc_parse_attempt WHERE material_id=m.id AND %s) active_count,
                     (SELECT COUNT(*) FROM mc_parse_attempt p WHERE p.material_id=m.id AND p.queued_at IS NOT NULL
                       AND (p.state='FAILED' OR (p.state='RUNNING' AND p.started_at<=:activeSince))
@@ -307,9 +318,10 @@ class MaterialService {
                           Long fromTime, Long untilTime, String runId, int page, int size) {
         var filters = new HashMap<String, Object>();
         filters.put("activeSince", store.now() - PARSE_TIMEOUT);
-        String from = LIBRARY_FROM + " AND m.archived_at IS NULL";
+        String from = LIBRARY_FROM + " AND m.archived_at IS NULL AND m.merged_into_id IS NULL";
         if (!trim(runId).isBlank()) {
-            from += " AND EXISTS (SELECT 1 FROM mc_run_result r WHERE r.run_id=:runId AND r.material_id=m.id"
+            from += " AND EXISTS (SELECT 1 FROM mc_run_result r JOIN mc_material o ON o.id=r.material_id"
+                    + " WHERE r.run_id=:runId AND (o.id=m.id OR o.merged_into_id=m.id)"
                     + " AND r.status IN ('CAPTURED','METADATA'))";
             filters.put("runId", runId);
         }
@@ -346,7 +358,9 @@ class MaterialService {
         var assignments = store.db().sql("""
                 SELECT material_id, class_id, 'CLASS' kind FROM mc_material_class WHERE material_id IN (:ids)
                 UNION ALL
-                SELECT DISTINCT material_id, type_code class_id, 'TYPE' kind FROM mc_knowledge WHERE material_id IN (:ids)
+                SELECT DISTINCT COALESCE(o.merged_into_id,o.id) material_id, k.type_code class_id, 'TYPE' kind
+                FROM mc_knowledge k JOIN mc_material o ON o.id=k.material_id
+                WHERE o.id IN (:ids) OR o.merged_into_id IN (:ids)
                 ORDER BY class_id
                 """).param("ids",ids).query(Assignment.class).list();
         for (var relation : assignments) {
@@ -385,7 +399,7 @@ class MaterialService {
     @Transactional
     MaterialDetail edit(String id, Edit input, String actor) {
         if (!input.classifications().isEmpty()) classifications.lock();
-        Material current = store.lockActiveMaterial(id);
+        Material current = store.lockUnmergedMaterial(id);
         String title = requireText(input.title(), "请填写原件名称");
         changed(store.db().sql("""
                 UPDATE mc_material SET title = :title, authors = :authors, publisher = :publisher, published = :published,
@@ -402,7 +416,7 @@ class MaterialService {
 
     @Transactional
     MaterialDetail decide(String id, MaterialDecision decision, String actor) {
-        Material material = store.lockActiveMaterial(id);
+        Material material = store.lockUnmergedMaterial(id);
         if (material.status() == MaterialStatus.APPROVED) throw conflict("这份原文已审核通过");
         String note = decision.approved() ? trim(decision.note()) : requireText(decision.note(), "退回时请填写原因");
         MaterialStatus status = decision.approved() ? MaterialStatus.APPROVED : MaterialStatus.RETURNED;
@@ -422,7 +436,8 @@ class MaterialService {
     List<Run> runs(String materialId) {
         return store.db().sql("""
                 SELECT r.* FROM mc_run r WHERE EXISTS (
-                  SELECT 1 FROM mc_run_result p WHERE p.run_id = r.id AND p.material_id = :id
+                  SELECT 1 FROM mc_run_result p JOIN mc_material o ON o.id=p.material_id
+                  WHERE p.run_id = r.id AND (o.id=:id OR o.merged_into_id=:id)
                 ) ORDER BY r.started_at DESC FETCH FIRST 100 ROWS ONLY
                 """).param("id", materialId).query(Run.class).list();
     }

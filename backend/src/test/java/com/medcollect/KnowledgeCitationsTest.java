@@ -9,7 +9,7 @@ import org.junit.jupiter.api.Test;
 class KnowledgeCitationsTest {
     private final Records.Material material = new Records.Material("fixture", "fixture", "fixture", "示例专题共识（修订版）",
             "PDF", "fixture.pdf", "application/pdf", 200, null, null, "手工上传", null, null, null, null,
-            null, Records.MaterialStatus.APPROVED, 1, 1, null, null, null);
+            null, Records.MaterialStatus.APPROVED, 1, 1, null, null, null, null);
 
     @Test
     void readsLabeledDoiAndAuthorityFromTheMatchedOriginalPage() {

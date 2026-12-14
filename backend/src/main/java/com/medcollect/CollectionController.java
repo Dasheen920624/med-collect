@@ -28,6 +28,7 @@ class CollectionController {
     private final Store store;
     private final CollectionService collection;
     private final MaterialService materials;
+    private final MaterialMerge merges;
     private final ModelService model;
     private final CdssClient cdss;
     private final AppSettings settings;
@@ -36,12 +37,13 @@ class CollectionController {
     private final MaterialRemoval removal;
     private final ParseJobs parses;
 
-    CollectionController(Store store, CollectionService collection, MaterialService materials,
+    CollectionController(Store store, CollectionService collection, MaterialService materials, MaterialMerge merges,
                          ModelService model, CdssClient cdss, AppSettings settings,
                          Classifications classifications, KnowledgeWorkflow knowledge, MaterialRemoval removal, ParseJobs parses) {
         this.store = store;
         this.collection = collection;
         this.materials = materials;
+        this.merges = merges;
         this.model = model;
         this.cdss = cdss;
         this.settings = settings;
@@ -263,6 +265,12 @@ class CollectionController {
     @PostMapping("/materials/batch-archive")
     List<MaterialRemoval.ArchiveOutcome> archiveBatch(@Valid @RequestBody MaterialRemoval.ArchiveBatch input, Principal actor) {
         return removal.archiveBatch(input, actor.getName());
+    }
+
+    @PostMapping("/materials/{id}/merge")
+    @ResponseStatus(org.springframework.http.HttpStatus.NO_CONTENT)
+    void merge(@PathVariable String id, @Valid @RequestBody MaterialMerge.Request input, Principal actor) {
+        merges.merge(id,input,actor.getName());
     }
 
     private MaterialDetail detail(Material material) { return new MaterialDetail(material, store.extractedText(material), store.displayFileName(material)); }

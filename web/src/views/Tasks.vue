@@ -159,8 +159,8 @@ function taskActions(task, latest = task.latestRun) {
   return { edit, label: task.enabled ? label : '', inList: task.enabled && !completed }
 }
 const detailActions = computed(() => selectedTask.value ? taskActions(selectedTask.value.task, selectedTask.value.runs[0]) : {})
-const resultLabel = entry => entry.archivedAt ? 'ARCHIVED' : entry.status
-const detailResultStates = { ...resultStates, ARCHIVED: '原文已移除' }
+const resultLabel = entry => entry.archivedAt ? 'ARCHIVED' : entry.mergedIntoId ? 'MERGED' : entry.status
+const detailResultStates = { ...resultStates, ARCHIVED: '原文已移除', MERGED: '原文已合并' }
 function taskName(id) { return table.value.rows.find(task => task.id === id)?.name || '查看执行详情' }
 
 async function run(task) {

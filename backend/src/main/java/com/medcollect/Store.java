@@ -68,6 +68,27 @@ class Store {
         return material;
     }
 
+    Material lockUnmergedMaterial(String id) { return requireUnmerged(lockActiveMaterial(id)); }
+
+    Material lockApprovalMaterial(String id) {
+        var observed = material(id);
+        if (observed.mergedIntoId() == null) {
+            var locked = lockActiveMaterial(id);
+            if (locked.mergedIntoId() != null) throw conflict("原文刚完成合并，请刷新后继续办理");
+            return locked;
+        }
+        var locked = db.sql("SELECT * FROM mc_material WHERE id IN (:ids) ORDER BY id FOR UPDATE")
+                .param("ids",List.of(id,observed.mergedIntoId())).query(Material.class).list();
+        return requireActive(locked.stream().filter(row -> row.id().equals(id)).findFirst()
+                .orElseThrow(() -> missing("原文资料不存在")));
+    }
+
+    Material requireUnmerged(Material material) {
+        requireActive(material);
+        if (material.mergedIntoId() != null) throw conflict("这份原文已并入其他原文，请在合并后的原文办理");
+        return material;
+    }
+
     boolean parseInProgress(String materialId) {
         return db.sql("SELECT COUNT(*) FROM mc_parse_attempt WHERE material_id=:material AND " + MaterialService.ACTIVE_PARSE)
                 .param("material",materialId).param("activeSince",now() - MaterialService.PARSE_TIMEOUT)
@@ -201,9 +222,11 @@ class Store {
 
     Dashboard dashboard(String subjectId) {
         var params = new java.util.HashMap<String, Object>();
-        String materials = "mc_material m WHERE m.archived_at IS NULL" + Classifications.subjectScope("m.id", subjectId, params);
-        String knowledge = "mc_knowledge k JOIN mc_material m ON m.id = k.material_id WHERE m.archived_at IS NULL"
-                + Classifications.subjectScope("k.material_id", subjectId, params);
+        String materials = "mc_material m WHERE m.archived_at IS NULL AND m.merged_into_id IS NULL" + Classifications.subjectScope("m.id", subjectId, params);
+        String knowledge = """
+                mc_knowledge k JOIN mc_material o ON o.id = k.material_id
+                JOIN mc_material m ON m.id=COALESCE(o.merged_into_id,o.id) WHERE m.archived_at IS NULL
+                """ + Classifications.subjectScope("m.id", subjectId, params);
         String tasks = "mc_task t WHERE 1=1" + Classifications.taskScope(subjectId, params);
         return db.sql("""
                 SELECT task_counts.tasks, material_counts.materials, material_counts.pending_materials,
@@ -215,7 +238,8 @@ class Store {
                        COUNT(CASE WHEN m.status = 'PENDING' THEN 1 END) pending_materials,
                        COUNT(CASE WHEN m.format_code = 'METADATA' THEN 1 END) metadata,
                        COUNT(CASE WHEN m.format_code <> 'METADATA' AND NOT EXISTS
-                           (SELECT 1 FROM mc_knowledge draft WHERE draft.material_id = m.id) THEN 1 END) unparsed
+                           (SELECT 1 FROM mc_knowledge draft JOIN mc_material o ON o.id=draft.material_id
+                             WHERE o.id=m.id OR o.merged_into_id=m.id) THEN 1 END) unparsed
                     FROM %s) material_counts
                 CROSS JOIN (SELECT COUNT(CASE WHEN k.status = 'PENDING' THEN 1 END) pending_knowledge,
                        COUNT(CASE WHEN k.status = 'SYNCED' THEN 1 END) synced,

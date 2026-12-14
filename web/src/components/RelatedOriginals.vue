@@ -4,6 +4,8 @@ import { date, materialStates } from '../labels'
 defineProps({ rows: Array, disabled: Boolean })
 const emit = defineEmits(['open'])
 const reasons = {
+  MERGED_SOURCE: '已并入的历史来源',
+  MERGED_TARGET: '合并后保留的原文',
   SAME_CONTENT: '内容相同',
   SAME_ORIGIN: '同一来源地址 · 核对变化',
   SAME_DOI: '同 DOI · 核对版本',

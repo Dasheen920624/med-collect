@@ -356,7 +356,7 @@ class CollectionService {
     List<RunResult> results(String runId) {
         store.run(runId);
         return store.db().sql("""
-                SELECT r.*, m.archived_at FROM mc_run_result r LEFT JOIN mc_material m ON m.id=r.material_id
+                SELECT r.*, m.archived_at, m.merged_into_id FROM mc_run_result r LEFT JOIN mc_material m ON m.id=r.material_id
                 WHERE r.run_id=:id ORDER BY r.title, r.id
                 """)
                 .param("id", runId).query(RunResult.class).list();

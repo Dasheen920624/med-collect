@@ -32,9 +32,10 @@ class Classifications {
     private static final String NODE_QUERY = """
             SELECT c.*,
                 (SELECT COUNT(DISTINCT a.material_id) FROM mc_material_class a JOIN mc_classification sub ON sub.id = a.class_id
-                  JOIN mc_material m ON m.id = a.material_id WHERE m.archived_at IS NULL AND (sub.id = c.id OR sub.parent_id = c.id)) material_count,
-                (SELECT COUNT(DISTINCT k.id) FROM mc_knowledge k JOIN mc_material_class a ON a.material_id = k.material_id
-                  JOIN mc_material m ON m.id = k.material_id
+                  JOIN mc_material m ON m.id = a.material_id WHERE m.archived_at IS NULL AND m.merged_into_id IS NULL
+                    AND (sub.id = c.id OR sub.parent_id = c.id)) material_count,
+                (SELECT COUNT(DISTINCT k.id) FROM mc_knowledge k JOIN mc_material m ON m.id = k.material_id
+                  JOIN mc_material_class a ON a.material_id = COALESCE(m.merged_into_id,m.id)
                   JOIN mc_classification sub ON sub.id = a.class_id
                   WHERE m.archived_at IS NULL AND (sub.id = c.id OR sub.parent_id = c.id)) knowledge_count
             FROM mc_classification c
@@ -47,11 +48,11 @@ class Classifications {
         return store.db().sql("""
                 WITH active_assignments AS (
                     SELECT a.material_id, a.class_id, c.parent_id FROM mc_material_class a
-                    JOIN mc_material m ON m.id = a.material_id AND m.archived_at IS NULL
+                    JOIN mc_material m ON m.id = a.material_id AND m.archived_at IS NULL AND m.merged_into_id IS NULL
                     JOIN mc_classification c ON c.id = a.class_id
                     UNION ALL
                     SELECT m.id, 'material-other', NULL FROM mc_material m
-                    WHERE m.archived_at IS NULL AND NOT EXISTS (
+                    WHERE m.archived_at IS NULL AND m.merged_into_id IS NULL AND NOT EXISTS (
                         SELECT 1 FROM mc_material_class a JOIN mc_classification c ON c.id = a.class_id
                         WHERE a.material_id = m.id AND c.group_code = 'MATERIAL')
                 ), effective_assignments AS (
@@ -62,7 +63,8 @@ class Classifications {
                     SELECT class_id, COUNT(*) material_count FROM effective_assignments GROUP BY class_id
                 ), knowledge_counts AS (
                     SELECT a.class_id, COUNT(*) knowledge_count FROM effective_assignments a
-                    JOIN mc_knowledge k ON k.material_id = a.material_id GROUP BY a.class_id
+                    JOIN mc_material o ON o.id=a.material_id OR o.merged_into_id=a.material_id
+                    JOIN mc_knowledge k ON k.material_id=o.id GROUP BY a.class_id
                 )
                 SELECT c.*, COALESCE(m.material_count, 0) material_count, COALESCE(k.knowledge_count, 0) knowledge_count
                 FROM mc_classification c LEFT JOIN material_counts m ON m.class_id = c.id
@@ -179,7 +181,7 @@ class Classifications {
         }
         if (input.groupCode() == Group.MATERIAL && choices.size() > 1) throw bad("每份原文只能选择一种资料类型");
         for (String materialId : new LinkedHashSet<>(input.materialIds())) {
-            store.lockActiveMaterial(materialId);
+            store.lockUnmergedMaterial(materialId);
             store.db().sql("""
                     DELETE FROM mc_material_class WHERE material_id = :id AND class_id IN
                       (SELECT id FROM mc_classification WHERE group_code = :group)

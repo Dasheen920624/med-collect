@@ -83,7 +83,7 @@ class ParseJobs {
             return workflow.prepareParse(material, input.draft());
         }).toList();
         transactions.executeWithoutResult(tx -> {
-            store.lockActiveMaterial(materialId);
+            store.lockUnmergedMaterial(materialId);
             for (int i = 0; i < plans.size(); i++) queue(plans.get(i), batch.entries().get(i).label(), actor);
         });
         dispatch();
@@ -121,7 +121,7 @@ class ParseJobs {
         if (original == null || !materialId.equals(original.materialId())) throw missing("解析任务不存在");
         var plan = workflow.prepareParse(store.material(materialId), entry(original.requestJson()).draft());
         transactions.executeWithoutResult(tx -> {
-            store.lockActiveMaterial(materialId);
+            store.lockUnmergedMaterial(materialId);
             if (workflow.activeParse(plan) != null) throw conflict("该解析对象已有任务在处理");
             int changed = store.db().sql("""
                     UPDATE mc_parse_attempt SET state='QUEUED', queued_at=:now, started_at=:now, finished_at=NULL,

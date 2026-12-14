@@ -101,7 +101,7 @@ class WorkflowIntegrationTest {
         assertThat(KnowledgeText.businessCitation(adicon, authorityCitation)).isEqualTo("中华医学会《示例检验共识》");
         var published = new Records.Material("official-source", "fingerprint", "sha256", "输血相容性检测标准", "PDF", "standard.pdf",
                 "application/pdf", 1, "https://www.nhc.gov.cn/standard.pdf", "https://www.nhc.gov.cn/standard.pdf",
-                "www.nhc.gov.cn", null, null, null, null, null, Records.MaterialStatus.APPROVED, 0, 1, null, null, null);
+                "www.nhc.gov.cn", null, null, null, null, null, Records.MaterialStatus.APPROVED, 0, 1, null, null, null, null);
         assertThat(KnowledgeText.businessSource(published, "")).isEqualTo("国家卫生健康委员会");
         assertThat(KnowledgeText.businessCitation(published, "")).contains("国家卫生健康委员会", "输血相容性检测标准").doesNotContain("nhc.gov.cn");
         assertThat(KnowledgeText.authority("国家超声医学质量控制中心等")).isTrue();
@@ -145,7 +145,7 @@ class WorkflowIntegrationTest {
     void omitsGenericIndexerLabelFromPdfCitation() {
         var material = new Records.Material("source-test", "fingerprint", "sha256", "示例指南", "PDF", "示例指南.pdf",
                 "application/pdf", 1, "https://example.org/source", null, "中华医学会核医学分会", "CNKI",
-                null, null, null, null, Records.MaterialStatus.APPROVED, 0, 1, null, null, null);
+                null, null, null, null, Records.MaterialStatus.APPROVED, 0, 1, null, null, null, null);
 
         assertThat(KnowledgeText.citation(material)).isEqualTo("《示例指南》 · 中华医学会核医学分会");
         String citation = KnowledgeText.contentCitation(material,
@@ -162,7 +162,7 @@ class WorkflowIntegrationTest {
         var material = new Records.Material("source-test", "fingerprint", "sha256", "示例指南", "PDF", "示例指南.pdf",
                 "application/pdf", 1, "https://example.org/source", null, "示例学会", "contact@hospital.example.org.cn",
                 "示例学会", null, "DOI 10.3760/cma.j.cn311282-20221023-00589", null,
-                Records.MaterialStatus.APPROVED, 0, 1, null, null, null);
+                Records.MaterialStatus.APPROVED, 0, 1, null, null, null, null);
 
         assertThat(KnowledgeText.contentCitation(material, "示例学会《示例指南》，附表1，PDF第3页"))
                 .isEqualTo("《示例指南》 · 示例学会 · DOI 10.3760/cma.j.cn311282-20221023-00589 · 附表1，PDF第3页");
@@ -398,7 +398,7 @@ class WorkflowIntegrationTest {
     private Records.Material materialWithSource(String sourceName) {
         return new Records.Material("source-test", "fingerprint", "sha256", "检验项目", "HTML", "项目.html",
                 "text/html", 1, "https://example.org/source", null, sourceName, null, null, null, null, null,
-                Records.MaterialStatus.APPROVED, 0, 1, null, null, null);
+                Records.MaterialStatus.APPROVED, 0, 1, null, null, null, null);
     }
 
     @Autowired MockMvc mvc;
@@ -1666,6 +1666,74 @@ class WorkflowIntegrationTest {
                 .with(user("reviewer").roles("REVIEWER")).with(csrf())));
         assertThat(getBody(path).path("duplicateDraft").isNull()).isTrue();
         assertThat(postBody(path+"/submit",Map.of("revision",updated.path("revision").asInt())).path("status").asText()).isEqualTo("PENDING");
+    }
+
+    @Test
+    void mergesIdenticalPdfSourcesAndRetainsTheirIndividualAuditHistories() throws Exception {
+        String name = "相同 PDF 合并验收指南";
+        String main = uploadGuideFile(name, "Duplicate source merge test", "用于核对合并中保留审核与同步记录。");
+        String source = Support.id();
+        var bytes = Files.readAllBytes(storedPath(main));
+        String stored = new OriginalFiles(originals.toString()).write(source,"PDF",bytes,null);
+        // Simulate a copy collected before cross-source fingerprint deduplication.
+        store.db().sql("""
+                INSERT INTO mc_material (id,fingerprint,sha256,title,format_code,file_name,mime_type,size_bytes,
+                    source_url,source_name,source_abstract,status,captured_at,revision)
+                SELECT :source,:fingerprint,sha256,title,format_code,file_name,mime_type,size_bytes,
+                    'https://example.org/other-copy.pdf','核对合并的另一个来源',source_abstract,status,captured_at,1
+                FROM mc_material WHERE id=:main
+                """).param("main",main).param("source",source).param("fingerprint",Support.sha(source)).update();
+        store.db().sql("INSERT INTO mc_original (material_id,original_path) VALUES (:id,:path)")
+                .param("id",source).param("path",stored).update();
+        store.db().sql("INSERT INTO mc_material_class (material_id,class_id) VALUES (:id,'domain-exam')")
+                .param("id",source).update();
+        var guideSettings = Map.of("typeCode","31","knowledgeClass","17","useAi",false);
+        var examSettings = Map.of("typeCode","8-2","knowledgeClass","08","useAi",false);
+        String canonical = "/api/materials/"+main;
+        String merged = "/api/materials/"+source;
+        String guide = postBody(canonical+"/drafts",guideSettings).path("id").asText();
+        String exam = postBody(merged+"/drafts",examSettings).path("id").asText();
+        store.db().sql("""
+                UPDATE mc_knowledge SET title='影像检查回归项目',status='SYNCED',remote_id='merge-fixture', relations_json=:relations
+                WHERE id=:id
+                """).param("id",exam).param("relations","{\"itemIds\":[\"exam-fixture\"]}",java.sql.Types.CLOB).update();
+        store.event("KNOWLEDGE",exam,"APPROVED","reviewer","既有审核日志");
+        store.db().sql("""
+                INSERT INTO mc_sync_version (id,knowledge_id,remote_id,version_no,operation,after_json,changes_json,reviewer,approved_at,synced_at)
+                VALUES (:id,:exam,'merge-fixture',1,'CREATE','{}','[]','reviewer',:time,:time)
+                """).param("id",Support.id()).param("exam",exam).param("time",store.now()).update();
+        String listing = "/api/knowledge/"+exam;
+        var history = getBody(listing);
+        var versions = getBody(listing+"/sync-versions");
+        var inputs = Map.of("sourceId",source,"sourceRevision",1,"revision",getBody(canonical).path("material").path("revision").asInt(),
+                "reason","同一 PDF 保留两个知识用途");
+        byte[] request = json.writeValueAsBytes(inputs);
+        mvc.perform(post(canonical+"/merge").contentType(MediaType.APPLICATION_JSON).content(request)
+                .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isForbidden());
+        for (int attempt=0; attempt<2; attempt++) {
+            mvc.perform(post(canonical+"/merge").contentType(MediaType.APPLICATION_JSON).content(request)
+                    .with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isNoContent());
+        }
+        var combined = getBody(canonical);
+        assertThat(combined.path("knowledge").path("rows").findValuesAsText("id")).containsExactlyInAnyOrder(exam,guide);
+        assertThat(combined.path("classificationIds").toString()).contains("domain-exam");
+        assertThat(combined.path("events").findValuesAsText("action")).containsOnlyOnce("ORIGINAL_MERGED");
+        var active = getBody("/api/materials?query="+name);
+        assertThat(active.path("rows").findValuesAsText("id")).containsExactly(main);
+        assertThat(active.path("rows").get(0).path("knowledgeCount").asInt()).isEqualTo(2);
+        assertThat(getBody("/api/materials?query="+name+"&domainId=domain-exam").path("total").asInt()).isOne();
+        assertThat(getBody("/api/knowledge?materialId="+main).path("rows").findValuesAsText("materialId")).containsOnly(main);
+        assertThat(getBody(listing+"/siblings").path("rows").findValuesAsText("id")).containsExactlyInAnyOrder(exam,guide);
+        var after = getBody(listing);
+        for (String key : List.of("knowledge","material","events","syncReview")) assertThat(after.path(key)).isEqualTo(history.path(key));
+        assertThat(after.path("libraryMaterialId").asText()).isEqualTo(main);
+        assertThat(getBody(listing+"/sync-versions")).isEqualTo(versions);
+        assertThat(getBody(merged).path("material").path("mergedIntoId").asText()).isEqualTo(main);
+        mvc.perform(get(merged+"/original").with(user("reviewer").roles("REVIEWER")))
+                .andExpect(status().isOk()).andExpect(content().bytes(bytes));
+        expectConflict(merged+"/drafts",examSettings);
+        var reuse = postBody(canonical+"/drafts",Map.of("typeCode","8-2","knowledgeClass","08","useAi",false,"reuseExisting",true));
+        assertThat(reuse.path("id").asText()).isEqualTo(exam);
     }
 
     @Test

@@ -43,7 +43,7 @@ final class Records {
     record Run(String id, String taskId, RunStatus status, String actor, long startedAt, Long finishedAt,
                int newCount, int duplicateCount, int failureCount, String note, String parentRunId, int metadataCount) {}
     record RunResult(String id, String runId, String materialId, String title, String url, String status, String note,
-                     String sourceId, Long archivedAt) {}
+                     String sourceId, Long archivedAt, String mergedIntoId) {}
     record CandidateSelection(@NotNull @Size(min = 1, max = 100) List<@NotBlank @Size(max = 36) String> resultIds) {}
 
     record RunOverview(String taskId, String id, RunStatus status, int newCount, int duplicateCount,
@@ -55,8 +55,10 @@ final class Records {
     record Material(String id, String fingerprint, String sha256, String title, String formatCode, String fileName,
                     String mimeType, long sizeBytes, String sourceUrl, String fetchedUrl, String sourceName,
                     String authors, String publisher, String published, String externalRef, String sourceAbstract,
-                    MaterialStatus status, long capturedAt, int revision, Long archivedAt, String archivedBy, String archiveReason) {
+                    MaterialStatus status, long capturedAt, int revision, Long archivedAt, String archivedBy, String archiveReason,
+                    String mergedIntoId) {
         boolean pdf() { return "PDF".equals(formatCode); }
+        String libraryId() { return mergedIntoId == null ? id : mergedIntoId; }
     }
     record MaterialDetail(@JsonUnwrapped Material material, String rawText, String displayFileName) {}
     record Acquired(String title, String formatCode, String fileName, String mimeType, String sourceUrl,

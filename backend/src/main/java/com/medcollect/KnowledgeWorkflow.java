@@ -70,9 +70,12 @@ class KnowledgeWorkflow {
     record Sibling(String id, String title, KnowledgeStatus status, int revision) {}
     private record DraftPosition(String materialId, long createdAt) {}
     Page<Sibling> siblings(String id, Integer requestedPage) {
-        var draft = store.db().sql("SELECT material_id,created_at FROM mc_knowledge WHERE id=:id").param("id",id)
+        var draft = store.db().sql("""
+                SELECT COALESCE(m.merged_into_id,m.id) material_id,k.created_at
+                FROM mc_knowledge k JOIN mc_material m ON m.id=k.material_id WHERE k.id=:id
+                """).param("id",id)
                 .query(DraftPosition.class).optional().orElseThrow(()->missing("知识稿件不存在"));
-        String from = "FROM mc_knowledge WHERE material_id=:material";
+        String from = "FROM mc_knowledge WHERE " + ORIGINAL_GROUP;
         var params = Map.of("material",draft.materialId());
         int page = requestedPage == null ? 1 + store.db().sql("SELECT COUNT(*) "+from+
                 " AND (created_at>:created OR (created_at=:created AND id<:id))")
@@ -85,7 +88,10 @@ class KnowledgeWorkflow {
                                      String typeCode, String knowledgeClass, ReviewQueue queue, boolean includeHistory,
                                      int page, int size, boolean archived) {
         Map<String, Object> filters = new HashMap<>();
-        String from = "FROM mc_knowledge k JOIN mc_material m ON m.id = k.material_id WHERE m.archived_at "
+        String from = """
+                FROM mc_knowledge k JOIN mc_material origin ON origin.id=k.material_id
+                JOIN mc_material m ON m.id=COALESCE(origin.merged_into_id,origin.id) WHERE m.archived_at
+                """
                 + (archived ? "IS NOT NULL" : "IS NULL");
         if (queue != null) from += switch (queue) {
             case REVIEW -> " AND k.status='PENDING'";
@@ -110,7 +116,7 @@ class KnowledgeWorkflow {
             filters.put("status", status.name());
         }
         if (!trim(materialId).isBlank()) {
-            from += " AND k.material_id = :material";
+            from += " AND (k.material_id=:material OR m.id=:material)";
             filters.put("material", materialId);
         }
         if (!trim(classificationId).isBlank()) {
@@ -128,7 +134,7 @@ class KnowledgeWorkflow {
             from += " AND k.knowledge_class=:knowledgeClass";
             filters.put("knowledgeClass", knowledgeClass);
         }
-        from += Classifications.subjectScope("k.material_id", subjectId, filters);
+        from += Classifications.subjectScope("m.id", subjectId, filters);
         if ("SUBMITTED".equals(submission)) from += " AND k.status <> 'DRAFT'";
         if ("UNSUBMITTED".equals(submission)) from += " AND k.status = 'DRAFT'";
         if ("PUBLISHED".equals(publication)) from += " AND k.status = 'SYNCED' AND k.business_release = '1'";
@@ -155,7 +161,7 @@ class KnowledgeWorkflow {
         var selected = store.page("k.id", from, order, filters, page, size, String.class);
         if (selected.rows().isEmpty()) return new Page<>(List.of(), selected.total(), selected.page(), selected.size());
         String columns = """
-                k.id, k.material_id, m.title material_title, k.title, k.type_code, k.knowledge_class, k.status, k.updated_at, k.remote_id, k.sync_phase, k.business_release,
+                k.id, m.id material_id, m.title material_title, k.title, k.type_code, k.knowledge_class, k.status, k.updated_at, k.remote_id, k.sync_phase, k.business_release,
                 (SELECT MAX(v.version_no) FROM mc_sync_version v WHERE v.knowledge_id = k.id) version_no,
                 (SELECT e.actor FROM mc_event e WHERE e.entity_type = 'KNOWLEDGE' AND e.entity_id = k.id
                   AND e.action IN ('APPROVED','RETURNED','SYNC_DECLINED') ORDER BY e.occurred_at DESC, e.id DESC FETCH FIRST 1 ROW ONLY) reviewer,
@@ -171,7 +177,8 @@ class KnowledgeWorkflow {
                 """;
         // Read version and review information only for the selected page.
         var rows = store.db().sql("SELECT " + columns + """
-                 FROM mc_knowledge k JOIN mc_material m ON m.id=k.material_id WHERE k.id IN (:ids) ORDER BY
+                 FROM mc_knowledge k JOIN mc_material origin ON origin.id=k.material_id
+                   JOIN mc_material m ON m.id=COALESCE(origin.merged_into_id,origin.id) WHERE k.id IN (:ids) ORDER BY
                 """ + order).param("ids",selected.rows()).query(KnowledgeList.class).list();
         return new Page<>(rows, selected.total(), selected.page(), selected.size());
     }
@@ -183,7 +190,7 @@ class KnowledgeWorkflow {
     }
 
     ParsePlan prepareParse(Material material, DraftInput request) {
-        store.requireActive(material);
+        store.requireUnmerged(material);
         requireSource(material,request.typeCode());
         if (material.status() != MaterialStatus.APPROVED) throw conflict("请先完成原文审核");
         templates.availableForCollection(request.typeCode());
@@ -319,15 +326,18 @@ class KnowledgeWorkflow {
             EXISTS (SELECT 1 FROM mc_event e WHERE e.entity_type='KNOWLEDGE' AND e.entity_id=k.id AND e.action='AUTO_CLASSIFIED')
             """;
     private static final String CLASS_RESULT = "(knowledge_class=:category OR (knowledge_class IS NULL AND :category IS NULL))";
+    private static final String ORIGINAL_GROUP = """
+            (material_id=:material OR material_id IN (SELECT id FROM mc_material WHERE merged_into_id=:material))
+            """;
 
     private String reusableDraft(ParsePlan plan) {
         if (!plan.request().reuseExisting()) return null;
         return store.db().sql("""
-                SELECT k.id FROM mc_knowledge k WHERE material_id=:material AND type_code=:type
+                SELECT k.id FROM mc_knowledge k WHERE %s AND type_code=:type
                 AND %s
                 AND (parse_target_key=:target OR (parse_target_key IS NULL AND :target IS NULL))
                 ORDER BY created_at DESC, id DESC FETCH FIRST 1 ROW ONLY
-                """.formatted(plan.request().autoClass() ? AUTO_RESULT : CLASS_RESULT))
+                """.formatted(ORIGINAL_GROUP, plan.request().autoClass() ? AUTO_RESULT : CLASS_RESULT))
                 .paramSource(parseKey(plan)).query(String.class).optional().orElse(null);
     }
 
@@ -344,7 +354,7 @@ class KnowledgeWorkflow {
 
     private String claimParse(ParsePlan plan, String attempt) {
         return transactions.execute(tx -> {
-            store.lockActiveMaterial(plan.material().id());
+            store.lockUnmergedMaterial(plan.material().id());
             String reusable = reusableDraft(plan);
             if (reusable != null) return reusable;
             if (activeParse(plan) != null) throw conflict("该解析对象正在处理，请稍后查看结果");
@@ -618,7 +628,7 @@ class KnowledgeWorkflow {
     @Transactional
     Detail submit(String id, int revision, String actor) {
         Knowledge existing = store.knowledge(id);
-        Material material = store.lockActiveMaterial(existing.materialId());
+        Material material = store.lockApprovalMaterial(existing.materialId());
         existing = store.knowledge(id);
         if (existing.revision() == revision && duplicateDraft(existing) != null)
             throw conflict("同一原文已有内容和字典关联一致的审核稿，请打开已有稿件");
@@ -647,12 +657,12 @@ class KnowledgeWorkflow {
         if ((draft.status() != KnowledgeStatus.DRAFT && draft.status() != KnowledgeStatus.RETURNED)
                 || draft.remoteId() != null || draft.updateTargetId() != null || trim(draft.summary()).isEmpty()) return null;
         var candidates = store.db().sql("""
-                SELECT * FROM mc_knowledge WHERE material_id=:material AND id<>:id AND type_code=:type
+                SELECT * FROM mc_knowledge WHERE %s AND id<>:id AND type_code=:type
                     AND (knowledge_class=:category OR (knowledge_class IS NULL AND :category IS NULL))
                     AND (parse_target_key=:target OR (parse_target_key IS NULL AND :target IS NULL))
                     AND status IN ('PENDING','APPROVED','SYNCING','SYNC_FAILED','SYNCED')
                 ORDER BY CASE WHEN status='PENDING' THEN 1 ELSE 0 END, updated_at DESC, id
-                """).param("material", draft.materialId()).param("id", draft.id()).param("type", draft.typeCode())
+                """.formatted(ORIGINAL_GROUP)).param("material", store.material(draft.materialId()).libraryId()).param("id", draft.id()).param("type", draft.typeCode())
                 .param("category", draft.knowledgeClass(), Types.VARCHAR).param("target", draft.parseTargetKey(), Types.VARCHAR)
                 .query(Knowledge.class).list();
         if (candidates.isEmpty()) return null;

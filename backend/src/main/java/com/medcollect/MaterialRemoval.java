@@ -39,13 +39,22 @@ class MaterialRemoval {
     record ArchiveOutcome(String id, boolean archived, String message) {}
 
     Options options(Material material, boolean parsing) {
-        if (material.archivedAt() != null || parsing) return new Options(false,false);
-        return new Options(!syncing(material.id()), !hasRetainedHistory(material.id()) && !externallyReferenced(material));
+        if (material.archivedAt() != null || material.mergedIntoId() != null || parsing) return new Options(false,false);
+        return new Options(!syncing(material.id()), !hasMergedSources(material.id())
+                && !hasRetainedHistory(material.id()) && !externallyReferenced(material));
     }
 
     private boolean syncing(String id) {
-        return store.db().sql("SELECT COUNT(*) FROM mc_knowledge WHERE material_id=:id AND status='SYNCING'")
+        return store.db().sql("""
+                SELECT COUNT(*) FROM mc_knowledge k JOIN mc_material m ON m.id=k.material_id
+                WHERE (m.id=:id OR m.merged_into_id=:id) AND k.status='SYNCING'
+                """)
                 .param("id",id).query(Long.class).single() > 0;
+    }
+
+    private boolean hasMergedSources(String id) {
+        return store.db().sql("SELECT COUNT(*) FROM mc_material WHERE merged_into_id=:id")
+                .param("id",id).query(Integer.class).single() > 0;
     }
 
     private boolean hasRetainedHistory(String id) {
@@ -69,18 +78,21 @@ class MaterialRemoval {
     void archive(String id, int revision, String reason, String actor) {
         String note = requireText(reason, "请填写移除原因");
         transactions.executeWithoutResult(tx -> {
-            store.db().sql("SELECT id FROM mc_material WHERE id=:id FOR UPDATE").param("id",id)
-                    .query(String.class).optional().orElseThrow(() -> missing("原文资料不存在"));
+            var members = store.db().sql("""
+                    SELECT id FROM mc_material WHERE id=:id OR merged_into_id=:id ORDER BY id FOR UPDATE
+                    """).param("id",id).query(String.class).list();
             var material = store.material(id);
             if (material.archivedAt() != null) return;
+            store.requireUnmerged(material);
             if (material.revision() != revision) throw conflict("原文已变更，请刷新后核对");
-            if (store.parseInProgress(id)) throw conflict("原文正在解析，完成后可移除");
+            if (members.stream().anyMatch(store::parseInProgress)) throw conflict("原文正在解析，完成后可移除");
             if (syncing(id)) throw conflict("关联稿件正在同步，请核对同步回执后再移除");
-            changed(store.db().sql("""
+            int archived = store.db().sql("""
                     UPDATE mc_material SET archived_at=:now, archived_by=:actor, archive_reason=:note, revision=revision+1
-                    WHERE id=:id AND revision=:revision AND archived_at IS NULL
-                    """).param("id",id).param("revision",revision).param("now",store.now()).param("actor",actor).param("note",note).update());
-            store.event("MATERIAL",id,"ARCHIVED",actor,note);
+                    WHERE id IN (:ids) AND archived_at IS NULL
+                    """).param("ids",members).param("now",store.now()).param("actor",actor).param("note",note).update();
+            if (archived != members.size()) throw conflict("原文已变更，请刷新后核对");
+            members.forEach(member -> store.event("MATERIAL",member,"ARCHIVED",actor,note));
         });
     }
 
@@ -107,8 +119,9 @@ class MaterialRemoval {
                 return store.db().sql("SELECT material_id,pending_path FROM mc_removed_material WHERE material_id=:id")
                         .param("id",id).query(PendingFile.class).optional().orElseThrow(() -> missing("原文资料不存在"));
             }
-            var material=store.requireActive(store.material(id));
+            var material=store.requireUnmerged(store.material(id));
             if (material.revision()!=revision) throw conflict("原文已变更，请刷新后核对");
+            if (hasMergedSources(id)) throw conflict("已合并原文包含历史来源，可将整组移出工作台并保留历史");
             if (store.parseInProgress(id)) throw conflict("原文正在解析，完成后可移除");
             var db=store.db();
             List<String> drafts=db.sql("SELECT id FROM mc_knowledge WHERE material_id=:id ORDER BY id FOR UPDATE")

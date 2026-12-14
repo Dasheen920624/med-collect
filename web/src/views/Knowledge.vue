@@ -759,6 +759,10 @@ watch(() => props.detail, applyDetail)
       <strong>{{ draft.schema.category.name }}<span v-if="draft.knowledgeClass"> › {{ classLabel || draft.knowledgeClass }}</span></strong>
     </div>
     <p v-if="archived" class="message">移除时间 {{ date(content.material.archivedAt,true) }} · {{ content.material.archivedBy }}<br>{{ content.material.archiveReason }}</p>
+    <p v-if="content.libraryMaterialId && content.libraryMaterialId !== content.material.id" class="message">
+      来源已合并，当前稿件保留原有出处。<button type="button" class="link" :disabled="busy || changedFields"
+        @click="emit('navigate','materials',content.libraryMaterialId)">查看合并后的原文</button>
+    </p>
     <div v-if="!archived && duplicateDraft" class="message" role="status">
       同一原文已有内容和字典关联一致的稿件，状态为「{{ knowledgeStates[duplicateDraft.status] }}」。
       <button type="button" class="link" :disabled="busy || switchBusy" @click="openDraft(duplicateDraft.id)">打开已有稿件</button>
