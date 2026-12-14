@@ -1,8 +1,14 @@
 # 医疗文献采集系统 Docker 部署与更新
 
+## 2026-12-14 缺少知识出处时继续审核
+
+3.27 当前发行 `0.1.36-20261214-152131-1350fcc930cb`，JAR SHA-256 为 `1350fcc930cb0bc5f189ae65f963d5822a9e5d3afdaf9dfc49efbfca4f860d5a`。发行目录为 `/zoesoft/med-collect/releases/0.1.36-20261214-152131-1350fcc930cb/`。Oracle 应用容器通过健康检查，本次沿用现有表结构和原件卷。`previous.env` 指向 `0.1.36-20261211-163323-69ecfcdcbb04`。
+
+Vue 生产构建和 64 项后端测试通过。隔离环境验证未登记出处的 PDF 完成人工审批、同步和回读。现网只读复验待审稿《中医骨伤科学（新世纪第五版）》V6，刷新后仍可看到出处提示和可用的「人工审核通过」按钮。稿件、原文和历史记录的前后指纹一致。4.23 写入为 0。凭据位于 `/zoesoft/med-collect/operations/optional-provenance-20261214/`。[开发交接](handoff.md#节点-64--缺少知识出处时继续审核)
+
 ## 2026-12-11 合并相同原文
 
-3.27 当前发行 `0.1.36-20261211-163323-69ecfcdcbb04`，JAR SHA-256 为 `69ecfcdcbb044af1bc50f576691ce2746fae73f7944761f850a6df0ffa0eb01f`。发行目录为 `/zoesoft/med-collect/releases/0.1.36-20261211-163323-69ecfcdcbb04/`。Oracle 应用容器通过健康检查，`previous.env` 指向 `0.1.36-20261211-153327-beeea692f348`。
+该次发行 `0.1.36-20261211-163323-69ecfcdcbb04`，JAR SHA-256 为 `69ecfcdcbb044af1bc50f576691ce2746fae73f7944761f850a6df0ffa0eb01f`。发行目录为 `/zoesoft/med-collect/releases/0.1.36-20261211-163323-69ecfcdcbb04/`。Oracle 应用容器通过健康检查。该次切换前的发行是 `0.1.36-20261211-153327-beeea692f348`。
 
 Liquibase 变更 `018-original-merge.sql` 增加原文合并引用和索引。应用回退时保留这些数据，旧版按各自的原文记录展示。Vue 生产构建和 63 项后端测试通过。用实际 PDF 在隔离环境验证了原文、知识入口和采集历史。现网合并凭据位于 `/zoesoft/med-collect/operations/tongue-guide-merge-20261211/`。[开发交接](handoff.md#节点-63--舌癌指南原文合并)
 

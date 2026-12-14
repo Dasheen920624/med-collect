@@ -138,7 +138,41 @@ class WorkflowIntegrationTest {
         oldLayout.withObjectProperty("content").remove("laiyuan");
         assertThat(WIRE.readTree(stored.get("content"))).isEqualTo(oldLayout);
         assertThat(getBody(endpoint + "/sync-versions").path("rows").get(0).path("operation").asText()).isEqualTo("UPDATE");
-        assertThat(getBody(endpoint + "/sync-receipt").path("qualityIssues").toString()).contains("业务出处缺少已核验的权威依据");
+        var receipt = getBody(endpoint + "/sync-receipt");
+        assertThat(receipt.path("sourceMatches").asBoolean()).isTrue();
+        assertThat(receipt.path("qualityIssues").valueStream().map(JsonNode::asText))
+                .containsExactly("业务说明书缺少检验检查字典关联");
+    }
+
+    @Test
+    void approvesAndSynchronizesPdfWithoutARecordedAuthority() throws Exception {
+        String remoteId = "pdf-without-verified-citation";
+        String summary = "示例文献摘要。";
+        var uploaded = body(mvc.perform(multipart("/api/materials/upload")
+                .file(new MockMultipartFile("file", "示例原件.pdf", "application/pdf", pdf("Example without publication details")))
+                .param("title", "collector-seed-" + remoteId)
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String material = "/api/materials/" + uploaded.path("materialId").asText();
+        postBody(material + "/decision", Map.of("revision", 1, "approved", true, "sourceAbstract", summary));
+        var draft = postBody(material + "/drafts", Map.of("typeCode", "17", "knowledgeClass", "170506", "useAi", false));
+        String endpoint = "/api/knowledge/" + draft.path("id").asText();
+        var pending = postBody(endpoint + "/submit", Map.of("revision", draft.path("revision").asInt()));
+        var review = postBody(endpoint + "/sync-review", Map.of("revision", pending.path("revision").asInt()));
+        assertThat(review.path("operation").asText()).isEqualTo("CREATE");
+        assertThat(review.path("similarityChecked").asBoolean()).isTrue();
+        assertThat(review.path("qualityIssues")).isEmpty();
+        assertThat(getBody(endpoint).path("deliverySource").asText()).isEmpty();
+
+        var approved = approve(endpoint, review);
+        assertThat(approved.path("status").asText()).isEqualTo("APPROVED");
+        postBody(endpoint + "/sync", Map.of("revision", approved.path("revision").asInt()));
+        assertThat(await(endpoint, "knowledge", "SYNCED").path("remoteId").asText()).isEqualTo(remoteId);
+        assertThat(BUSINESS_RECORDS.get(remoteId)).containsEntry("source", "");
+        var receipt = getBody(endpoint + "/sync-receipt");
+        assertThat(receipt.path("sourceMatches").asBoolean()).isTrue();
+        assertThat(receipt.path("summaryMatches").asBoolean()).isTrue();
+        assertThat(receipt.path("pdfMatches").asBoolean()).isTrue();
+        assertThat(receipt.path("qualityIssues")).isEmpty();
     }
 
     @Test
@@ -623,7 +657,7 @@ class WorkflowIntegrationTest {
                 .andExpect(status().isBadGateway()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
         assertThat(precheck).contains("AI 预审核响应达到输出上限").doesNotContain("整理摘要");
         var before = postBody(endpoint+"/sync-review",Map.of("revision",pending.path("revision").asInt()));
-        assertThat(before.path("qualityIssues").toString()).contains("权威机构");
+        assertThat(before.path("qualityIssues")).isEmpty();
         String citation = "甲市人民医院《"+title+"》 DOI "+doi+" https://example.org/original/"+doi;
         int revision = currentRevision(endpoint);
         var patched = putBody(endpoint+"/review-evidence",Map.of("revision",revision,"citation",citation,"evidencePages",List.of()));

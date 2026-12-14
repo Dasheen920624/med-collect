@@ -798,10 +798,10 @@ watch(() => props.detail, applyDetail)
           :disabled="busy" @click="extractCitation">从原文提取出处</button>
       </div>
       <p v-if="content.deliveryCitation" class="reading-text">{{ content.deliveryCitation }}</p>
-      <p v-else class="muted">待核对权威出处</p>
+      <p v-else class="muted">暂无已核验出处</p>
       <label v-if="canEditEvidence || form.fields.laiyuan">出处补充<textarea ref="citationInput" v-model="form.fields.laiyuan" rows="2" maxlength="12000"
         :readonly="!canEditEvidence || busy"></textarea>
-        <small v-if="canEditEvidence" class="muted">核对发布机构《题名》及 DOI 或原文网址。原文网址保留在采集系统。</small>
+        <small v-if="canEditEvidence" class="muted">可补录已核验的发布机构《题名》及 DOI 或原文网址。原文网址保留在采集系统。</small>
       </label>
       <div v-if="parsedCitation" class="toolbar">
         <small class="muted">{{ suggestedCitation ? '已提取题录，请核对后保存。' : '解析已带入题录，请与原件核对。' }}</small>
@@ -868,6 +868,10 @@ watch(() => props.detail, applyDetail)
       </div>
       <BusinessTargetPicker v-if="canCompare && !draft.updateTargetId && draft.knowledgeClass" :key="draft.id" :draft-id="draft.id" :busy="busy || pendingReviewChanged" @select="id => compare(id,true)" />
       <BusinessReference v-if="linkedRecord" :key="draft.id + '/' + linkedRecord.id" :draft-id="draft.id" :candidate="linkedRecord" />
+      <p v-if="pending && !content.deliverySource" class="message" role="status">
+        尚未登记已核验的出处，可以继续人工审核。
+        <button v-if="canEditEvidence" type="button" class="link" @click="showReviewField(citationInput)">补录知识出处</button>
+      </p>
       <template v-if="review">
         <p v-if="pending && review.operation === 'CREATE' && !review.similarityChecked" class="message">这份稿件已有查重记录，请重新查重以补查相似资料。</p>
         <p v-else-if="!archived && !declined && draft.syncPhase !== 'SKIPPED' && draft.status !== 'SYNCED' && !similar.length">{{ review.operation==='REFERENCE_ONLY' && !review.target?.knowledgeClass ? '业务记录缺少有效类别，已归入只读对照。' : reviewMessages[review.operation] }}</p>
@@ -878,7 +882,6 @@ watch(() => props.detail, applyDetail)
         <div v-if="pending && review.qualityIssues?.length" class="message error" role="alert">
           <strong>审批前需补正</strong>
           <ul><li v-for="problem in review.qualityIssues" :key="problem">{{ problem }}</li></ul>
-          <button v-if="!content.deliverySource" type="button" class="link" @click="showReviewField(citationInput)">补录知识出处</button>
         </div>
         <ul v-if="review.operation === 'CHOOSE'" class="business-references">
           <li v-for="candidate in review.candidates" :key="review.id + '/' + candidate.id">

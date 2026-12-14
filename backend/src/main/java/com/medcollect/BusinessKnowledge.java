@@ -306,8 +306,9 @@ class BusinessKnowledge {
 
     List<String> publishableIssues(Map<String, String> form, Material material) {
         var issues = new ArrayList<String>();
-        if (!KnowledgeText.authority(form.get("source"))) {
-            issues.add("请在资料出处登记已核验的权威机构、题名及 DOI 或原文网址");
+        String source = trim(form.get("source"));
+        if (!source.isEmpty() && !KnowledgeText.authority(source)) {
+            issues.add("填写的业务来源机构须为已核验的权威机构");
         }
         var body = parseLayout(form.get("content"));
         boolean containsProcessOrCompany = KnowledgeText.commercial(form.get("name")) || KnowledgeText.collectorNote(form.get("name"))
@@ -944,7 +945,6 @@ class BusinessKnowledge {
             }
         });
         var issues = new ArrayList<>(workflow.manualQualityIssues(draft.typeCode(), material, summary, fields));
-        if (source.isBlank()) issues.add("业务出处缺少已核验的权威依据");
         if (KnowledgeText.hasWebAddress(source)) issues.add("业务来源机构含网址");
         if (KnowledgeText.commercial(source) || values.valueStream().map(this::display).anyMatch(KnowledgeText::commercial)) {
             issues.add("业务来源或正文含公司名称，请核对通用表述与权威出处");
