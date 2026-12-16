@@ -28,6 +28,7 @@ export const actions = {
   SYNC_CREATED: '确认业务新增回执', SYNC_UPLOADED: '上传 PDF',
   SYNC_ATTACHED: '绑定 PDF', SYNC_REJECTED: '业务接口拒绝', SYNC_FAILED: '同步异常',
   SYNCED: '同步成功', SYNC_RESET: '复核后重新排队', SYNC_REVIEWED: '检查业务重复与差异',
+  BUSINESS_WORD_ATTACHED: '补绑业务 Word 原件',
   SYNC_REVIEW_STALE: '业务内容变化，待重新审核', SYNC_SKIPPED: '内容一致，跳过写入',
   SYNC_PROTECTED: '业务原有知识，归入只读对照',
   SYNC_UPDATE_POSTING: '请求更新原业务记录', SYNC_UPDATED: '原业务记录已更新',

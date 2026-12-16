@@ -33,8 +33,8 @@ class BusinessKnowledge {
                      String enabled, String publication, String version, String updatedAt, String managementUrl,
                      List<ReferenceFile> attachments) {}
     record Receipt(String remoteId, String url, String type, String childType, String knowledgeClass,
-                   boolean categoryMatches, boolean titleMatches, boolean summaryMatches, Boolean pdfMatches) {
-        boolean verified() { return categoryMatches && titleMatches && summaryMatches && !Boolean.FALSE.equals(pdfMatches); }
+                   boolean categoryMatches, boolean titleMatches, boolean summaryMatches, Boolean pdfMatches, Boolean attachmentMatches) {
+        boolean verified() { return categoryMatches && titleMatches && summaryMatches && !Boolean.FALSE.equals(attachmentMatches); }
     }
     record Readback(@com.fasterxml.jackson.annotation.JsonUnwrapped Receipt receipt, Integer versionNo, String baseline,
                     String source, boolean sourceMatches, boolean fieldsMatch, boolean relationsMatch,
@@ -42,7 +42,8 @@ class BusinessKnowledge {
                     List<Difference> differences, List<String> qualityIssues) {}
     record Plan(Operation operation, String doi, Candidate target, List<Candidate> candidates,
                 List<Difference> differences, ObjectNode before, String baseline,
-                Map<String, String> form, boolean uploadPdf, List<Candidate> related, boolean similarityChecked,
+                Map<String, String> form, @com.fasterxml.jackson.annotation.JsonProperty("uploadPdf") boolean uploadOriginal,
+                List<Candidate> related, boolean similarityChecked,
                 boolean metadataCorrection, String replacementAttachmentId) {
         Plan {
             related = related == null ? List.of() : List.copyOf(related);
@@ -116,7 +117,7 @@ class BusinessKnowledge {
         var selected = candidates.stream().filter(item -> item.id().equals(selectedId)).findFirst().orElse(null);
         if (!trim(selectedId).isBlank() && selected == null) throw conflict("该业务记录已移出匹配范围，请重新查重");
         if (candidates.isEmpty()) {
-            return new Plan(Operation.CREATE, doi, null, List.of(), List.of(), null, null, Map.of(), material.pdf(),
+            return new Plan(Operation.CREATE, doi, null, List.of(), List.of(), null, null, Map.of(), material.businessAttachment(),
                     related(draft, material, schema.category(), doi), true);
         }
         if (selected == null && candidates.size() > 1) {
@@ -158,7 +159,7 @@ class BusinessKnowledge {
         requireNoGuideMatch(draft, material, schema.category(), doi);
         var target = candidate(before, "已关联业务主键");
         var comparison = compare(draft, material, schema, doi, target, List.of(target), before, RevisionMode.RECLASSIFY_GUIDE);
-        if (comparison.uploadPdf()) throw conflict("4.23 未找到与采集端一致的 PDF 原件，请先核对附件");
+        if (comparison.uploadOriginal()) throw conflict("4.23 未找到与采集端一致的 PDF 原件，请先核对附件");
         return comparison;
     }
 
@@ -680,11 +681,11 @@ class BusinessKnowledge {
                 add(changes, relationLabel(key), String.join("、", existing), String.join("、", value));
             }
         });
-        String originalPath = material.pdf() ? matchingOriginalPath(original, material) : null;
-        boolean attach = material.pdf() && originalPath == null;
+        String originalPath = material.businessAttachment() ? matchingOriginalPath(original, material) : null;
+        boolean attach = material.businessAttachment() && originalPath == null;
         if (attach) {
             String oldFile = guideReview ? original.path("attachments").path(0).path("name").asText() : "现有附件保留";
-            changes.add(new Difference("PDF 原件", oldFile, material.fileName() + " · SHA-256 " + material.sha256()));
+            changes.add(new Difference(material.pdf() ? "PDF 原件" : "Word 原件", oldFile, store.displayFileName(material) + " · SHA-256 " + material.sha256()));
         }
         String content = merged.toString();
         if (originalPath != null) {
@@ -694,7 +695,7 @@ class BusinessKnowledge {
             String withNamedOriginal = readableAttachmentContent(proposed, originalPath, fileName);
             if (withNamedOriginal != null) {
                 content = withNamedOriginal;
-                changes.add(new Difference("PDF 显示名称", differenceText(oldValues.path(REFERENCES)), fileName));
+                changes.add(new Difference(material.pdf() ? "PDF 显示名称" : "Word 显示名称", differenceText(oldValues.path(REFERENCES)), fileName));
             }
         }
         boolean missingClass = original.path("knowledgeClass").asText("").isBlank();
@@ -845,22 +846,23 @@ class BusinessKnowledge {
 
     String matchingOriginalPath(ObjectNode snapshot, Material material) {
         boolean unreadable = false;
+        String extension = "." + material.formatCode().toLowerCase(Locale.ROOT);
         for (var file : snapshot.path("attachments")) {
-            if (!isPdf(file)) continue;
             String path = file.path("path").asText();
-            String checksum = cdss.pdfChecksum(path);
+            if (!hasExtension(path, file.path("name").asText(), extension)) continue;
+            String checksum = cdss.attachmentChecksum(path, material.pdf());
             if (material.sha256().equals(checksum)) return path;
             if (checksum == null) unreadable = true;
         }
-        if (unreadable) throw new CdssClient.RemoteFailure("4.23 有 PDF 无法核对原件校验值，请恢复文件读取后重试");
+        if (unreadable) throw new CdssClient.RemoteFailure("4.23 有 " + material.formatCode() + " 附件无法核对原件校验值，请恢复文件读取后重试");
         return null;
     }
 
     Receipt receipt(Knowledge draft, Material material, ObjectNode actual, Plan plan) {
-        return receipt(draft, material, actual, plan, material.pdf() ? hasOriginal(actual, material) : null);
+        return receipt(draft, material, actual, plan, material.businessAttachment() ? hasOriginal(actual, material) : null);
     }
 
-    private Receipt receipt(Knowledge draft, Material material, ObjectNode actual, Plan plan, Boolean pdfMatches) {
+    private Receipt receipt(Knowledge draft, Material material, ObjectNode actual, Plan plan, Boolean attachmentMatches) {
         var schema = workflow.schema(draft);
         var desired = templates.cdssContent(schema,material,draft.summary(),workflow.fields(draft)).path("content");
         String key = templates.summaryKey(schema, material);
@@ -873,7 +875,7 @@ class BusinessKnowledge {
                         && templates.liveDestination(schema.category(),draft.knowledgeClass()),
                 (plan != null ? plan.form().getOrDefault("name",draft.title()) : draft.title()).equals(actual.path("name").asText()), body != null && desired.hasNonNull(key)
                         && sameValue(key, desired.path(key), body.path("content").path(key)),
-                pdfMatches);
+                material.pdf() ? attachmentMatches : null, attachmentMatches);
     }
 
     Readback readback(Knowledge draft, Material material, ObjectNode actual, Plan plan, SyncReviews.SavedVersion version,
@@ -915,12 +917,12 @@ class BusinessKnowledge {
         }
 
         var issues = new ArrayList<>(qualityIssues(draft, material, schema, current, source, actual));
-        Boolean pdfMatches = null;
-        if (material.pdf()) {
-            try { pdfMatches = hasOriginal(actual, material); }
+        Boolean attachmentMatches = null;
+        if (material.businessAttachment()) {
+            try { attachmentMatches = hasOriginal(actual, material); }
             catch (CdssClient.RemoteFailure e) { issues.add(e.getMessage()); }
         }
-        return new Readback(receipt(draft, material, actual, plan, pdfMatches), version == null ? null : version.versionNo(),
+        return new Readback(receipt(draft, material, actual, plan, attachmentMatches), version == null ? null : version.versionNo(),
                 baseline == null ? "DRAFT" : version == null ? "REVIEW" : "VERSION", source, source.equals(expectedSource),
                 fieldsMatch, differences.size() == beforeRelations, originalMatches, actual.path("isStart").asText(null),
                 actual.path("releaseStatus").asText(null), actual.path("validFlag").asText(null),
@@ -979,18 +981,20 @@ class BusinessKnowledge {
         var schema = workflow.schema(draft);
         var desired = templates.cdssContent(schema,material,draft.summary(),workflow.fields(draft)).path("content");
         var body = layout(actual);
-        var result = receipt(draft, material, actual, null);
+        var result = checkAttachment ? receipt(draft, material, actual, null) : receipt(draft, material, actual, null, null);
         String currentRemark = actual.path("remark").asText("");
         boolean formVerified = legacy ? currentRemark.contains(marker(draft.id()))
                 : currentRemark.isBlank() && KnowledgeText.businessSource(material, workflow.fields(draft).get(KnowledgeText.SOURCE))
                         .equals(actual.path("source").asText(""));
         if (!formVerified || !result.categoryMatches()
-                || !result.titleMatches() || !result.summaryMatches() || (checkAttachment && Boolean.FALSE.equals(result.pdfMatches()))
+                || !result.titleMatches() || !result.summaryMatches() || Boolean.FALSE.equals(result.attachmentMatches())
                 || !trim(draft.knowledgeClass()).equals(actual.path("knowledgeClass").asText("")) || body == null) {
-            throw new CdssClient.RemoteFailure("4.23 新增回读的标题、类别、摘要或 PDF 与审核稿不一致");
+            throw new CdssClient.RemoteFailure("4.23 新增回读的标题、类别、摘要或原件与审核稿不一致");
         }
         for (var field : desired.properties()) {
             if (legacy && List.of(KnowledgeText.SOURCE, "organ").contains(field.getKey())) continue;
+            if (material.word() && REFERENCES.equals(field.getKey())
+                    && restoreReferences(desired, body) == null) continue;
             if (!sameValue(field.getKey(),field.getValue(),body.path("content").path(field.getKey()))) {
                 throw new CdssClient.RemoteFailure("4.23 未保存审核字段 " + field.getKey());
             }
@@ -1003,10 +1007,17 @@ class BusinessKnowledge {
     }
 
     String restoreReferences(Plan plan, ObjectNode current) {
-        var expected = parseLayout(plan.form().get("content"));
-        var actual = layout(current);
-        if (expected == null || actual == null || !plan.uploadPdf()) return null;
-        String oldReferences = valueText(expected.path("content").path(REFERENCES));
+        return plan.uploadOriginal() ? restoreReferences(plan.form().get("content"), current) : null;
+    }
+
+    String restoreReferences(String expectedContent, ObjectNode current) {
+        var expected = parseLayout(expectedContent);
+        return expected == null ? null : restoreReferences(expected.path("content"), layout(current));
+    }
+
+    private String restoreReferences(JsonNode expectedFields, ObjectNode actual) {
+        if (actual == null) return null;
+        String oldReferences = valueText(expectedFields.path(REFERENCES));
         String newReferences = valueText(actual.path("content").path(REFERENCES));
         if (oldReferences.isBlank() || newReferences.contains(oldReferences)) return null;
         String merged = mergeReferences(newReferences, oldReferences);
@@ -1025,10 +1036,10 @@ class BusinessKnowledge {
         for (JsonNode attachment : current.path("attachments")) {
             String path = attachmentKey(attachment.path("path").asText(""));
             String name = trim(attachment.path("name").asText(""));
-            if (isPdfAttachment(path, name)) files.put(path, readableFileName(name));
+            if (hasExtension(path, name, ".pdf") || hasExtension(path, name, ".docx")) files.put(path, readableFileName(name));
         }
         String fallbackKey = attachmentKey(fallbackPath);
-        if (!fallbackKey.isBlank() && isPdfAttachment(fallbackKey, fallbackName)) {
+        if (!fallbackKey.isBlank() && (hasExtension(fallbackKey, fallbackName, ".pdf") || hasExtension(fallbackKey, fallbackName, ".docx"))) {
             files.put(fallbackKey, readableFileName(fallbackName));
         }
         boolean changed = false;
@@ -1051,14 +1062,15 @@ class BusinessKnowledge {
                 }
             }
         }
-        if (!changed) return null;
+        var catalog = document.withArray("catalog");
+        boolean newSection = !files.isEmpty() && catalog.findValuesAsText("id").stream().noneMatch(REFERENCES::equals);
+        if (!changed && !newSection) return null;
         if (oldReferences instanceof ObjectNode wrapped && wrapped.path("content").isTextual()) {
             wrapped.put("content", body.html());
         } else {
             content.put(REFERENCES, body.html());
         }
-        var catalog = document.withArray("catalog");
-        if (catalog.findValuesAsText("id").stream().noneMatch(REFERENCES::equals)) {
+        if (newSection) {
             catalog.addObject().put("id", REFERENCES).put("label", "参考文献与原件");
         }
         return document.toString();
@@ -1071,6 +1083,13 @@ class BusinessKnowledge {
                 && Jsoup.parseBodyFragment(valueText(document.path("content").path(REFERENCES)))
                 .select("a[href]").stream().anyMatch(link -> expected.equals(normalizedPdfPreview(link.attr("href")))
                         && "_blank".equals(link.attr("target")) && name.equals(link.text()));
+    }
+
+    boolean emptyAttachmentSection(ObjectNode snapshot) {
+        var document = layout(snapshot);
+        return document != null && display(document.path("content").path(REFERENCES)).isBlank()
+                && links(document.path("content").path(REFERENCES)).isEmpty()
+                && document.path("catalog").findValuesAsText("id").contains(REFERENCES);
     }
 
     boolean attachmentReferencesOnly(ObjectNode snapshot, boolean requireStoredNames) {
@@ -1102,7 +1121,8 @@ class BusinessKnowledge {
 
     private static String normalizedPdfPreview(String href) {
         // The native body save can encode spaces and parentheses in generated preview URLs.
-        return href.startsWith("/api/upload/view/knowledgeAffix/MedCollect/") && href.endsWith(".pdf?preview=1")
+        return href.startsWith("/api/upload/view/knowledgeAffix/MedCollect/")
+                && (href.endsWith(".pdf?preview=1") || href.endsWith(".docx?preview=1"))
                 ? encodedPdfName(href) : href;
     }
 
@@ -1148,11 +1168,11 @@ class BusinessKnowledge {
         int query = path.indexOf('?');
         if (query >= 0) path = path.substring(0, query);
         path = path.replaceFirst("^/+", "");
-        return path.startsWith("knowledgeAffix/MedCollect/") && path.endsWith(".pdf") ? encodedPdfName(path) : path;
+        return path.startsWith("knowledgeAffix/MedCollect/") && (path.endsWith(".pdf") || path.endsWith(".docx")) ? encodedPdfName(path) : path;
     }
 
-    private boolean isPdfAttachment(String path, String name) {
-        return path.toLowerCase(Locale.ROOT).endsWith(".pdf") || trim(name).toLowerCase(Locale.ROOT).endsWith(".pdf");
+    private boolean hasExtension(String path, String name, String extension) {
+        return path.toLowerCase(Locale.ROOT).endsWith(extension) || trim(name).toLowerCase(Locale.ROOT).endsWith(extension);
     }
 
     private String readableFileName(String name) {
@@ -1242,11 +1262,6 @@ class BusinessKnowledge {
 
     static String fingerprint(ObjectNode snapshot) { return sha(snapshot.toString()); }
     static String marker(String id) { return "[MC:" + id + "]"; }
-
-    private boolean isPdf(JsonNode node) {
-        return node.path("path").asText().toLowerCase(Locale.ROOT).endsWith(".pdf")
-                || node.path("name").asText().toLowerCase(Locale.ROOT).endsWith(".pdf");
-    }
 
     private String remoteDoi(JsonNode row) {
         ObjectNode body = layout(row);

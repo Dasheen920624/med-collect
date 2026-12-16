@@ -58,12 +58,21 @@ final class Records {
                     MaterialStatus status, long capturedAt, int revision, Long archivedAt, String archivedBy, String archiveReason,
                     String mergedIntoId) {
         boolean pdf() { return "PDF".equals(formatCode); }
+        boolean word() { return "DOCX".equals(formatCode); }
+        boolean businessAttachment() { return pdf() || word(); }
         String libraryId() { return mergedIntoId == null ? id : mergedIntoId; }
     }
     record MaterialDetail(@JsonUnwrapped Material material, String rawText, String displayFileName) {}
     record Acquired(String title, String formatCode, String fileName, String mimeType, String sourceUrl,
                     String fetchedUrl, String sourceName, String authors, String publisher, String published,
-                    String externalRef, String sourceAbstract, String rawText, String bodyHash, byte[] bytes) {}
+                    String externalRef, String sourceAbstract, String rawText, String bodyHash, byte[] bytes, java.nio.file.Path file) {
+        Acquired(String title, String formatCode, String fileName, String mimeType, String sourceUrl,
+                 String fetchedUrl, String sourceName, String authors, String publisher, String published,
+                 String externalRef, String sourceAbstract, String rawText, String bodyHash, byte[] bytes) {
+            this(title, formatCode, fileName, mimeType, sourceUrl, fetchedUrl, sourceName, authors, publisher, published,
+                    externalRef, sourceAbstract, rawText, bodyHash, bytes, null);
+        }
+    }
     record Registration(String materialId, boolean duplicate) {}
     record Decision(@Positive int revision, boolean approved, @Size(max = 1000) String note,
                     @Size(max = 36) String reviewId, boolean acceptSimilar) {}

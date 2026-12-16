@@ -8,6 +8,7 @@ import java.util.concurrent.Semaphore;
 import javax.imageio.ImageIO;
 
 import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.io.IOUtils;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.rendering.ImageType;
 import org.apache.pdfbox.rendering.PDFRenderer;
@@ -34,7 +35,7 @@ class PdfPreview {
     private PDDocument open(String id) throws IOException {
         var material = store.material(id);
         if (!material.pdf()) throw Support.bad("该原件不是 PDF");
-        return Loader.loadPDF(store.bytes(material));
+        return Loader.loadPDF(store.verifiedOriginal(material).toFile(), IOUtils.createTempFileOnlyStreamCache());
     }
 
     @GetMapping

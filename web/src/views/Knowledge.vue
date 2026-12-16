@@ -716,7 +716,7 @@ watch(() => props.detail, applyDetail)
     <div class="review-columns" :style="{'--source-share':sourceWidth+'%'}" :class="{single:reading !== 'split'}">
       <section v-show="reading !== 'knowledge'" class="source-column">
         <div class="reader-title"><h3>来源原文</h3></div>
-        <p class="original-title"><OriginalLink :material="content.material" /></p>
+        <p class="original-title"><OriginalLink :material="content.material" with-download /></p>
         <form class="evidence-search" @submit.prevent="locateEvidence()"><input type="search" v-model="evidenceQuery" maxlength="300" placeholder="查找原文片段" aria-label="原文片段"/>
           <button class="button secondary" :disabled="!evidenceQuery.trim()">定位原文</button></form><small role="status">{{ evidenceMessage }}</small>
         <PdfReader v-if="content.material.formatCode === 'PDF'" ref="pdfReader" :material-id="content.material.id" :title="content.material.title" />
@@ -768,7 +768,9 @@ watch(() => props.detail, applyDetail)
       <button type="button" class="link" :disabled="busy || switchBusy" @click="openDraft(duplicateDraft.id)">打开已有稿件</button>
     </div>
     <p v-if="declined" class="message"><strong>已决定不予同步</strong> · {{ declined.actor }} · {{ date(declined.occurredAt,true) }}<br>{{ declined.note }}</p>
-    <BusinessSyncReceipt v-if="draft.remoteUrl && draft.status === 'SYNCED'" :key="draft.id" :draft="draft" />
+    <BusinessSyncReceipt v-if="draft.remoteUrl && draft.status === 'SYNCED'" :key="draft.id" :draft="draft"
+      :can-repair-word="session.admin && session.cdssSync && content.material.formatCode === 'DOCX'"
+      @changed="openDraft(draft.id); emit('changed')" />
     <details class="review-metadata"><summary>资料信息</summary>
     <dl class="metadata">
       <div><dt>知识目标</dt><dd>{{ draft.schema.category.name }}<span v-if="draft.knowledgeClass"> · {{ classLabel ? classLabel + '（' + draft.knowledgeClass + '）' : draft.knowledgeClass }}</span></dd></div>

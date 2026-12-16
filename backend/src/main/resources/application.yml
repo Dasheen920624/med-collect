@@ -1,6 +1,8 @@
 server:
   address: ${MEDCOLLECT_BIND:127.0.0.1}
   port: ${MEDCOLLECT_PORT:8085}
+  tomcat:
+    max-swallow-size: 101MB
   error:
     include-message: never
     include-stacktrace: never
@@ -14,8 +16,9 @@ spring:
     default: local
   servlet:
     multipart:
-      max-file-size: 20MB
-      max-request-size: 21MB
+      max-file-size: 100MB
+      max-request-size: 101MB
+      file-size-threshold: 0B
   liquibase:
     change-log: classpath:db/changelog.xml
     contexts: file-storage-cutover

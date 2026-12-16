@@ -1,10 +1,11 @@
 <script setup>
 import { computed, ref } from 'vue'
 import { ExternalLink } from '@lucide/vue'
-import { api } from '../api'
+import { api, send } from '../api'
 import KnowledgeDifferences from './KnowledgeDifferences.vue'
 
-const props = defineProps({ draft: Object })
+const props = defineProps({ draft: Object, canRepairWord: Boolean })
+const emit = defineEmits(['changed'])
 const result = ref(null)
 const busy = ref(false)
 const error = ref('')
@@ -24,7 +25,7 @@ const checks = computed(() => {
     ['业务正文栏目', r.fieldsMatch],
     ['业务字典关联', r.relationsMatch],
     ['采集端原件 SHA-256', r.originalMatches],
-    ['业务端 PDF 原件 SHA-256', r.pdfMatches]
+    ['业务端原件 SHA-256', r.attachmentMatches ?? r.pdfMatches]
   ].filter(([, matches]) => typeof matches === 'boolean')
 })
 const enabled = computed(() => ({ '1': '启用', '0': '停用' })[result.value?.enabled] || '未返回')
@@ -34,6 +35,17 @@ async function verify() {
   busy.value = true; error.value = ''; result.value = null
   try { result.value = await api('/knowledge/' + props.draft.id + '/sync-receipt') }
   catch (e) { error.value = e.message }
+  finally { busy.value = false }
+}
+
+async function addWord() {
+  busy.value = true
+  error.value = ''
+  try {
+    await send('/knowledge/' + props.draft.id + '/word-attachment', { revision: props.draft.revision })
+    emit('changed')
+    await verify()
+  } catch (e) { error.value = e.message }
   finally { busy.value = false }
 }
 </script>
@@ -54,6 +66,8 @@ async function verify() {
         </div>
       </dl>
       <KnowledgeDifferences :differences="result.differences ?? []" :expected-label="baseline" />
+      <button v-if="canRepairWord && result.collectorCreated && result.attachmentMatches === false && result.enabled === '0' && result.publication === '0'"
+        type="button" class="button secondary" :disabled="busy" @click="addWord">补绑 Word 原件</button>
       <div v-if="result.qualityIssues?.length" class="message">
         <strong>待复核事项</strong>
         <ul><li v-for="issue in result.qualityIssues" :key="issue">{{ issue }}</li></ul>

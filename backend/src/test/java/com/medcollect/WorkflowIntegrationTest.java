@@ -177,6 +177,71 @@ class WorkflowIntegrationTest {
     }
 
     @Test
+    void readsAndDownloadsWordAndBindsTheReviewedOriginalToBusinessKnowledge() throws Exception {
+        String remoteId = "word-original-attachment";
+        String title = "collector-seed-" + remoteId;
+        byte[] word;
+        try (var document = new org.apache.poi.xwpf.usermodel.XWPFDocument(); var bytes = new ByteArrayOutputStream()) {
+            document.createParagraph().createRun().setText("用于核对 Word 原件阅读、下载和同步的示例正文。");
+            document.write(bytes);
+            word = bytes.toByteArray();
+        }
+        var uploaded = body(mvc.perform(multipart("/api/materials/upload")
+                .file(new MockMultipartFile("file", "示例原件.docx",
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document", word))
+                .param("title", title).with(user("collector").roles("ADMIN")).with(csrf())));
+        String material = "/api/materials/" + uploaded.path("materialId").asText();
+        mvc.perform(get(material + "/original").param("preview", "true").with(user("reviewer").roles("REVIEWER")))
+                .andExpect(status().isOk()).andExpect(content().contentType("text/plain;charset=UTF-8"))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("示例正文")));
+        mvc.perform(get(material + "/original").with(user("reviewer").roles("REVIEWER")))
+                .andExpect(status().isOk()).andExpect(content().bytes(word));
+        postBody(material + "/decision", Map.of("revision", 1, "approved", true, "sourceAbstract", "Word 示例文献摘要。"));
+        var draft = postBody(material + "/drafts", Map.of("typeCode", "17", "knowledgeClass", "170506", "useAi", false));
+        String id = draft.path("id").asText();
+        String endpoint = "/api/knowledge/" + id;
+        var pending = postBody(endpoint + "/submit", Map.of("revision", draft.path("revision").asInt()));
+        var approved = compareAndApprove(endpoint, pending.path("revision").asInt(), "CREATE");
+        postBody(endpoint + "/sync", Map.of("revision", approved.path("revision").asInt()));
+        await(endpoint, "knowledge", "SYNCED");
+        var receipt = getBody(endpoint + "/sync-receipt");
+        assertThat(receipt.path("attachmentMatches").asBoolean()).isTrue();
+        assertThat(receipt.path("pdfMatches").isNull()).isTrue();
+        String path = BUSINESS_AFFIXES.get(remoteId).getFirst();
+        assertThat(path).endsWith(".docx");
+        assertThat(REMOTE_FILES.get(path)).isEqualTo(word);
+        var row = BUSINESS_RECORDS.get(remoteId);
+        assertThat(WIRE.readTree(row.get("content")).path("content").path("references").asText())
+                .contains("<a", path, "target=\"_blank\"");
+
+        // Simulate a word record synchronized before originals were bound.
+        var layout = (com.fasterxml.jackson.databind.node.ObjectNode) WIRE.readTree(row.get("content"));
+        layout.withObjectProperty("content").remove("references");
+        row.put("content", layout.toString());
+        BUSINESS_AFFIXES.put(remoteId, List.of());
+        var version = getBody(endpoint + "/sync-versions").path("rows").get(0).path("id").asText();
+        var baseline = (com.fasterxml.jackson.databind.node.ObjectNode) getBody(endpoint + "/sync-versions/" + version).path("after");
+        baseline.put("content", layout.toString());
+        baseline.putArray("attachments");
+        store.db().sql("UPDATE mc_sync_version SET after_json=:body WHERE id=:id")
+                .param("body", baseline.toString(), java.sql.Types.CLOB).param("id", version).update();
+        assertThat(getBody(endpoint + "/sync-receipt").path("attachmentMatches").asBoolean()).isFalse();
+        int revision = currentRevision(endpoint);
+        mvc.perform(post(endpoint + "/word-attachment").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("revision", revision)))
+                .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isForbidden());
+        var fixed = adminPost(endpoint + "/word-attachment", Map.of("revision", revision));
+        assertThat(fixed.path("versionNo").asInt()).isEqualTo(2);
+        assertThat(fixed.path("businessId").asText()).isEqualTo(remoteId);
+        assertThat(fixed.path("enabled").asText()).isEqualTo("0");
+        assertThat(fixed.path("publication").asText()).isEqualTo("0");
+        assertThat(BUSINESS_AFFIXES.get(remoteId)).containsExactly(path);
+        assertThat(getBody(endpoint + "/sync-receipt").path("attachmentMatches").asBoolean()).isTrue();
+        assertThat(adminPost(endpoint + "/word-attachment", Map.of("revision", currentRevision(endpoint)))
+                .path("versionNo").asInt()).isEqualTo(2);
+    }
+
+    @Test
     void omitsGenericIndexerLabelFromPdfCitation() {
         var material = new Records.Material("source-test", "fingerprint", "sha256", "示例指南", "PDF", "示例指南.pdf",
                 "application/pdf", 1, "https://example.org/source", null, "中华医学会核医学分会", "CNKI",
@@ -559,6 +624,9 @@ class WorkflowIntegrationTest {
         assertThat(preview.getHeader("X-Frame-Options")).isEqualTo("SAMEORIGIN");
         assertThat(preview.getContentType()).isEqualTo("application/pdf");
         assertThat(preview.getContentAsByteArray()).isEqualTo(pdf);
+        mvc.perform(get("/api/materials/{id}/original", material).param("preview", "true").header("Range", "bytes=0-4")
+                .with(user("reviewer").roles("REVIEWER")))
+                .andExpect(status().isPartialContent()).andExpect(content().bytes("%PDF-".getBytes(StandardCharsets.US_ASCII)));
         String pages = "/api/materials/" + material + "/pdf-preview";
         assertThat(getBody(pages).path("pages").asInt()).isOne();
         var page = mvc.perform(get(pages + "/1").with(user("reviewer").roles("REVIEWER")))

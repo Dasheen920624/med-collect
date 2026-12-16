@@ -10,7 +10,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** Repairs the generated PDF link of a collector-owned record through the attachment API. */
+/** Repairs the original attachment of a collector-owned record through the attachment API. */
 @Service
 class BusinessPdfLinks {
     private final Store store;
@@ -37,24 +37,28 @@ class BusinessPdfLinks {
     record Result(String businessId, String fileName, String href, String enabled, String publication, int versionNo) {}
 
     Result repair(String id, int revision, String actor) {
+        return withWriter(() -> repairWithLease(id, revision, actor));
+    }
+
+    Result addMissingWord(String id, int revision, String actor) {
+        return withWriter(() -> addWordWithLease(id, revision, actor));
+    }
+
+    private Result withWriter(java.util.function.Supplier<Result> action) {
         if (!cdss.writeEnabled()) throw conflict("服务端尚未启用 4.23 同步");
         var lease = id();
         if (!reviews.claimWriter(lease,Duration.ofMinutes(4).toMillis()))
             throw conflict("4.23 正在办理另一条知识，请稍后重试");
         try {
-            return repairWithLease(id,revision,actor);
+            return action.get();
         } finally {
             reviews.releaseWriter(lease);
         }
     }
 
     private Result repairWithLease(String id, int revision, String actor) {
-        var draft = store.knowledge(id);
-        if (draft.status()!=Records.KnowledgeStatus.SYNCED || draft.revision()!=revision || "SKIPPED".equals(draft.syncPhase()))
-            throw conflict("请选择当前已写入的知识版本");
+        var draft = currentSynced(id, revision);
         var remote = draft.remoteId();
-        origins.requireOwned(remote);
-        if (!reviews.latestSyncedVersion(draft)) throw conflict("请从最新业务版本办理");
         var material = store.requireActive(store.material(draft.materialId()));
         if (!material.pdf()) throw conflict("该知识没有可核验的采集 PDF");
         var category = workflow.schema(draft).category();
@@ -76,10 +80,8 @@ class BusinessPdfLinks {
         String name = CdssClient.pdfFileName(path);
         ObjectNode actual = before;
         if (!path.equals(previousPath) || !business.nativePdfPreview(before,path,name)) {
-            byte[] original = store.bytes(material);
-            if (!material.sha256().equals(sha(original))) throw conflict("采集端原件指纹发生变化");
             if (!path.equals(previousPath) && !material.sha256().equals(cdss.pdfChecksum(path))) {
-                cdss.uploadPdf(id,store.displayFileName(material),original);
+                cdss.uploadOriginal(id, store.displayFileName(material), material, store.verifiedOriginal(material));
             }
             if (!material.sha256().equals(cdss.pdfChecksum(path)))
                 throw new CdssClient.RemoteFailure("4.23 新预览地址的 PDF 指纹与原件不符");
@@ -101,16 +103,81 @@ class BusinessPdfLinks {
         if (before==actual && (!attachmentId.equals(versionBefore.path("attachments").path(0).path("id").asText())
                 || oldPath.isBlank() || !oldPath.equals(business.matchingOriginalPath(versionBefore,material))))
             throw conflict("请先核对历史附件和当前预览原件的对应关系");
-        ObjectNode verified = actual;
+        store.verifiedOriginal(material);
+        recordRepair(draft, versionBefore, actual, oldPath, path, "PDF 原件链接", "BUSINESS_PDF_PREVIEW_REPAIRED", actor);
+        return result(actual,remote,name,path,saved.versionNo()+1);
+    }
+
+    private Result addWordWithLease(String id, int revision, String actor) {
+        var draft = currentSynced(id, revision);
+        String remote = draft.remoteId();
+        var material = store.requireActive(store.material(draft.materialId()));
+        if (!material.word()) throw conflict("该知识没有可补绑的 Word 原件");
+        var category = workflow.schema(draft).category();
+        var saved = reviews.savedVersion(draft).orElseThrow(() -> conflict("缺少已同步版本"));
+        var baseline = versionSnapshot(saved.afterJson());
+        var before = business.snapshot(remote, category);
+        if (!business.targetCategory(before, draft, category) || !BusinessKnowledge.metadataEditable(before)
+                || !business.sameOutsidePdfLinks(baseline, before))
+            throw conflict("请核对最新业务内容。仅可补绑类别有效、停用、未发布且未锁定的采集知识");
+
+        String displayName = store.displayFileName(material);
+        String path = CdssClient.namedOriginalPath(id, displayName, material.sha256(), material.formatCode());
+        String name = CdssClient.pdfFileName(path);
+        String attachmentId = id.replace("-", "");
+        var original = store.verifiedOriginal(material);
+        ObjectNode actual = before;
+        if (before.path("attachments").isEmpty()) {
+            if (!baseline.path("attachments").isEmpty() || !business.emptyAttachmentSection(before)
+                    || !business.emptyAttachmentSection(baseline))
+                throw conflict("已有附件或参考文献需要保留，请在知识修订中核对原件");
+            if (!material.sha256().equals(cdss.attachmentChecksum(path, false))) {
+                cdss.uploadOriginal(id, displayName, material, original);
+            }
+            if (!material.sha256().equals(cdss.attachmentChecksum(path, false)))
+                throw new CdssClient.RemoteFailure("4.23 上传的 Word 文件校验值与原件不符");
+            if (!before.equals(business.snapshot(remote, category))) throw conflict("4.23 状态已变化，请重新核对");
+            cdss.bindAttachment(remote, path, name, attachmentId);
+            actual = business.snapshot(remote, category);
+        }
+        if (!business.sameOutsidePdfLinks(before, actual) || !verifiedWordLink(actual, path, name, attachmentId, material.sha256()))
+            throw conflict("4.23 原件、正文或状态与补绑要求不符，请核对附件与同步记录");
+        if (completeWordLink(baseline, path, name, attachmentId)) return result(actual, remote, name, path, saved.versionNo());
+        if (!baseline.path("attachments").isEmpty()) throw conflict("已有同步版本的附件与当前记录不符");
+        recordRepair(draft, baseline, actual, "", path, "Word 原件链接", "BUSINESS_WORD_ATTACHED", actor);
+        return result(actual, remote, name, path, saved.versionNo() + 1);
+    }
+
+    private boolean completeWordLink(ObjectNode snapshot, String path, String name, String attachmentId) {
+        var bound = snapshot.path("attachments").path(0);
+        return snapshot.path("attachments").size() == 1 && path.equals(bound.path("path").asText())
+                && name.equals(bound.path("name").asText()) && attachmentId.equals(bound.path("id").asText())
+                && business.attachmentReferencesOnly(snapshot, true) && business.nativePdfPreview(snapshot, path, name);
+    }
+
+    private boolean verifiedWordLink(ObjectNode snapshot, String path, String name, String attachmentId, String sha256) {
+        return completeWordLink(snapshot, path, name, attachmentId) && sha256.equals(cdss.attachmentChecksum(path, false));
+    }
+
+    private Records.Knowledge currentSynced(String id, int revision) {
+        var draft = store.knowledge(id);
+        if (draft.status() != Records.KnowledgeStatus.SYNCED || draft.revision() != revision || "SKIPPED".equals(draft.syncPhase()))
+            throw conflict("请选择当前已写入的知识版本");
+        origins.requireOwned(draft.remoteId());
+        if (!reviews.latestSyncedVersion(draft)) throw conflict("请从最新业务版本办理");
+        return draft;
+    }
+
+    private void recordRepair(Records.Knowledge draft, ObjectNode before, ObjectNode after, String oldPath, String path,
+                              String label, String event, String actor) {
         transactions.executeWithoutResult(status -> {
             changed(store.db().sql("""
                     UPDATE mc_knowledge SET attachment_url=:path, revision=revision+1
                     WHERE id=:id AND remote_id=:remote AND revision=:revision AND status='SYNCED'
-                    """).param("path",path).param("id",id).param("remote",remote).param("revision",revision).update());
-            reviews.recordPdfLinkVersion(draft,versionBefore,verified,oldPath,path,actor);
-            store.event("KNOWLEDGE",id,"BUSINESS_PDF_PREVIEW_REPAIRED",actor,remote);
+                    """).param("path",path).param("id",draft.id()).param("remote",draft.remoteId()).param("revision",draft.revision()).update());
+            reviews.recordOriginalLinkVersion(draft,before,after,label,oldPath,path,actor);
+            store.event("KNOWLEDGE",draft.id(),event,actor,draft.remoteId());
         });
-        return result(actual,remote,name,path,saved.versionNo()+1);
     }
 
     private ObjectNode versionSnapshot(String source) {

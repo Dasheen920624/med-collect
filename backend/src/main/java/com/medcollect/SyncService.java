@@ -97,9 +97,10 @@ class SyncService {
             String remoteId = knowledge.remoteId();
             if (remoteId == null || CREATE_RECEIVED.equals(knowledge.syncPhase())) remoteId = saveRecord(knowledge, material, schema, approval, token, actor);
             else if (!business.targetCategory(business.snapshot(remoteId,schema.category()), knowledge, schema.category())) categoryChanged(knowledge);
-            if (material.pdf()) {
-                syncPdf(owned(id, token), material, remoteId, token, actor);
-                ensureReadablePdfReferences(id, material, remoteId, schema.category(), token);
+            if (material.businessAttachment()) {
+                syncOriginal(owned(id, token), material, remoteId, token, actor, null);
+                ensureReadableOriginalReferences(id, material, remoteId, schema.category(), token);
+                if (material.word()) restoreNewWordReferences(knowledge, material, schema, remoteId);
             }
             ObjectNode actual = business.snapshot(remoteId, schema.category());
             business.verifyCreated(knowledge, material, actual, true, legacyCreation(id));
@@ -208,6 +209,9 @@ class SyncService {
             return;
         }
         origins.requireOwned(remoteId);
+        if (material.word() && !plan.uploadOriginal() && business.matchingOriginalPath(current, material) == null) {
+            throw new BusinessKnowledge.ReviewChanged("业务知识缺少 Word 原件，请重新核对同步差异并审核");
+        }
         if (knowledge.syncPhase() == null || "UPDATE_POSTING".equals(knowledge.syncPhase())) {
             if (!business.matchesUpdate(plan, current, false)) {
                 if (!plan.baseline().equals(BusinessKnowledge.fingerprint(current))) {
@@ -239,15 +243,15 @@ class SyncService {
             String path = file.path("path").asText();
             return business.nativePdfPreview(plan.before(),path,CdssClient.pdfFileName(path));
         })) current = refreshNativePdfPreviews(remoteId,schema.category(),current);
-        if (!business.matchesUpdate(plan, current, plan.uploadPdf())) {
+        if (!business.matchesUpdate(plan, current, plan.uploadOriginal())) {
             throw new CdssClient.RemoteFailure("4.23 当前内容与已审核版本不一致，请核对业务详情");
         }
         if (plan.metadataCorrection()) {
             complete(id, token, actor, remoteId, approval, current, false);
             return;
         }
-        if (plan.uploadPdf()) {
-            syncPdf(owned(id, token), material, remoteId, token, actor, plan.replacementAttachmentId());
+        if (plan.uploadOriginal()) {
+            syncOriginal(owned(id, token), material, remoteId, token, actor, plan.replacementAttachmentId());
             current = business.snapshot(remoteId, schema.category());
             if (!business.matchesUpdate(plan, current, true)) {
                 throw new CdssClient.RemoteFailure("4.23 附件写入期间业务正文发生变化，请核对业务详情");
@@ -261,30 +265,25 @@ class SyncService {
                 }
             }
         }
-        current = ensureReadablePdfReferences(id, material, remoteId, schema.category(), token);
+        current = ensureReadableOriginalReferences(id, material, remoteId, schema.category(), token);
         if (!business.receipt(knowledge,material,current,plan).verified()) {
-            throw new CdssClient.RemoteFailure("4.23 回读的标题、类别、摘要或 PDF 与已审核更新不一致");
+            throw new CdssClient.RemoteFailure("4.23 回读的标题、类别、摘要或原件与已审核更新不一致");
         }
         complete(id, token, actor, remoteId, approval, current, false);
     }
 
-    private void syncPdf(Knowledge knowledge, Material material, String remoteId, String token, String actor) {
-        syncPdf(knowledge,material,remoteId,token,actor,null);
-    }
-
-    private void syncPdf(Knowledge knowledge, Material material, String remoteId, String token, String actor, String replacementId) {
+    private void syncOriginal(Knowledge knowledge, Material material, String remoteId, String token, String actor, String replacementId) {
         origins.requireOwned(remoteId);
         if ("ATTACHED".equals(knowledge.syncPhase())) return;
         String displayName = store.displayFileName(material);
-        String namedPath = CdssClient.namedPdfPath(knowledge.id(),displayName,material.sha256());
+        String namedPath = CdssClient.namedOriginalPath(knowledge.id(), displayName, material.sha256(), material.formatCode());
         String attachment = knowledge.attachmentUrl();
         if (attachment == null) {
-            byte[] original = store.bytes(material);
-            attachment = cdss.uploadPdf(knowledge.id(),displayName,original);
+            attachment = cdss.uploadOriginal(knowledge.id(), displayName, material, store.verifiedOriginal(material));
             checkpoint(knowledge.id(), token, actor, "UPLOADED", remoteId, attachment);
         }
-        if (!material.sha256().equals(cdss.pdfChecksum(attachment))) {
-            throw new CdssClient.RemoteFailure("4.23 上传的 PDF 校验值与原件不符，未确认附件绑定");
+        if (!material.sha256().equals(cdss.attachmentChecksum(attachment, material.pdf()))) {
+            throw new CdssClient.RemoteFailure("4.23 上传的文件校验值与原件不符，未确认附件绑定");
         }
         if (!cdss.hasAttachment(remoteId, attachment)) {
             String attachmentId = knowledge.id().replace("-", "");
@@ -303,15 +302,22 @@ class SyncService {
         checkpoint(knowledge.id(), token, actor, "ATTACHED", remoteId, attachment);
     }
 
-    private ObjectNode ensureReadablePdfReferences(String id, Material material, String remoteId,
+    private void restoreNewWordReferences(Knowledge draft, Material material, KnowledgeTemplates.Schema schema, String remoteId) {
+        var current = business.snapshot(remoteId, schema.category());
+        String approved = business.createForm(draft, material, schema).get("content");
+        String restored = business.restoreReferences(approved, current);
+        if (restored != null) cdss.update(remoteId, business.attachmentReferenceForm(current, schema.category(), restored));
+    }
+
+    private ObjectNode ensureReadableOriginalReferences(String id, Material material, String remoteId,
                                                    KnowledgeTemplates.Category category, String token) {
         Knowledge draft = owned(id, token);
         ObjectNode current = business.snapshot(remoteId, category);
         String originalPath = draft.attachmentUrl();
-        if (originalPath == null && material.pdf()) originalPath = business.matchingOriginalPath(current, material);
+        if (originalPath == null && material.businessAttachment()) originalPath = business.matchingOriginalPath(current, material);
         String displayName = store.displayFileName(material);
         if (originalPath != null && CdssClient.pdfFileName(originalPath)
-                .equals(CdssClient.pdfFileName(CdssClient.namedPdfPath(id,displayName,material.sha256())))) {
+                .equals(CdssClient.pdfFileName(CdssClient.namedOriginalPath(id, displayName, material.sha256(), material.formatCode())))) {
             displayName = CdssClient.pdfFileName(originalPath);
         }
         String content = business.readableAttachmentContent(current, originalPath, displayName);
@@ -319,7 +325,7 @@ class SyncService {
             cdss.update(remoteId, business.attachmentReferenceForm(current, category, content));
             current = business.snapshot(remoteId, category);
             if (business.readableAttachmentContent(current, originalPath, displayName) != null) {
-                throw new CdssClient.RemoteFailure("4.23 未保留中文 PDF 显示名称和原件链接");
+                throw new CdssClient.RemoteFailure("4.23 未保留中文显示名称和原件链接");
             }
         }
         return refreshNativePdfPreviews(remoteId,category,current);
@@ -363,7 +369,7 @@ class SyncService {
     private Boolean originalMatches(Material material) {
         if ("METADATA".equals(material.formatCode())) return null;
         try {
-            store.bytes(material);
+            store.verifiedOriginal(material);
             return true;
         } catch (ResponseStatusException e) {
             return false;

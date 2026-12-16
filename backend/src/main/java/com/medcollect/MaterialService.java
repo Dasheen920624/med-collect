@@ -3,6 +3,8 @@ package com.medcollect;
 import static com.medcollect.Records.*;
 import static com.medcollect.Support.*;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.sql.Types;
 import java.util.HashMap;
 import java.util.List;
@@ -10,10 +12,12 @@ import java.util.Locale;
 import java.util.Map;
 
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.server.ResponseStatusException;
 
 @Service
 class MaterialService {
@@ -28,7 +32,20 @@ class MaterialService {
     }
 
     Registration register(Acquired input, String actor, String runId, String observation, String selectedType, String sourceId) {
-        String sha256 = sha(input.bytes());
+        String sha256;
+        long size;
+        if (input.file() == null) {
+            sha256 = sha(input.bytes());
+            size = input.bytes().length;
+        } else {
+            try (var file = Files.newInputStream(input.file())) {
+                size = Files.size(input.file());
+                sha256 = sha(file, DocumentReader.MAX_PDF_BYTES);
+            } catch (IOException e) {
+                throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                        "暂时无法读取待入库的 PDF", e);
+            }
+        }
         String identity = trim(input.sourceUrl());
         boolean business = CaptureIdentity.business(input.sourceName(), input.externalRef());
         boolean comparable = CaptureIdentity.comparableFile(input.formatCode(), input.sourceName(), input.externalRef());
@@ -64,7 +81,7 @@ class MaterialService {
                         .addValue("id", id).addValue("fingerprint", fingerprint).addValue("sha", sha256)
                         .addValue("title", limit(input.title(), 400)).addValue("format", input.formatCode())
                         .addValue("file", input.fileName()).addValue("mime", input.mimeType())
-                        .addValue("bytes", input.bytes().length).addValue("captured", store.now())
+                        .addValue("bytes", size).addValue("captured", store.now())
                         .addValue("url", limit(input.sourceUrl(), 1000), Types.VARCHAR)
                         .addValue("fetched", limit(input.fetchedUrl(), 1000), Types.VARCHAR)
                         .addValue("source", limit(input.sourceName(), 160), Types.VARCHAR)

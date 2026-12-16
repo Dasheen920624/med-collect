@@ -11,6 +11,9 @@ import java.util.Map;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
+import org.springframework.core.io.ByteArrayResource;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.core.io.Resource;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
@@ -227,17 +230,28 @@ class CollectionController {
     }
 
     @GetMapping("/materials/{id}/original")
-    ResponseEntity<byte[]> original(@PathVariable String id, @RequestParam(defaultValue = "false") boolean preview) {
+    ResponseEntity<Resource> original(@PathVariable String id, @RequestParam(defaultValue = "false") boolean preview) {
         Material material = store.material(id);
+        if (preview && !material.pdf() && !"METADATA".equals(material.formatCode())) {
+            String text = store.extractedText(material);
+            String previewText = material.title() + "\n\n" + (Support.trim(text).isEmpty()
+                    ? "暂无可阅读的提取文本，请下载原件查看。" : "原件文字预览。可下载原件查看全文与排版。\n\n" + text);
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                    .contentType(new MediaType("text", "plain", StandardCharsets.UTF_8))
+                    .header("X-Content-Type-Options", "nosniff")
+                    .header("X-Frame-Options", "DENY")
+                    .body(new ByteArrayResource(previewText.getBytes(StandardCharsets.UTF_8)));
+        }
         boolean inline = preview && material.pdf();
         var disposition = (inline ? ContentDisposition.inline() : ContentDisposition.attachment())
                 .filename(store.displayFileName(material), StandardCharsets.UTF_8).build();
+        var file = new FileSystemResource(store.verifiedOriginal(material));
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
                 .contentType(inline ? MediaType.APPLICATION_PDF : MediaType.APPLICATION_OCTET_STREAM)
                 .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
                 .header("X-Content-Type-Options", "nosniff")
                 .header("X-Frame-Options", inline ? "SAMEORIGIN" : "DENY")
-                .body(store.bytes(material));
+                .body(file);
     }
 
     @PostMapping("/materials/{id}/decision")

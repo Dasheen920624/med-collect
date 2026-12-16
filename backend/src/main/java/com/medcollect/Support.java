@@ -4,6 +4,8 @@ import static org.springframework.http.HttpStatus.BAD_REQUEST;
 import static org.springframework.http.HttpStatus.CONFLICT;
 import static org.springframework.http.HttpStatus.NOT_FOUND;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -37,8 +39,25 @@ final class Support {
     static ResponseStatusException missing(String message) { return new ResponseStatusException(NOT_FOUND, message); }
 
     static String sha(byte[] bytes) {
+        return HexFormat.of().formatHex(sha256().digest(bytes));
+    }
+
+    static String sha(InputStream input, long maxBytes) throws IOException {
+        var digest = sha256();
+        byte[] buffer = new byte[64 * 1024];
+        long size = 0;
+        for (int read; (read = input.read(buffer)) != -1; ) {
+            size += read;
+            if (size > maxBytes) throw new IOException("原件超过允许的文件大小");
+            digest.update(buffer, 0, read);
+        }
+        if (size == 0) throw new IOException("原件为空");
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static MessageDigest sha256() {
         try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+            return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
         }

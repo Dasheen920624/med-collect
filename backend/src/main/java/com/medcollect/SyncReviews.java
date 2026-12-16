@@ -416,9 +416,9 @@ class SyncReviews {
                 approval.reviewer(),approval.approvedAt());
     }
 
-    void recordPdfLinkVersion(Knowledge draft, JsonNode before, JsonNode actual, String oldPath, String path, String actor) {
+    void recordOriginalLinkVersion(Knowledge draft, JsonNode before, JsonNode actual, String label, String oldPath, String path, String actor) {
         recordVersion(draft.id(),draft.remoteId(),id(),UPDATE,before,actual,
-                List.of(new BusinessKnowledge.Difference("PDF 原件链接",oldPath,path + "（新标签页）")),actor,store.now());
+                List.of(new BusinessKnowledge.Difference(label,oldPath,path + "（新标签页）")),actor,store.now());
     }
 
     private void recordVersion(String knowledgeId, String remoteId, String versionId, BusinessKnowledge.Operation operation,

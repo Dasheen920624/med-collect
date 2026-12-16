@@ -3,6 +3,7 @@ package com.medcollect;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -40,6 +41,10 @@ class OriginalFiles {
     }
 
     String write(String materialId, String format, byte[] bytes, String extracted) throws IOException {
+        return write(materialId, format, bytes, null, extracted);
+    }
+
+    String write(String materialId, String format, byte[] bytes, Path source, String extracted) throws IOException {
         if (!MATERIAL_ID.matcher(materialId).matches()) throw new IOException("Invalid material ID");
         String prefix = materialId.substring(0, 2);
         String fileName = "original." + extension(format);
@@ -51,7 +56,8 @@ class OriginalFiles {
         if (!Files.isDirectory(shard, NOFOLLOW_LINKS)) throw new IOException("Invalid original storage directory");
         Path destination = shard.resolve(materialId);
         if (Files.exists(destination, NOFOLLOW_LINKS)) {
-            if (!Arrays.equals(read(relative), bytes) || !Objects.equals(text(relative), text)) {
+            boolean same = source == null ? Arrays.equals(read(relative), bytes) : Files.mismatch(original(relative), source) == -1;
+            if (!same || !Objects.equals(text(relative), text)) {
                 throw new IOException("Stored files do not match material " + materialId);
             }
             return relative;
@@ -59,10 +65,15 @@ class OriginalFiles {
 
         Path stage = Files.createTempDirectory(shard, ".original-");
         try {
-            writeFile(stage.resolve(fileName), bytes);
+            Path stagedOriginal = stage.resolve(fileName);
+            if (source == null) writeFile(stagedOriginal, bytes);
+            else {
+                Files.copy(source, stagedOriginal);
+                syncFile(stagedOriginal);
+            }
             if (text != null) writeFile(stage.resolve(EXTRACTED_TEXT), text.getBytes(StandardCharsets.UTF_8));
             syncDirectory(stage);
-            Files.move(stage, destination, ATOMIC_MOVE);
+            commitDirectory(stage, destination);
             syncDirectory(shard);
             syncDirectory(base);
         } finally {
@@ -73,8 +84,9 @@ class OriginalFiles {
 
     byte[] read(String relative) throws IOException {
         try (var file = Files.newInputStream(original(relative))) {
-            byte[] bytes = file.readNBytes(DocumentReader.MAX_BYTES + 1);
-            if (bytes.length == 0 || bytes.length > DocumentReader.MAX_BYTES) {
+            int maxBytes = relative.endsWith(".pdf") ? DocumentReader.MAX_PDF_BYTES : DocumentReader.MAX_BYTES;
+            byte[] bytes = file.readNBytes(maxBytes + 1);
+            if (bytes.length == 0 || bytes.length > maxBytes) {
                 throw new IOException("Stored original has an invalid size");
             }
             return bytes;
@@ -102,7 +114,7 @@ class OriginalFiles {
         deleteFiles(file.getParent(), file.getFileName().toString());
     }
 
-    private Path original(String relative) throws IOException {
+    Path original(String relative) throws IOException {
         if (relative == null || !STORAGE_PATH.matcher(relative).matches()) {
             throw new IOException("Invalid original storage path");
         }
@@ -123,8 +135,29 @@ class OriginalFiles {
 
     private static void writeFile(Path file, byte[] bytes) throws IOException {
         Files.write(file, bytes, CREATE_NEW, WRITE);
+        syncFile(file);
+    }
+
+    private static void syncFile(Path file) throws IOException {
         try (var channel = FileChannel.open(file, WRITE)) {
             channel.force(true);
+        }
+    }
+
+    private static void commitDirectory(Path stage, Path destination) throws IOException {
+        for (int attempt = 0; ; attempt++) {
+            try {
+                Files.move(stage, destination, ATOMIC_MOVE);
+                return;
+            } catch (AccessDeniedException e) {
+                // Windows file scanners can hold the just-written staging directory briefly.
+                if (attempt >= 3 || !System.getProperty("os.name", "").startsWith("Windows")) throw e;
+                try { Thread.sleep(50L * (attempt + 1)); }
+                catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("保存原件时操作已中断", interrupted);
+                }
+            }
         }
     }
 

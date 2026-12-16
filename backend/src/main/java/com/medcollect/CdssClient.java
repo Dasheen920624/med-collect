@@ -2,8 +2,9 @@ package com.medcollect;
 
 import static com.medcollect.Support.*;
 
-import java.io.ByteArrayOutputStream;
+import java.io.BufferedInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.Socket;
 import java.net.URI;
 import java.util.ArrayList;
@@ -12,6 +13,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.KeyFactory;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
@@ -155,34 +157,46 @@ class CdssClient {
         throw new RemoteFailure("同名候选过多，请在 4.23 核对同步标识");
     }
 
-    String uploadPdf(String draftId, String displayName, byte[] bytes) {
+    String uploadOriginal(String draftId, String displayName, Records.Material material, Path file) {
         String boundary = "medcollect-" + id();
-        var body = new ByteArrayOutputStream(bytes.length + 1000);
-        String expected = namedPdfPath(draftId, displayName, sha(bytes));
+        String expected = namedOriginalPath(draftId, displayName, material.sha256(), material.formatCode());
         String directory = expected.substring("knowledgeAffix/".length(), expected.lastIndexOf('/'));
         String fileName = pdfFileName(expected);
-        body.writeBytes(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"knowledgeClassName\""
+        String prefix = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"knowledgeClassName\""
                 + "\r\n\r\n" + directory + "\r\n--" + boundary
                 + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + fileName
-                + "\"\r\nContent-Type: application/pdf\r\n\r\n").getBytes(StandardCharsets.UTF_8));
-        body.writeBytes(bytes);
-        body.writeBytes(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+                + "\"\r\nContent-Type: " + material.mimeType() + "\r\n\r\n";
+        HttpRequest.BodyPublisher body;
+        try {
+            body = HttpRequest.BodyPublishers.concat(HttpRequest.BodyPublishers.ofString(prefix),
+                    HttpRequest.BodyPublishers.ofFile(file), HttpRequest.BodyPublishers.ofString("\r\n--" + boundary + "--\r\n"));
+        } catch (IOException e) {
+            throw new RemoteFailure("采集端原件文件暂不可读取");
+        }
         JsonNode result = data(send("/upload?category=knowledge-affix", "multipart/form-data; boundary=" + boundary,
-                body.toByteArray(), token()));
+                body, token(), Duration.ofMinutes(2)));
         if (!expected.equals(result.path("url").asText().replaceFirst("^/", "")))
-            throw new RemoteFailure("4.23 未保留已校验的 PDF 目录和显示名称");
+            throw new RemoteFailure("4.23 未保留已校验的原件目录和显示名称");
         return expected;
     }
 
     static String namedPdfPath(String draftId, String displayName, String checksum) {
-        String name = trim(displayName).replaceFirst("(?i)\\.pdf$", "")
+        return namedOriginalPath(draftId, displayName, checksum, "PDF");
+    }
+
+    static String namedOriginalPath(String draftId, String displayName, String checksum, String format) {
+        if (!"PDF".equals(format) && !"DOCX".equals(format)) throw bad("该格式暂不支持作为业务知识附件");
+        String extension = "." + format.toLowerCase(Locale.ROOT);
+        String name = trim(displayName);
+        if (name.toLowerCase(Locale.ROOT).endsWith(extension)) name = name.substring(0, name.length() - extension.length());
+        name = name
                 .replace('[','［').replace(']','］').replace('+','＋').replace(';','；')
                 .replaceAll("[\\\\/:*?\"<>|&#%'\\p{C}]", " ").replaceAll("\\s+", " ")
                 .replaceFirst("^[. ]+", "").strip();
         int[] prefix = name.codePoints().limit(60).toArray(); // Fits a 255-byte filesystem name with the extension.
         name = new String(prefix, 0, prefix.length).replaceFirst("[. ]+$", "");
         if (name.isBlank()) name = "文献原件";
-        return "knowledgeAffix/MedCollect/" + java.util.UUID.fromString(draftId) + "-" + checksum + "/" + name + ".pdf";
+        return "knowledgeAffix/MedCollect/" + java.util.UUID.fromString(draftId) + "-" + checksum + "/" + name + extension;
     }
 
     static String pdfFileName(String path) {
@@ -218,10 +232,17 @@ class CdssClient {
     }
 
     String pdfChecksum(String path) {
-        try {
-            byte[] bytes = readAttachment(path);
-            if (bytes.length < 5 || !"%PDF-".equals(new String(bytes,0,5,StandardCharsets.US_ASCII))) return null;
-            return sha(bytes);
+        return attachmentChecksum(path, true);
+    }
+
+    String attachmentChecksum(String path, boolean pdf) {
+        try (var stream = new BufferedInputStream(openAttachment(path))) {
+            if (pdf) {
+                stream.mark(5);
+                if (!"%PDF-".equals(new String(stream.readNBytes(5), StandardCharsets.US_ASCII))) return null;
+                stream.reset();
+            }
+            return sha(stream, pdf ? DocumentReader.MAX_PDF_BYTES : DocumentReader.MAX_BYTES);
         } catch (IOException | RemoteFailure | org.springframework.web.server.ResponseStatusException e) {
             return null;
         }
@@ -244,16 +265,23 @@ class CdssClient {
     }
 
     byte[] readAttachment(String path) throws IOException {
+        try (var stream = openAttachment(path)) {
+            byte[] bytes = stream.readNBytes(DocumentReader.MAX_BYTES + 1);
+            if (bytes.length == 0 || bytes.length > DocumentReader.MAX_BYTES) throw bad("可导入的业务原件最大 20 MB");
+            return bytes;
+        }
+    }
+
+    private InputStream openAttachment(String path) throws IOException {
         var request=HttpRequest.newBuilder(URI.create(attachmentUrl(path))).timeout(Duration.ofSeconds(30))
                 .header("Authorization","Bearer "+token()).GET().build();
         try {
             var response=http.send(request,HttpResponse.BodyHandlers.ofInputStream());
-            try(var stream=response.body()) {
-                if(response.statusCode()!=200) throw new RemoteFailure("业务附件暂时不可读取，请核对 4.23 原件");
-                byte[] bytes=stream.readNBytes(DocumentReader.MAX_BYTES+1);
-                if(bytes.length==0 || bytes.length>DocumentReader.MAX_BYTES) throw bad("原件为空或超过 20 MB");
-                return bytes;
+            if (response.statusCode()!=200) {
+                response.body().close();
+                throw new RemoteFailure("业务附件暂时不可读取，请核对 4.23 原件");
             }
+            return response.body();
         } catch(InterruptedException ex) {
             Thread.currentThread().interrupt(); throw new RemoteFailure("读取 4.23 原件已中断");
         }
@@ -337,12 +365,16 @@ class CdssClient {
     }
 
     private JsonNode send(String path, String contentType, byte[] body, String token) {
+        return send(path, contentType, HttpRequest.BodyPublishers.ofByteArray(body), token, Duration.ofSeconds(40));
+    }
+
+    private JsonNode send(String path, String contentType, HttpRequest.BodyPublisher body, String token, Duration timeout) {
         var request = HttpRequest.newBuilder(URI.create(baseUrl(settings.cdssUrl()) + "/api" + path))
-                .timeout(Duration.ofSeconds(40)).header("Content-Type", contentType)
+                .timeout(timeout).header("Content-Type", contentType)
                 .header("Accept", "application/json").header("X-Requested-With", "XMLHttpRequest");
         if (token != null) request.header("Authorization", "Bearer " + token);
         try {
-            var response = http.send(request.POST(HttpRequest.BodyPublishers.ofByteArray(body)).build(),
+            var response = http.send(request.POST(body).build(),
                     HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() == 401 || response.statusCode() == 403) {
                 synchronized (this) {

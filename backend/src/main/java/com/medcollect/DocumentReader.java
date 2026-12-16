@@ -10,10 +10,12 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
 import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.io.IOUtils;
 import org.apache.pdfbox.text.PDFTextStripper;
 import org.apache.poi.ss.usermodel.DataFormatter;
 import org.apache.poi.ss.usermodel.WorkbookFactory;
@@ -27,6 +29,7 @@ import org.springframework.stereotype.Component;
 @Component
 class DocumentReader {
     static final int MAX_BYTES = 20 * 1024 * 1024;
+    static final int MAX_PDF_BYTES = 100 * 1024 * 1024;
     private static final int MAX_TEXT = 180_000;
     private static final Pattern ABSTRACT = Pattern.compile(
             "(?is)(?:^|\\R)\\h*(?:abstract\\b|摘\\h*要)\\h*[:：]?\\s*(.{30,7500}?)(?=\\R\\h*(?:key\\h*words?\\b|关键词|引言|introduction\\b|背景介绍)|\\z)");
@@ -34,6 +37,26 @@ class DocumentReader {
     Records.Acquired read(byte[] data, String name, String contentType, String sourceUrl,
                           String fetchedUrl, String sourceName, String givenTitle) {
         return read(data, name, contentType, sourceUrl, fetchedUrl, sourceName, givenTitle, false);
+    }
+
+    Records.Acquired readUploadedPdf(Path file, String name, String sourceUrl, String sourceName, String givenTitle) {
+        String fileName = safeName(name);
+        String title = fileName.replaceFirst("(?i)\\.pdf$", "");
+        if (!fileName.toLowerCase(Locale.ROOT).endsWith(".pdf")) fileName = safeName(fileName + ".pdf");
+        String authors = null;
+        String summary = null;
+        try (var pdf = Loader.loadPDF(file.toFile(), IOUtils.createTempFileOnlyStreamCache())) {
+            var info = pdf.getDocumentInformation();
+            title = withDefault(info.getTitle(), title);
+            authors = info.getAuthor();
+            summary = abstractFrom(pdfText(pdf, 4));
+        } catch (org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException ignored) {
+            // Keep password-protected originals available to reviewers for download.
+        } catch (IOException | IllegalArgumentException e) {
+            throw bad("PDF 原件无法读取，请核对文件是否完整");
+        }
+        return new Records.Acquired(limit(withDefault(givenTitle, title), 400), "PDF", fileName, "application/pdf",
+                sourceUrl, null, sourceName, authors, null, null, null, summary, null, null, null, file);
     }
 
     Records.Acquired readDownloaded(byte[] data, String name, String contentType, String sourceUrl,
@@ -156,6 +179,14 @@ class DocumentReader {
         }
     }
 
+    String pdfForAnalysis(Path file) {
+        try (var pdf = Loader.loadPDF(file.toFile(), IOUtils.createTempFileOnlyStreamCache())) {
+            return limit(pdfText(pdf, 40), 42_000);
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
     static String compactText(String text) {
         return text.replaceAll("(?U)\\s+", "");
     }
@@ -168,16 +199,24 @@ class DocumentReader {
         }
     }
 
-    KnowledgeCitations.Suggestion pdfCitation(Records.Material material, byte[] data) {
-        try (var pdf = Loader.loadPDF(data)) {
+    PdfAnalysis.Selection pdfForAnalysis(Path file, ParseScope scope) {
+        try (var pdf = Loader.loadPDF(file.toFile(), IOUtils.createTempFileOnlyStreamCache())) {
+            return PdfAnalysis.select(pdf, scope);
+        } catch (IOException e) {
+            return new PdfAnalysis.Selection(java.util.List.of(), scope.names(), java.util.List.of());
+        }
+    }
+
+    KnowledgeCitations.Suggestion pdfCitation(Records.Material material, Path file) {
+        try (var pdf = Loader.loadPDF(file.toFile(), IOUtils.createTempFileOnlyStreamCache())) {
             return KnowledgeCitations.suggest(material, PdfAnalysis.pages(pdf, false, PdfAnalysis.CITATION_PAGES));
         } catch (IOException e) {
             return KnowledgeCitations.EMPTY;
         }
     }
 
-    String pdfForClassifying(byte[] data) {
-        try (var pdf = Loader.loadPDF(data)) {
+    String pdfForClassifying(Path file) {
+        try (var pdf = Loader.loadPDF(file.toFile(), IOUtils.createTempFileOnlyStreamCache())) {
             return limit(PdfAnalysis.pages(pdf, false, 4).stream().map(PdfAnalysis.Page::text)
                     .collect(java.util.stream.Collectors.joining("\n")), 8_000);
         } catch (IOException e) {
@@ -185,8 +224,8 @@ class DocumentReader {
         }
     }
 
-    int pdfPageCount(byte[] data) {
-        try (var pdf = Loader.loadPDF(data)) {
+    int pdfPageCount(Path file) {
+        try (var pdf = Loader.loadPDF(file.toFile(), IOUtils.createTempFileOnlyStreamCache())) {
             return pdf.getNumberOfPages();
         } catch (IOException e) {
             throw bad("无法核对原件的 PDF 页数");

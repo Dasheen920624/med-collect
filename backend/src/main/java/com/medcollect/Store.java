@@ -4,6 +4,8 @@ import static com.medcollect.Records.*;
 import static com.medcollect.Support.*;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Types;
 import java.time.Clock;
 import java.util.List;
@@ -139,7 +141,7 @@ class Store {
     void saveOriginal(String materialId, Acquired input) {
         String path;
         try {
-            path = originals.write(materialId, input.formatCode(), input.bytes(),
+            path = originals.write(materialId, input.formatCode(), input.bytes(), input.file(),
                     "PDF".equals(input.formatCode()) ? null : input.rawText());
         } catch (IOException e) {
             log.error("Could not store original for material {}", materialId, e);
@@ -167,6 +169,22 @@ class Store {
                 throw new IOException("Original checksum or size differs from the material record");
             }
             return bytes;
+        } catch (IOException e) {
+            log.error("Could not read original for material {}", material.id(), e);
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "原件文件暂不可读取", e);
+        }
+    }
+
+    Path verifiedOriginal(Material material) {
+        try {
+            var path = originals.original(originalPath(material.id()));
+            int max = material.pdf() ? DocumentReader.MAX_PDF_BYTES : DocumentReader.MAX_BYTES;
+            try (var input = Files.newInputStream(path)) {
+                if (Files.size(path) != material.sizeBytes() || !sha(input, max).equalsIgnoreCase(material.sha256())) {
+                    throw new IOException("Original checksum or size differs from the material record");
+                }
+            }
+            return path;
         } catch (IOException e) {
             log.error("Could not read original for material {}", material.id(), e);
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "原件文件暂不可读取", e);

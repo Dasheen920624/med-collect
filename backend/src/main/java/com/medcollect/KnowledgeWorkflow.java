@@ -266,7 +266,7 @@ class KnowledgeWorkflow {
                                           BusinessCatalog.Option target, List<KnowledgeTemplates.ClassChoice> choices) {
         var scope = new ParseScope(trim(schema.knowledgeClass()),templates.className(schema),
                 selected == null ? null : selected.relation(),target);
-        var pdf = material.pdf() ? reader.pdfForAnalysis(store.bytes(material),scope) : null;
+        var pdf = material.pdf() ? reader.pdfForAnalysis(store.verifiedOriginal(material),scope) : null;
         String original = material.pdf() ? "" : trim(store.extractedText(material));
         if (original.isBlank() && (pdf == null || pdf.excerpts().isEmpty()) && trim(material.sourceAbstract()).isBlank()) {
             throw bad("未取得可读文字，请核验原件或手工录入摘要");
@@ -523,7 +523,7 @@ class KnowledgeWorkflow {
         Material material = store.requireActive(store.material(knowledge.materialId()));
         var registered = KnowledgeCitations.suggest(material, List.of());
         if (!registered.citation().isBlank() || !material.pdf()) return registered;
-        return reader.pdfCitation(material, store.bytes(material));
+        return reader.pdfCitation(material, store.verifiedOriginal(material));
     }
 
     boolean classificationEditable(Knowledge draft, Material material) {
@@ -549,7 +549,7 @@ class KnowledgeWorkflow {
     private ModelService.Classification suggestClass(Material material, KnowledgeTemplates.Category category,
                                                     List<KnowledgeTemplates.ClassChoice> choices, String targetName, String summary) {
         if (choices.isEmpty()) return null;
-        String original = material.pdf() ? reader.pdfForClassifying(store.bytes(material)) : store.extractedText(material);
+        String original = material.pdf() ? reader.pdfForClassifying(store.verifiedOriginal(material)) : store.extractedText(material);
         return model.classify(material,category,original,targetName,summary,choices);
     }
 
@@ -593,7 +593,7 @@ class KnowledgeWorkflow {
     private List<Integer> checkedPages(Material material, List<Integer> input) {
         if (input == null) return null;
         var pages = input.stream().distinct().sorted().toList();
-        if (!pages.isEmpty() && (!material.pdf() || pages.getLast() > reader.pdfPageCount(store.bytes(material)))) {
+        if (!pages.isEmpty() && (!material.pdf() || pages.getLast() > reader.pdfPageCount(store.verifiedOriginal(material)))) {
             throw bad("依据页码超出原件的 PDF 范围");
         }
         return pages;
@@ -714,7 +714,7 @@ class KnowledgeWorkflow {
             throw conflict("仅当前待人工审核的版本可发起预审核");
         }
         Material material = store.requireActive(store.material(draft.materialId()));
-        String text = material.pdf() ? reader.pdfForAnalysis(store.bytes(material)) : store.extractedText(material);
+        String text = material.pdf() ? reader.pdfForAnalysis(store.verifiedOriginal(material)) : store.extractedText(material);
         var result = model.review(draft, material, text);
         store.event("KNOWLEDGE", id, "AI_REVIEW", actor, "版本 " + revision + " · " + result.model() + " · "
                 + (result.findings().isEmpty() ? "未返回核对提示" : String.join(" / ", result.findings())));
