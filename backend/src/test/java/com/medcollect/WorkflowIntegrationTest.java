@@ -600,6 +600,9 @@ class WorkflowIntegrationTest {
 
     @Test
     void keepsPdfOriginalAndReconcilesInterruptedRemoteWrites() throws Exception {
+        JsonNode limits = getBody("/api/session").path("uploadLimits");
+        assertThat(limits.path("pdfBytes").asLong()).isEqualTo(4_294_967_296L);
+        assertThat(limits.path("otherBytes").asLong()).isEqualTo(20_971_520L);
         byte[] pdf = pdf();
         JsonNode uploaded = body(mvc.perform(multipart("/api/materials/upload")
                 .file(new MockMultipartFile("file", "synthetic.pdf", "application/pdf", pdf))
@@ -1967,7 +1970,7 @@ class WorkflowIntegrationTest {
             var material=store.material(result.path("materialId").asText());
             assertThat(material.externalRef()).startsWith("CDSS:31:"+LIBRARY_ARTICLE+":170103");
             assertThat(material.status()).isEqualTo(Records.MaterialStatus.PENDING);
-            assertThat(store.bytes(material)).isEqualTo("Native literature".getBytes(StandardCharsets.UTF_8));
+            assertThat(Files.readString(store.verifiedOriginal(material))).isEqualTo("Native literature");
         }
     }
 

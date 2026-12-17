@@ -532,7 +532,8 @@ watch(() => props.subjectId, () => {
     <button class="link" @click="openTool('usage')">使用记录</button>
     <button v-if="session.admin && moreRow && moreRow.parseState !== 'RUNNING'" class="link" @click="confirmRemoval([moreRow])">移除资料</button>
   </div>
-  <UploadOriginal v-if="uploadForm" :task-id="uploadForm.taskId" :directory="directory" @close="uploadForm = null" @notice="emit('notice',$event)" @complete="uploaded" />
+  <UploadOriginal v-if="uploadForm" :task-id="uploadForm.taskId" :directory="directory" :upload-limits="session.uploadLimits"
+    @close="uploadForm = null" @notice="emit('notice',$event)" @complete="uploaded" />
 
   <Knowledge v-if="item && detailMode==='results' && resultId" :session="session" :detail="resultId" :material-data="item"
     :initial-flow="flow" :start-review="startReview" :back-label="parseOnly?'返回解析列表':'返回原文列表'" :directory="directory"

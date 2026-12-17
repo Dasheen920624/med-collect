@@ -101,8 +101,8 @@ class BusinessPublication {
         if (!reviews.isGuideQualityRevision(draft) || trim(original.sourceUrl()).isEmpty())
             throw conflict("请先核对原始来源并同步已审核的指南修订稿");
         var saved = reviews.savedVersion(draft).orElseThrow(() -> conflict("缺少已审核同步版本"));
-        var checked = business.readback(draft, original, snapshot, null, saved,
-                original.sha256().equals(sha(store.bytes(original))));
+        store.verifiedOriginal(original);
+        var checked = business.readback(draft, original, snapshot, null, saved, true);
         workflow.validateBusinessValues(draft,true);
         if (!checked.receipt().verified() || !Boolean.TRUE.equals(checked.receipt().pdfMatches())
                 || !Boolean.TRUE.equals(checked.originalMatches()) || !checked.sourceMatches()

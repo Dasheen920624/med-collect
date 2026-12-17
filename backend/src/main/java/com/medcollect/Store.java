@@ -6,8 +6,12 @@ import static com.medcollect.Support.*;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.sql.Types;
 import java.time.Clock;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -24,6 +28,10 @@ import org.springframework.web.server.ResponseStatusException;
 
 @Repository
 class Store {
+    private record OriginalStamp(long bytes, FileTime modified, FileTime created, Object key, String checksum) {}
+    private final Map<Path, OriginalStamp> readableOriginals = Collections.synchronizedMap(new LinkedHashMap<>(64, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<Path, OriginalStamp> eldest) { return size() > 64; }
+    });
     private static final Logger log = LoggerFactory.getLogger(Store.class);
     private final Clock clock;
     private final JdbcClient db;
@@ -162,33 +170,44 @@ class Store {
                 .param("id", materialId).param("path", path).update();
     }
 
-    byte[] bytes(Material material) {
+    Path stagePdfUpload() throws IOException {
+        return Files.createTempFile(originals.uploadDirectory(), "medcollect-pdf-", ".pdf");
+    }
+
+    Path verifiedOriginal(Material material) {
+        return originalFile(material, false);
+    }
+
+    Path readableOriginal(Material material) {
+        return originalFile(material, true);
+    }
+
+    private Path originalFile(Material material, boolean reuseCheck) {
         try {
-            byte[] bytes = originals.read(originalPath(material.id()));
-            if (bytes.length != material.sizeBytes() || !sha(bytes).equalsIgnoreCase(material.sha256())) {
-                throw new IOException("Original checksum or size differs from the material record");
+            var path = originals.original(originalPath(material.id()));
+            long max = material.pdf() ? DocumentReader.MAX_PDF_BYTES : DocumentReader.MAX_BYTES;
+            var stamp = originalStamp(path, material);
+            if (stamp.bytes() <= 0 || stamp.bytes() > max || stamp.bytes() != material.sizeBytes()) {
+                throw new IOException("Original size differs from the material record");
             }
-            return bytes;
+            if (reuseCheck && stamp.equals(readableOriginals.get(path))) return path;
+            try (var input = Files.newInputStream(path)) {
+                if (!sha(input, max).equalsIgnoreCase(material.sha256()) || !stamp.equals(originalStamp(path, material))) {
+                    throw new IOException("Original checksum differs from the material record or the file changed during verification");
+                }
+            }
+            readableOriginals.put(path, stamp);
+            return path;
         } catch (IOException e) {
             log.error("Could not read original for material {}", material.id(), e);
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "原件文件暂不可读取", e);
         }
     }
 
-    Path verifiedOriginal(Material material) {
-        try {
-            var path = originals.original(originalPath(material.id()));
-            int max = material.pdf() ? DocumentReader.MAX_PDF_BYTES : DocumentReader.MAX_BYTES;
-            try (var input = Files.newInputStream(path)) {
-                if (Files.size(path) != material.sizeBytes() || !sha(input, max).equalsIgnoreCase(material.sha256())) {
-                    throw new IOException("Original checksum or size differs from the material record");
-                }
-            }
-            return path;
-        } catch (IOException e) {
-            log.error("Could not read original for material {}", material.id(), e);
-            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "原件文件暂不可读取", e);
-        }
+    private OriginalStamp originalStamp(Path path, Material material) throws IOException {
+        var attributes = Files.readAttributes(path, BasicFileAttributes.class);
+        return new OriginalStamp(attributes.size(), attributes.lastModifiedTime(), attributes.creationTime(),
+                attributes.fileKey(), material.sha256());
     }
 
     String extractedText(Material material) {

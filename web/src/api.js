@@ -26,20 +26,46 @@ export async function api(path, options = {}) {
     body = JSON.stringify(body)
   }
   const response = await fetch('/api' + path, { method, headers, body, signal:options.signal, credentials: 'same-origin' })
-  if ((response.ok && ['/business-catalog/refresh','/login','/logout'].includes(path)) || response.status === 401) catalog.clear()
-  if (response.status === 204) return null
+  if (response.status === 204) return resolveResponse(path, response.status, null)
   const result = response.headers.get('content-type')?.includes('json') ? await response.json() : null
-  if (!response.ok) {
-    if (response.status === 403) csrf = null
-    if (response.status === 401 && path !== '/session' && path !== '/login') {
+  return resolveResponse(path, response.status, result)
+}
+
+function resolveResponse(path, status, result) {
+  const ok = status >= 200 && status < 300
+  if ((ok && ['/business-catalog/refresh','/login','/logout'].includes(path)) || status === 401) catalog.clear()
+  if (!ok) {
+    if (status === 403) csrf = null
+    if (status === 401 && path !== '/session' && path !== '/login') {
       csrf = null
       window.dispatchEvent(new Event('medcollect:session-expired'))
     }
-    const error = new Error(businessText(result?.message) || (response.status === 401 ? '请登录后继续' : response.status === 403 ? '权限不足或会话已更新' : '请求失败（' + response.status + '）'))
-    error.status = response.status
+    const error = new Error(businessText(result?.message) || (status === 401 ? '请登录后继续' : status === 403 ? '权限不足或会话已更新' : '请求失败（' + status + '）'))
+    error.status = status
     throw error
   }
   return result
+}
+
+export async function uploadWithProgress(path, body, onProgress, onSent) {
+  csrf ||= await api('/csrf')
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest()
+    request.upload.addEventListener('progress', event => {
+      if (event.lengthComputable && event.total > 0) onProgress(event.loaded, event.total)
+    })
+    request.upload.addEventListener('load', onSent)
+    request.open('POST', '/api' + path)
+    request.responseType = 'json'
+    request.setRequestHeader(csrf.headerName, csrf.token)
+    request.addEventListener('load', () => {
+      try { resolve(resolveResponse(path, request.status, request.response)) }
+      catch (e) { reject(e) }
+    })
+    request.addEventListener('error', () => reject(new Error('上传连接中断，请重试')))
+    request.addEventListener('abort', () => reject(new Error('上传已取消')))
+    request.send(body)
+  })
 }
 
 export function list(path, filters, options) {

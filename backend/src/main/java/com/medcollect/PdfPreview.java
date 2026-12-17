@@ -35,7 +35,7 @@ class PdfPreview {
     private PDDocument open(String id) throws IOException {
         var material = store.material(id);
         if (!material.pdf()) throw Support.bad("该原件不是 PDF");
-        return Loader.loadPDF(store.verifiedOriginal(material).toFile(), IOUtils.createTempFileOnlyStreamCache());
+        return Loader.loadPDF(store.readableOriginal(material).toFile(), IOUtils.createTempFileOnlyStreamCache());
     }
 
     @GetMapping

@@ -40,6 +40,12 @@ class OriginalFiles {
         if (!Files.isWritable(root)) throw new IOException("Original storage is not writable");
     }
 
+    Path uploadDirectory() throws IOException {
+        Path directory = Files.createDirectories(root.toRealPath().resolve(".uploads"));
+        if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) throw new IOException("Invalid upload directory");
+        return directory;
+    }
+
     String write(String materialId, String format, byte[] bytes, String extracted) throws IOException {
         return write(materialId, format, bytes, null, extracted);
     }
@@ -56,7 +62,9 @@ class OriginalFiles {
         if (!Files.isDirectory(shard, NOFOLLOW_LINKS)) throw new IOException("Invalid original storage directory");
         Path destination = shard.resolve(materialId);
         if (Files.exists(destination, NOFOLLOW_LINKS)) {
-            boolean same = source == null ? Arrays.equals(read(relative), bytes) : Files.mismatch(original(relative), source) == -1;
+            Path existing = original(relative);
+            boolean same = source == null ? Files.size(existing) == bytes.length && Arrays.equals(Files.readAllBytes(existing), bytes)
+                    : Files.mismatch(existing, source) == -1;
             if (!same || !Objects.equals(text(relative), text)) {
                 throw new IOException("Stored files do not match material " + materialId);
             }
@@ -68,12 +76,12 @@ class OriginalFiles {
             Path stagedOriginal = stage.resolve(fileName);
             if (source == null) writeFile(stagedOriginal, bytes);
             else {
-                Files.copy(source, stagedOriginal);
+                moveAtomically(source, stagedOriginal);
                 syncFile(stagedOriginal);
             }
             if (text != null) writeFile(stage.resolve(EXTRACTED_TEXT), text.getBytes(StandardCharsets.UTF_8));
             syncDirectory(stage);
-            commitDirectory(stage, destination);
+            moveAtomically(stage, destination);
             syncDirectory(shard);
             syncDirectory(base);
         } finally {
@@ -82,22 +90,21 @@ class OriginalFiles {
         return relative;
     }
 
-    byte[] read(String relative) throws IOException {
-        try (var file = Files.newInputStream(original(relative))) {
-            int maxBytes = relative.endsWith(".pdf") ? DocumentReader.MAX_PDF_BYTES : DocumentReader.MAX_BYTES;
-            byte[] bytes = file.readNBytes(maxBytes + 1);
-            if (bytes.length == 0 || bytes.length > maxBytes) {
-                throw new IOException("Stored original has an invalid size");
-            }
-            return bytes;
-        }
-    }
-
     String text(String relative) throws IOException {
         Path file = original(relative).resolveSibling(EXTRACTED_TEXT);
         if (Files.notExists(file, NOFOLLOW_LINKS)) return null;
         if (!Files.isRegularFile(file, NOFOLLOW_LINKS)) throw new IOException("Invalid extracted text file");
         return Files.readString(file, StandardCharsets.UTF_8);
+    }
+
+    byte[] read(String relative) throws IOException {
+        try (var input = Files.newInputStream(original(relative))) {
+            byte[] bytes = input.readNBytes(DocumentReader.MAX_BYTES + 1);
+            if (bytes.length == 0 || bytes.length > DocumentReader.MAX_BYTES) {
+                throw new IOException("Stored original has an invalid size");
+            }
+            return bytes;
+        }
     }
 
     void discard(String relative) throws IOException {
@@ -144,7 +151,7 @@ class OriginalFiles {
         }
     }
 
-    private static void commitDirectory(Path stage, Path destination) throws IOException {
+    private static void moveAtomically(Path stage, Path destination) throws IOException {
         for (int attempt = 0; ; attempt++) {
             try {
                 Files.move(stage, destination, ATOMIC_MOVE);

@@ -1,8 +1,18 @@
 # 医疗文献采集系统 Docker 部署与更新
 
+## 2026-12-17 4 GB PDF 上传与进度
+
+3.27 发行 `0.1.36-20261217-090340-5186c2e4f753`，JAR SHA-256 为 `5186c2e4f753f95358a73eb32c6397493e578c26bed29f758a61698441e284af`。发行目录为 `/zoesoft/med-collect/releases/0.1.36-20261217-090340-5186c2e4f753/`。`previous.env` 指向 `0.1.36-20261216-174533-501735ce1fba`。应用沿用 Oracle 表结构和原件卷。
+
+手工上传单份 PDF 上限为 4 GiB，即 4,294,967,296 字节。其他格式单份上限为 20 MiB。Spring Boot 的 multipart 单次请求上限为 4097 MiB，包含表单开销。若在应用前加设代理，需要让上传路由接受这一请求大小，并给足大文件传输时间。[Spring Boot multipart 配置](https://docs.spring.io/spring-boot/3.5/api/java/org/springframework/boot/autoconfigure/web/servlet/MultipartProperties.html)
+
+上传目录位于原件卷的 `originals/.uploads`，对应 3.27 的 `/zoesoft/med-collect/state/originals/.uploads`。传输临时文件和最终 PDF 使用同一卷，校验成功后移动到原件目录。磁盘空间按并发上传和历史文件留量。排查异常退出留下的临时文件时，先核对当前上传与文件时间，避免移除正在处理的原件。
+
+Vue 生产构建和 66 项后端测试通过。隔离环境中，Chromium 上传了恰好 4 GiB 的 PDF，核对了进度及入库提示、超限提醒、第一页预览、跨 2 GiB 和文件末尾的分段读取、完整下载和 SHA-256。3.27 的 Oracle 容器通过健康检查。现网两个手工上传入口均通过上限提示复验，并回读了既有 PDF 与 Word 原件。验收凭据位于 `/zoesoft/med-collect/operations/upload-4g-20261217/`。[开发交接](handoff.md#节点-69--4-gb-pdf-上传与进度)
+
 ## 2026-12-16 大 PDF 上传与 Word 原件
 
-3.27 当前发行 `0.1.36-20261216-174533-501735ce1fba`，JAR SHA-256 为 `501735ce1fba323047d0cd7bf66418da90b46a56039fd3267912d8f4edbc32b9`。发行目录为 `/zoesoft/med-collect/releases/0.1.36-20261216-174533-501735ce1fba/`。应用使用现有 Oracle 表结构和原件卷，容器通过健康检查。`previous.env` 指向 `0.1.36-20261214-160804-7167f007d44e`。
+该次发行 `0.1.36-20261216-174533-501735ce1fba`，JAR SHA-256 为 `501735ce1fba323047d0cd7bf66418da90b46a56039fd3267912d8f4edbc32b9`。发行目录为 `/zoesoft/med-collect/releases/0.1.36-20261216-174533-501735ce1fba/`。应用使用现有 Oracle 表结构和原件卷，容器通过健康检查。该次切换前的发行是 `0.1.36-20261214-160804-7167f007d44e`。
 
 手工上传单份 PDF 最大 100 MiB，现有其他格式单份最大 20 MiB。Spring Boot 的单次 multipart 请求上限为 101 MiB，上传过程使用可写的临时目录。PDF 入库校验、分页预览与下载使用磁盘文件，同步附件时传输原始文件。配置反向代理时，上传入口应允许 101 MiB 的请求体。Word 的浏览器预览使用提取文字，原件下载保留完整排版。
 

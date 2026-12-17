@@ -602,7 +602,7 @@ class CollectionService {
             pdf = "%PDF-".equals(new String(input.readNBytes(5), StandardCharsets.US_ASCII));
         }
         if (file.getSize() > (pdf ? DocumentReader.MAX_PDF_BYTES : DocumentReader.MAX_BYTES)) {
-            throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE, pdf ? "单份 PDF 最大 100 MB" : "此格式的单份原件最大 20 MB");
+            throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE, pdf ? "单份 PDF 最大 4 GB" : "此格式的单份原件最大 20 MB");
         }
         String url = trim(sourceUrl).isBlank() ? null : httpUri(sourceUrl).toString();
         if (url != null && url.length() > 1000) throw bad("资料地址超过 1000 字符");
@@ -616,8 +616,8 @@ class CollectionService {
             String sourceName = source == null ? "手工上传" : source.name();
             Acquired material;
             if (pdf) {
-                stagedPdf = Files.createTempFile("medcollect-pdf-", ".pdf");
-                file.transferTo(stagedPdf);
+                stagedPdf = store.stagePdfUpload();
+                file.transferTo(stagedPdf.toFile());
                 material = reader.readUploadedPdf(stagedPdf, file.getOriginalFilename(), url, sourceName, title);
             } else {
                 material = reader.read(file.getBytes(), file.getOriginalFilename(), file.getContentType(), url, null, sourceName, title);

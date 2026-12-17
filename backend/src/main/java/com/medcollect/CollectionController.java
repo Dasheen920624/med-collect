@@ -67,7 +67,8 @@ class CollectionController {
         return Map.of("username", authentication.getName(),
                 "admin", authentication.getAuthorities().stream().anyMatch(a -> a.getAuthority().equals("ROLE_ADMIN")),
                 "webSearch", !Support.trim(settings.searxUrl()).isBlank(), "cdssConfigured", cdss.configured(),
-                "cdssSync", cdss.writeEnabled());
+                "cdssSync", cdss.writeEnabled(),
+                "uploadLimits", Map.of("pdfBytes", DocumentReader.MAX_PDF_BYTES, "otherBytes", DocumentReader.MAX_BYTES));
     }
 
     @GetMapping("/dashboard")
@@ -245,7 +246,7 @@ class CollectionController {
         boolean inline = preview && material.pdf();
         var disposition = (inline ? ContentDisposition.inline() : ContentDisposition.attachment())
                 .filename(store.displayFileName(material), StandardCharsets.UTF_8).build();
-        var file = new FileSystemResource(store.verifiedOriginal(material));
+        var file = new FileSystemResource(store.readableOriginal(material));
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
                 .contentType(inline ? MediaType.APPLICATION_PDF : MediaType.APPLICATION_OCTET_STREAM)
                 .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())

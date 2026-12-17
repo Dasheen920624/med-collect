@@ -3,7 +3,8 @@ package com.medcollect;
 import static com.medcollect.Records.*;
 import static com.medcollect.Support.*;
 
-import java.util.Arrays;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.util.List;
 
 import jakarta.validation.constraints.NotBlank;
@@ -11,6 +12,7 @@ import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 
 @Service
 class MaterialMerge {
@@ -42,8 +44,16 @@ class MaterialMerge {
             throw conflict("原文已变更，请刷新后核对");
         if (store.db().sql("SELECT COUNT(*) FROM mc_material WHERE merged_into_id=:id").param("id",source.id())
                 .query(Integer.class).single() != 0) throw conflict("请将这份原文选作保留原文，它已有并入记录");
-        if (!source.pdf() || !target.pdf() || !source.sha256().equals(target.sha256())
-                || !Arrays.equals(store.bytes(source), store.bytes(target))) throw conflict("仅可合并文件内容完全一致的 PDF");
+        if (!source.pdf() || !target.pdf() || !source.sha256().equals(target.sha256())) {
+            throw conflict("仅可合并文件内容完全一致的 PDF");
+        }
+        try {
+            if (Files.mismatch(store.verifiedOriginal(source), store.verifiedOriginal(target)) != -1) {
+                throw conflict("仅可合并文件内容完全一致的 PDF");
+            }
+        } catch (IOException e) {
+            throw new ResponseStatusException(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE, "原件暂不可核对", e);
+        }
         if (source.status() == MaterialStatus.APPROVED && target.status() != MaterialStatus.APPROVED)
             throw conflict("请选择已通过原文审核的资料作为保留原文");
         if (store.parseInProgress(source.id()) || store.parseInProgress(target.id()))

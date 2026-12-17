@@ -16,8 +16,8 @@ spring:
     default: local
   servlet:
     multipart:
-      max-file-size: 100MB
-      max-request-size: 101MB
+      max-file-size: 4GB
+      max-request-size: 4097MB
       file-size-threshold: 0B
   liquibase:
     change-log: classpath:db/changelog.xml

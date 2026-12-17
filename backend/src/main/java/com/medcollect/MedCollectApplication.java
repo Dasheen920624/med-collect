@@ -1,10 +1,13 @@
 package com.medcollect;
 
+import java.io.IOException;
 import java.time.Clock;
 import java.util.concurrent.Executor;
 
+import jakarta.servlet.MultipartConfigElement;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.autoconfigure.web.servlet.MultipartProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.scheduling.annotation.EnableScheduling;
@@ -21,6 +24,14 @@ public class MedCollectApplication {
     @Bean
     Clock clock() {
         return Clock.systemUTC();
+    }
+
+    @Bean
+    MultipartConfigElement multipartConfig(MultipartProperties properties, OriginalFiles originals) throws IOException {
+        var config = properties.createMultipartConfig();
+        if (!Support.trim(config.getLocation()).isBlank()) return config;
+        return new MultipartConfigElement(originals.uploadDirectory().toString(), config.getMaxFileSize(),
+                config.getMaxRequestSize(), config.getFileSizeThreshold());
     }
 
     @Bean

@@ -29,7 +29,7 @@ import org.springframework.stereotype.Component;
 @Component
 class DocumentReader {
     static final int MAX_BYTES = 20 * 1024 * 1024;
-    static final int MAX_PDF_BYTES = 100 * 1024 * 1024;
+    static final long MAX_PDF_BYTES = 4L * 1024 * 1024 * 1024;
     private static final int MAX_TEXT = 180_000;
     private static final Pattern ABSTRACT = Pattern.compile(
             "(?is)(?:^|\\R)\\h*(?:abstract\\b|摘\\h*要)\\h*[:：]?\\s*(.{30,7500}?)(?=\\R\\h*(?:key\\h*words?\\b|关键词|引言|introduction\\b|背景介绍)|\\z)");

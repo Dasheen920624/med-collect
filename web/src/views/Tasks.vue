@@ -336,7 +336,7 @@ function resultText(r) {
     <EmptyState v-else :title="loading ? '正在读取任务' : '暂无匹配任务'" />
     <Pagination v-bind="table" pinned resizable :busy="loading" @change="load" @resize="resize" />
   </section>
-  <UploadOriginal v-if="uploadTask" :task-id="uploadTask.taskId" :source-url="uploadTask.sourceUrl" :directory="directory"
+  <UploadOriginal v-if="uploadTask" :task-id="uploadTask.taskId" :source-url="uploadTask.sourceUrl" :directory="directory" :upload-limits="session.uploadLimits"
     @notice="emit('notice',$event)" @close="uploadTask = null"
     @complete="uploadTask = null; load(1); openTask($event.taskId)" />
 
