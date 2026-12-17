@@ -58,8 +58,9 @@ final class Records {
                     MaterialStatus status, long capturedAt, int revision, Long archivedAt, String archivedBy, String archiveReason,
                     String mergedIntoId) {
         boolean pdf() { return "PDF".equals(formatCode); }
-        boolean word() { return "DOCX".equals(formatCode); }
-        boolean businessAttachment() { return pdf() || word(); }
+        boolean word() { return "DOCX".equals(formatCode) || "DOC".equals(formatCode); }
+        boolean image() { return DocumentReader.imageFormat(formatCode); }
+        boolean businessAttachment() { return DocumentReader.businessFormat(formatCode); }
         String libraryId() { return mergedIntoId == null ? id : mergedIntoId; }
     }
     record MaterialDetail(@JsonUnwrapped Material material, String rawText, String displayFileName) {}

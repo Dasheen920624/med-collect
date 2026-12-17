@@ -25,10 +25,11 @@ export const actions = {
   ORIGINAL_MERGED: '合并相同原文', ORIGINAL_MERGED_INTO: '并入保留原文',
   PENDING: '提交人工审核', APPROVED: '审核通过', RETURNED: '审核退回', SYNC_STARTED: '发起同步',
   SYNC_POSTING: '请求新增知识', SYNC_CREATE_REQUESTED: '请求新增知识', SYNC_CREATE_RECEIVED: '收到业务主键',
-  SYNC_CREATED: '确认业务新增回执', SYNC_UPLOADED: '上传 PDF',
-  SYNC_ATTACHED: '绑定 PDF', SYNC_REJECTED: '业务接口拒绝', SYNC_FAILED: '同步异常',
+  SYNC_CREATED: '确认业务新增回执', SYNC_UPLOADED: '校验业务原件',
+  SYNC_ATTACHED: '绑定业务原件', SYNC_REJECTED: '业务接口拒绝', SYNC_FAILED: '同步异常',
   SYNCED: '同步成功', SYNC_RESET: '复核后重新排队', SYNC_REVIEWED: '检查业务重复与差异',
   BUSINESS_WORD_ATTACHED: '补绑业务 Word 原件',
+  BUSINESS_ORIGINAL_REPAIRED: '修复业务原件链接',
   SYNC_REVIEW_STALE: '业务内容变化，待重新审核', SYNC_SKIPPED: '内容一致，跳过写入',
   SYNC_PROTECTED: '业务原有知识，归入只读对照',
   SYNC_UPDATE_POSTING: '请求更新原业务记录', SYNC_UPDATED: '原业务记录已更新',
@@ -44,8 +45,12 @@ const fullTime = new Intl.DateTimeFormat('zh-CN', {
   hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
 })
 export const date = (time, detailed = false) => time ? (detailed ? fullTime : localTime).format(time) : '—'
-export const size = (bytes) => bytes < 1024 ? bytes + ' B' : bytes < 1048576
-  ? (bytes / 1024).toFixed(1) + ' KB' : (bytes / 1048576).toFixed(1) + ' MB'
+export function size(bytes) {
+  if (bytes >= 1024 ** 3) return `${+(bytes / 1024 ** 3).toFixed(2)} GB`
+  if (bytes >= 1024 ** 2) return `${+(bytes / 1024 ** 2).toFixed(1)} MB`
+  if (bytes >= 1024) return `${+(bytes / 1024).toFixed(1)} KB`
+  return bytes + ' B'
+}
 export function selection(groups) {
   return Object.entries(groups).map(([value, label]) => ({ value, label }))
 }

@@ -64,7 +64,7 @@ const refreshingProgress = ref(false)
 let detailRequest = 0, poll
 let nextScopeClass = ''
 const groups = { SUBJECT: '学科病种', DOMAIN: '知识类别', MATERIAL: '资料类型' }
-const formats = ['PDF', 'HTML', 'DOCX', 'TXT', 'CSV', 'XLS', 'XLSX', 'METADATA']
+const formats = ['PDF', 'DOC', 'DOCX', 'PNG', 'JPG', 'JPEG', 'GIF', 'BMP', 'HTML', 'TXT', 'CSV', 'XLS', 'XLSX', 'METADATA']
 const classifications = computed(() => props.directory || [])
 const groupNodes = key => classifications.value.filter(n => n.groupCode === key)
 const namesOf = (row, group) => groupNodes(group).filter(n => row.classIds.includes(n.id)).map(n => n.name).join('、')

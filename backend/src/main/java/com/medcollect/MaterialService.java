@@ -40,10 +40,10 @@ class MaterialService {
         } else {
             try (var file = Files.newInputStream(input.file())) {
                 size = Files.size(input.file());
-                sha256 = sha(file, DocumentReader.MAX_PDF_BYTES);
+                sha256 = sha(file, DocumentReader.MAX_UPLOAD_BYTES);
             } catch (IOException e) {
                 throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
-                        "暂时无法读取待入库的 PDF", e);
+                        "暂时无法读取待入库的原件", e);
             }
         }
         String identity = trim(input.sourceUrl());

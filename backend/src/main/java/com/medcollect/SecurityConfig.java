@@ -44,7 +44,7 @@ class SecurityConfig {
                                 "/api/knowledge/*/guide-revision", "/api/knowledge/*/content-revision",
                                 "/api/knowledge/*/metadata-revision", "/api/knowledge/*/guide-quality-revision",
                                 "/api/knowledge/*/business-publication", "/api/knowledge/*/pdf-preview-link",
-                                "/api/knowledge/*/word-attachment").hasRole("ADMIN")
+                                "/api/knowledge/*/word-attachment", "/api/knowledge/*/original-attachment").hasRole("ADMIN")
                         .requestMatchers(HttpMethod.PUT, "/api/sources/**", "/api/tasks/**",
                                 "/api/classifications/**", "/api/template-profiles/**",
                                 "/api/materials/*/metadata", "/api/materials/*/provenance").hasRole("ADMIN")

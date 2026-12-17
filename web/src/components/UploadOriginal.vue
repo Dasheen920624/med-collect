@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { Info, Upload } from '@lucide/vue'
 import { send, uploadWithProgress } from '../api'
+import { size as formatBytes } from '../labels'
 import Drawer from './Drawer.vue'
 
 const props = defineProps({ taskId: String, sourceUrl: String, directory: Array, uploadLimits: Object })
@@ -15,25 +16,13 @@ const busy = ref(false)
 const error = ref('')
 const currentUpload = ref(null)
 const receipts = []
-const mebibyte = 1024 * 1024
-const gibibyte = 1024 * mebibyte
-const pdfLimit = computed(() => props.uploadLimits?.pdfBytes ?? 4 * gibibyte)
-const otherLimit = computed(() => props.uploadLimits?.otherBytes ?? 20 * mebibyte)
-const limitHelp = computed(() => `每份 PDF 最多 ${formatBytes(pdfLimit.value)}（${pdfLimit.value.toLocaleString('zh-CN')} 字节）。其他格式每份最多 ${formatBytes(otherLimit.value)}。每次可选择 1 至 20 份原件。`)
+const fileLimit = computed(() => props.uploadLimits?.fileBytes ?? 3 * 1024 ** 3)
+const limitHelp = computed(() => `手工上传和业务附件同步的单份上限均为 ${formatBytes(fileLimit.value)}（${fileLimit.value.toLocaleString('zh-CN')} 字节）。每次可上传 1 至 20 份原件。`)
 const percent = computed(() => currentUpload.value ? Math.floor(currentUpload.value.loaded / currentUpload.value.size * 100) : 0)
 
-function formatBytes(bytes) {
-  if (bytes >= gibibyte) return `${+(bytes / gibibyte).toFixed(2)} GB`
-  if (bytes >= mebibyte) return `${+(bytes / mebibyte).toFixed(1)} MB`
-  if (bytes >= 1024) return `${+(bytes / 1024).toFixed(1)} KB`
-  return bytes + ' B'
-}
-
 function uploadIssue(file) {
-  const pdf = /\.pdf$/i.test(file.name) || file.type === 'application/pdf'
-  const limit = pdf ? pdfLimit.value : otherLimit.value
   if (!file.size) return '原件为空'
-  return file.size > limit ? '超过单份 ' + formatBytes(limit) + ' 的上限' : ''
+  return file.size > fileLimit.value ? '超过单份 ' + formatBytes(fileLimit.value) + ' 的上限' : ''
 }
 
 function selectFiles(event) {
@@ -99,8 +88,8 @@ async function upload() {
   <Drawer title="手工上传" :busy="busy" @close="emit('close')">
     <form id="upload-form" class="form-grid" @submit.prevent="upload">
       <label class="file-picker"><Upload :size="26" /><strong>{{ files.length ? '已选择 ' + files.length + ' 份原件' : '选择原件文件' }}</strong>
-        <span>PDF 每份最多 {{ formatBytes(pdfLimit) }}，其他格式每份最多 {{ formatBytes(otherLimit) }}。</span>
-        <input type="file" multiple accept=".pdf,.docx,.txt,.csv,.xls,.xlsx,.htm,.html" :disabled="busy" @change="selectFiles" />
+        <span>单份最多 {{ formatBytes(fileLimit) }}，支持 PDF、Word、图片、TXT、CSV、Excel 和 HTML。</span>
+        <input type="file" multiple accept=".pdf,.doc,.docx,.png,.jpg,.jpeg,.gif,.bmp,.txt,.csv,.xls,.xlsx,.htm,.html" :disabled="busy" @change="selectFiles" />
       </label>
       <div class="upload-limit">
         <span class="upload-limit-trigger" tabindex="0" aria-label="上传限制" aria-describedby="original-upload-limit">

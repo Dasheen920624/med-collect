@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ExternalLink, FileText, Search, Send, Sparkles, Trash2 } from '@lucide/vue'
 import { api, categoryOptions, list, send } from '../api'
 import { usePagedList } from '../usePagedList'
-import { businessText, date, knowledgeStates, relations } from '../labels'
+import { businessText, date, knowledgeStates, relations, size } from '../labels'
 import Drawer from '../components/Drawer.vue'
 import EmptyState from '../components/EmptyState.vue'
 import BusinessRelation from '../components/BusinessRelation.vue'
@@ -225,6 +225,13 @@ const otherFields = computed(() => draft.value?.schema.fields.filter(field => fi
   && !['laiyuan','references'].includes(field.id)) || [])
 const canSync = computed(() => !archived.value && (['APPROVED', 'SYNC_FAILED'].includes(draft.value?.status)
   || (draft.value?.status === 'SYNCING' && draft.value.syncLease < Date.now())))
+const businessOriginal = computed(() => !!props.session.businessOriginalFormats?.includes(content.value?.material?.formatCode))
+const businessTransferError = computed(() => {
+  if (!businessOriginal.value || review.value?.uploadOriginal === false || !content.value) return ''
+  const maximum = props.session.businessOriginalBytes
+  return maximum && content.value.material.sizeBytes > maximum
+    ? `这份原件超过业务系统 ${size(maximum)} 的附件上限，可在采集系统下载。` : ''
+})
 const unconfirmedCreate = computed(() => draft.value?.syncPhase === 'POSTING'
   && content.value?.events.some(event => event.action === 'SYNC_CREATE_REQUESTED'))
 const canReopen = computed(() => canSync.value && draft.value?.status !== 'SYNCING'
@@ -769,7 +776,7 @@ watch(() => props.detail, applyDetail)
     </div>
     <p v-if="declined" class="message"><strong>已决定不予同步</strong> · {{ declined.actor }} · {{ date(declined.occurredAt,true) }}<br>{{ declined.note }}</p>
     <BusinessSyncReceipt v-if="draft.remoteUrl && draft.status === 'SYNCED'" :key="draft.id" :draft="draft"
-      :can-repair-word="session.admin && session.cdssSync && content.material.formatCode === 'DOCX'"
+      :can-repair-original="session.admin && session.cdssSync && businessOriginal"
       @changed="openDraft(draft.id); emit('changed')" />
     <details class="review-metadata"><summary>资料信息</summary>
     <dl class="metadata">
@@ -783,6 +790,13 @@ watch(() => props.detail, applyDetail)
     </dl>
     <button class="link" @click="emit('navigate','materials',content.material.id)"><FileText :size="16" /> 查看原文详情</button></details>
     <p v-if="draft.syncError" class="message error" role="alert">{{ businessText(draft.syncError) }}</p>
+    <p v-if="businessTransferError && draft.status !== 'SYNCED'" class="message">{{ businessTransferError }}</p>
+    <p v-else-if="businessOriginal && ['PENDING','APPROVED','SYNC_FAILED'].includes(draft.status)" class="muted">
+      业务附件单份上限 {{ size(session.businessOriginalBytes) }}
+    </p>
+    <p v-if="!businessOriginal && draft.status !== 'SYNCED' && ['PENDING','APPROVED','SYNC_FAILED'].includes(draft.status)" class="message">
+      同步时写入审核后的知识内容。此格式的原件保留在采集系统，可在原文详情中下载。
+    </p>
     <p v-if="canSync && !session.cdssSync" class="message">服务端尚未启用业务同步。</p>
     <form id="knowledge-form" class="form-section form-grid" @submit.prevent="pending ? saveReviewEvidence() : editable && save(false)">
       <h3>采集来源</h3>
@@ -974,7 +988,8 @@ watch(() => props.detail, applyDetail)
       <template v-else-if="canSync">
         <button v-if="canReopen" class="button secondary" :disabled="busy" @click="act('reopen')">退回修改</button>
         <button v-if="draft.status === 'SYNC_FAILED' && draft.syncPhase === 'POSTING'" class="button secondary" :disabled="busy" @click="act('sync-reset')">登记复核结果</button>
-        <button v-if="session.cdssSync && !needsReview && !unconfirmedCreate" class="button primary" :disabled="busy" @click="act('sync')">
+        <button v-if="session.cdssSync && !needsReview && !unconfirmedCreate" class="button primary"
+          :title="businessTransferError || undefined" :disabled="busy || !!businessTransferError" @click="act('sync')">
           {{ draft.syncPhase === 'POSTING' ? '核实新增回执' : draft.status !== 'APPROVED' ? '重试同步' : review?.operation === 'SKIP' ? '登记跳过' : '同步至业务系统' }}
         </button>
       </template>

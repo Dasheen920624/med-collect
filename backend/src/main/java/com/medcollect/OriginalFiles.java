@@ -134,7 +134,7 @@ class OriginalFiles {
 
     private static String extension(String format) {
         return switch (format) {
-            case "PDF", "HTML", "DOCX", "TXT", "CSV", "XLS", "XLSX" -> format.toLowerCase(Locale.ROOT);
+            case "PDF", "HTML", "DOC", "DOCX", "PNG", "JPG", "JPEG", "GIF", "BMP", "TXT", "CSV", "XLS", "XLSX" -> format.toLowerCase(Locale.ROOT);
             case "METADATA" -> "json";
             default -> "bin";
         };

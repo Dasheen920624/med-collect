@@ -4,7 +4,6 @@ import static com.medcollect.Records.*;
 import static com.medcollect.Support.*;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Types;
@@ -597,31 +596,22 @@ class CollectionService {
 
     Registration upload(MultipartFile file, String title, String sourceUrl, String taskId, String materialTypeId, String actor) throws IOException {
         if (file.isEmpty()) throw bad("原件文件为空，请重新选择");
-        boolean pdf;
-        try (var input = file.getInputStream()) {
-            pdf = "%PDF-".equals(new String(input.readNBytes(5), StandardCharsets.US_ASCII));
-        }
-        if (file.getSize() > (pdf ? DocumentReader.MAX_PDF_BYTES : DocumentReader.MAX_BYTES)) {
-            throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE, pdf ? "单份 PDF 最大 4 GB" : "此格式的单份原件最大 20 MB");
+        if (file.getSize() > DocumentReader.MAX_UPLOAD_BYTES) {
+            throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE, DocumentReader.UPLOAD_SIZE_MESSAGE);
         }
         String url = trim(sourceUrl).isBlank() ? null : httpUri(sourceUrl).toString();
         if (url != null && url.length() > 1000) throw bad("资料地址超过 1000 字符");
         String id = trim(taskId).isBlank() ? null : taskId;
         Run run = id == null ? null : claim(id, actor, false, true, null);
         if (id != null && run == null) throw conflict("该任务正在处理一份原件");
-        Path stagedPdf = null;
+        Path staged = null;
         try {
             Source source = run == null ? null : sourceFor(store.task(run.taskId()));
             if (url == null && source != null) url = source.url();
             String sourceName = source == null ? "手工上传" : source.name();
-            Acquired material;
-            if (pdf) {
-                stagedPdf = store.stagePdfUpload();
-                file.transferTo(stagedPdf.toFile());
-                material = reader.readUploadedPdf(stagedPdf, file.getOriginalFilename(), url, sourceName, title);
-            } else {
-                material = reader.read(file.getBytes(), file.getOriginalFilename(), file.getContentType(), url, null, sourceName, title);
-            }
+            staged = store.stageOriginal();
+            file.transferTo(staged.toFile());
+            Acquired material = reader.readUpload(staged, file.getOriginalFilename(), file.getContentType(), url, null, sourceName, title);
             Registration registration = materials.register(material, actor, run == null ? null : run.id(), null, materialTypeId,
                     source == null ? null : source.id());
             if (run != null) finish(run, registration.duplicate() ? 0 : 1, registration.duplicate() ? 1 : 0,
@@ -631,9 +621,9 @@ class CollectionService {
             if (run != null) finish(run, 0, 0, 1, message(e), RunStatus.FAILED);
             throw e;
         } finally {
-            if (stagedPdf != null) {
-                try { Files.deleteIfExists(stagedPdf); }
-                catch (IOException e) { log.warn("Could not remove staged PDF", e); }
+            if (staged != null) {
+                try { Files.deleteIfExists(staged); }
+                catch (IOException e) { log.warn("Could not remove staged original", e); }
             }
         }
     }

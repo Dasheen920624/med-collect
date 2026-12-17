@@ -77,6 +77,14 @@ class CdssClient {
 
     boolean writeEnabled() { return configured() && settings.cdssSyncEnabled(); }
 
+    void validateOriginalTransfer(Records.Material material) {
+        if (!material.businessAttachment()) throw conflict("业务附件仅支持 PDF、Word 和 PNG、JPG、JPEG、GIF、BMP 图片");
+        if (material.sizeBytes() > DocumentReader.MAX_UPLOAD_BYTES) {
+            throw conflict("原件超过业务系统附件上限（" + String.format(Locale.ROOT, "%,d", DocumentReader.MAX_UPLOAD_BYTES)
+                    + " 字节），请从采集系统下载原件");
+        }
+    }
+
     JsonNode templates() {
         String content = data(form("/parameter/find-by-name", Map.of("name", "knowledge-content-template")))
                 .path("parameterValue").asText();
@@ -158,6 +166,7 @@ class CdssClient {
     }
 
     String uploadOriginal(String draftId, String displayName, Records.Material material, Path file) {
+        validateOriginalTransfer(material);
         String boundary = "medcollect-" + id();
         String expected = namedOriginalPath(draftId, displayName, material.sha256(), material.formatCode());
         String directory = expected.substring("knowledgeAffix/".length(), expected.lastIndexOf('/'));
@@ -173,8 +182,9 @@ class CdssClient {
         } catch (IOException e) {
             throw new RemoteFailure("采集端原件文件暂不可读取");
         }
+        Duration timeout = Duration.ofMinutes(material.sizeBytes() > 100L * 1024 * 1024 ? 15 : 2);
         JsonNode result = data(send("/upload?category=knowledge-affix", "multipart/form-data; boundary=" + boundary,
-                body, token(), Duration.ofMinutes(2)));
+                body, token(), timeout));
         if (!expected.equals(result.path("url").asText().replaceFirst("^/", "")))
             throw new RemoteFailure("4.23 未保留已校验的原件目录和显示名称");
         return expected;
@@ -185,7 +195,7 @@ class CdssClient {
     }
 
     static String namedOriginalPath(String draftId, String displayName, String checksum, String format) {
-        if (!"PDF".equals(format) && !"DOCX".equals(format)) throw bad("该格式暂不支持作为业务知识附件");
+        if (!DocumentReader.businessFormat(format)) throw bad("该格式暂不支持作为业务知识附件");
         String extension = "." + format.toLowerCase(Locale.ROOT);
         String name = trim(displayName);
         if (name.toLowerCase(Locale.ROOT).endsWith(extension)) name = name.substring(0, name.length() - extension.length());
@@ -242,13 +252,17 @@ class CdssClient {
                 if (!"%PDF-".equals(new String(stream.readNBytes(5), StandardCharsets.US_ASCII))) return null;
                 stream.reset();
             }
-            return sha(stream, pdf ? DocumentReader.MAX_PDF_BYTES : DocumentReader.MAX_BYTES);
+            return sha(stream, DocumentReader.MAX_ARCHIVED_BYTES);
         } catch (IOException | RemoteFailure | org.springframework.web.server.ResponseStatusException e) {
             return null;
         }
     }
 
     String attachmentUrl(String path) {
+        return baseUrl(settings.cdssUrl()) + attachmentHref(path);
+    }
+
+    static String attachmentHref(String path) {
         String name = trim(path).replaceFirst("^/", "");
         var encoded = new ArrayList<String>();
         for (String segment : name.split("/",-1)) {
@@ -261,7 +275,8 @@ class CdssClient {
             }
             encoded.add(UriUtils.encodePathSegment(decoded, StandardCharsets.UTF_8));
         }
-        return baseUrl(settings.cdssUrl()) + "/api/upload/view/" + String.join("/",encoded) + "?preview=1";
+        return "/api/upload/view/" + String.join("/",encoded)
+                + ("PDF".equals(DocumentReader.fileFormat(name)) ? "?preview=1" : "");
     }
 
     byte[] readAttachment(String path) throws IOException {

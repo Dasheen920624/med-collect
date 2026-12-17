@@ -236,6 +236,11 @@ class KnowledgeController {
         return pdfLinks.addMissingWord(id, input.revision(), actor.getName());
     }
 
+    @PostMapping("/knowledge/{id}/original-attachment")
+    BusinessPdfLinks.Result repairAttachment(@PathVariable String id, @Valid @RequestBody Change input, Principal actor) {
+        return pdfLinks.repairAttachment(id, input.revision(), actor.getName());
+    }
+
     @PostMapping("/knowledge/{id}/reparse")
     KnowledgeWorkflow.Detail reparseRevision(@PathVariable String id, @Valid @RequestBody Change input, Principal actor) {
         var draft = reviews.revise(id, input.revision(), actor.getName());

@@ -7,16 +7,24 @@ import java.io.IOException;
 import java.io.StringWriter;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Pattern;
+import javax.imageio.ImageIO;
+import javax.imageio.stream.FileImageInputStream;
+import javax.imageio.stream.ImageInputStream;
+import javax.imageio.stream.MemoryCacheImageInputStream;
 
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.io.IOUtils;
 import org.apache.pdfbox.text.PDFTextStripper;
+import org.apache.poi.hwpf.extractor.WordExtractor;
 import org.apache.poi.ss.usermodel.DataFormatter;
 import org.apache.poi.ss.usermodel.WorkbookFactory;
 import org.apache.poi.xwpf.extractor.XWPFWordExtractor;
@@ -29,17 +37,91 @@ import org.springframework.stereotype.Component;
 @Component
 class DocumentReader {
     static final int MAX_BYTES = 20 * 1024 * 1024;
-    static final long MAX_PDF_BYTES = 4L * 1024 * 1024 * 1024;
-    private static final int MAX_TEXT = 180_000;
+    static final long MAX_UPLOAD_BYTES = 3L * 1024 * 1024 * 1024;
+    static final String UPLOAD_SIZE_MESSAGE = "单份原件最大 " + MAX_UPLOAD_BYTES / (1024L * 1024 * 1024) + " GB";
+    // Originals accepted during the earlier 4 GiB releases remain readable.
+    static final long MAX_ARCHIVED_BYTES = 4L * 1024 * 1024 * 1024;
+    static final int MAX_TEXT = 180_000;
+    private static final Set<String> IMAGES = Set.of("PNG", "JPG", "JPEG", "GIF", "BMP");
+    static final Set<String> BUSINESS_FORMATS = Set.of("PDF", "DOC", "DOCX", "PNG", "JPG", "JPEG", "GIF", "BMP");
+    private static final int TEXT_PREVIEW_BYTES = 2 * 1024 * 1024;
     private static final Pattern ABSTRACT = Pattern.compile(
             "(?is)(?:^|\\R)\\h*(?:abstract\\b|摘\\h*要)\\h*[:：]?\\s*(.{30,7500}?)(?=\\R\\h*(?:key\\h*words?\\b|关键词|引言|introduction\\b|背景介绍)|\\z)");
 
     Records.Acquired read(byte[] data, String name, String contentType, String sourceUrl,
                           String fetchedUrl, String sourceName, String givenTitle) {
-        return read(data, name, contentType, sourceUrl, fetchedUrl, sourceName, givenTitle, false);
+        return read(data, name, contentType, sourceUrl, fetchedUrl, sourceName, givenTitle, false, false);
     }
 
-    Records.Acquired readUploadedPdf(Path file, String name, String sourceUrl, String sourceName, String givenTitle) {
+    static boolean imageFormat(String format) { return IMAGES.contains(format); }
+    static boolean businessFormat(String format) { return BUSINESS_FORMATS.contains(format); }
+
+    static String fileFormat(String name) {
+        String lower = trim(name).toLowerCase(Locale.ROOT);
+        int dot = lower.lastIndexOf('.');
+        if (dot < 0) return "";
+        String format = lower.substring(dot + 1).toUpperCase(Locale.ROOT);
+        if ("HTM".equals(format)) return "HTML";
+        return businessFormat(format) || Set.of("HTML", "TXT", "CSV", "XLS", "XLSX").contains(format) ? format : "";
+    }
+
+    private static String uploadFormat(String name, String contentType) {
+        String format = fileFormat(name);
+        if (!format.isEmpty()) return format;
+        String mime = trim(contentType).toLowerCase(Locale.ROOT);
+        if (mime.contains("wordprocessingml")) return "DOCX";
+        if (mime.contains("spreadsheetml")) return "XLSX";
+        if (mime.startsWith("image/")) return mime.substring("image/".length()).split(";", 2)[0].toUpperCase(Locale.ROOT);
+        if (mime.startsWith("application/msword")) return "DOC";
+        return mime.startsWith("application/vnd.ms-excel") ? "XLS" : "";
+    }
+
+    Records.Acquired readUpload(Path file, String name, String contentType, String sourceUrl, String fetchedUrl,
+                                String sourceName, String givenTitle) throws IOException {
+        String fileName = safeName(name);
+        long size = Files.size(file);
+        if (size == 0) throw bad("原件文件为空，请重新选择");
+        if (size > MAX_UPLOAD_BYTES) throw bad(UPLOAD_SIZE_MESSAGE);
+        try (var input = Files.newInputStream(file)) {
+            if ("%PDF-".equals(new String(input.readNBytes(5), StandardCharsets.US_ASCII))) {
+                return readUploadedPdf(file, fileName, sourceUrl, fetchedUrl, sourceName, givenTitle);
+            }
+        }
+        String format = uploadFormat(fileName, contentType);
+        if ("PDF".equals(format)) throw bad("此原件不是可读取的 PDF");
+        if (imageFormat(format)) {
+            try (var input = new FileImageInputStream(file.toFile())) {
+                image(input, format);
+            }
+            return new Records.Acquired(limit(withDefault(givenTitle, fileName.replaceFirst("\\.[^.]+$", "")), 400),
+                    format, fileName, imageType(format), sourceUrl, fetchedUrl, sourceName, null, null, null,
+                    null, null, null, null, null, file);
+        }
+        String media = switch (format) {
+            case "DOC" -> "application/msword";
+            case "DOCX" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+            case "XLSX" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+            case "XLS" -> "application/vnd.ms-excel";
+            default -> null;
+        };
+        if (media != null && UploadText.useStreaming(file, format, size)) {
+            String raw = cleanText(UploadText.office(file, format));
+            return new Records.Acquired(limit(withDefault(givenTitle, fileName.replaceFirst("\\.[^.]+$", "")), 400),
+                    format, fileName, media, sourceUrl, fetchedUrl, sourceName, null, null, null, null,
+                    abstractFrom(raw), raw, null, null, file);
+        }
+        int prefix = media == null ? TEXT_PREVIEW_BYTES : MAX_BYTES;
+        Records.Acquired document;
+        try (var input = Files.newInputStream(file)) {
+            document = read(input.readNBytes(prefix), fileName, contentType, sourceUrl, fetchedUrl, sourceName, givenTitle, false, size > prefix);
+        }
+        return new Records.Acquired(document.title(), document.formatCode(), document.fileName(), document.mimeType(),
+                sourceUrl, fetchedUrl, sourceName, document.authors(), document.publisher(), document.published(),
+                document.externalRef(), document.sourceAbstract(), document.rawText(),
+                size <= prefix ? document.bodyHash() : null, null, file);
+    }
+
+    private Records.Acquired readUploadedPdf(Path file, String name, String sourceUrl, String fetchedUrl, String sourceName, String givenTitle) {
         String fileName = safeName(name);
         String title = fileName.replaceFirst("(?i)\\.pdf$", "");
         if (!fileName.toLowerCase(Locale.ROOT).endsWith(".pdf")) fileName = safeName(fileName + ".pdf");
@@ -56,17 +138,17 @@ class DocumentReader {
             throw bad("PDF 原件无法读取，请核对文件是否完整");
         }
         return new Records.Acquired(limit(withDefault(givenTitle, title), 400), "PDF", fileName, "application/pdf",
-                sourceUrl, null, sourceName, authors, null, null, null, summary, null, null, null, file);
+                sourceUrl, fetchedUrl, sourceName, authors, null, null, null, summary, null, null, null, file);
     }
 
     Records.Acquired readDownloaded(byte[] data, String name, String contentType, String sourceUrl,
                                     String fetchedUrl, String sourceName, String linkTitle) {
         String title = CaptureQuality.genericLabel(linkTitle) ? null : linkTitle;
-        return read(data, name, contentType, sourceUrl, fetchedUrl, sourceName, title, true);
+        return read(data, name, contentType, sourceUrl, fetchedUrl, sourceName, title, true, false);
     }
 
     private Records.Acquired read(byte[] data, String name, String contentType, String sourceUrl,
-                                  String fetchedUrl, String sourceName, String givenTitle, boolean preferPageTitle) {
+                                  String fetchedUrl, String sourceName, String givenTitle, boolean preferPageTitle, boolean partial) {
         if (data.length == 0 || data.length > MAX_BYTES) throw bad("文件大小须在 1 字节至 20 MB 之间");
         String fileName = safeName(name);
         String lower = fileName.toLowerCase(Locale.ROOT);
@@ -97,12 +179,24 @@ class DocumentReader {
                 }
             } else if (lower.endsWith(".pdf") || mime.startsWith("application/pdf")) {
                 throw bad("该地址或文件没有返回有效的 PDF");
+            } else if (imageFormat(uploadFormat(fileName, contentType))) {
+                format = uploadFormat(fileName, contentType);
+                try (var input = new MemoryCacheImageInputStream(new ByteArrayInputStream(data))) {
+                    image(input, format);
+                }
+                media = imageType(format);
             } else if (lower.endsWith(".docx") || mime.contains("wordprocessingml")) {
                 format = "DOCX";
                 media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
                 try (var document = new XWPFDocument(new ByteArrayInputStream(data));
                      var extractor = new XWPFWordExtractor(document)) {
                     title = withDefault(document.getProperties().getCoreProperties().getTitle(), title);
+                    raw = extractor.getText();
+                }
+            } else if (lower.endsWith(".doc") || mime.startsWith("application/msword")) {
+                format = "DOC";
+                media = "application/msword";
+                try (var extractor = new WordExtractor(new ByteArrayInputStream(data))) {
                     raw = extractor.getText();
                 }
             } else if (lower.endsWith(".xlsx") || lower.endsWith(".xls") || mime.contains("spreadsheetml")
@@ -140,12 +234,18 @@ class DocumentReader {
                 format = lower.endsWith(".csv") || mime.startsWith("text/csv") ? "CSV" : "TXT";
                 media = format.equals("CSV") ? "text/csv" : "text/plain";
                 try {
-                    raw = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(data)).toString();
+                    var decoder = StandardCharsets.UTF_8.newDecoder();
+                    if (partial) {
+                        var text = CharBuffer.allocate(Math.min(data.length, MAX_TEXT));
+                        var status = decoder.decode(ByteBuffer.wrap(data), text, false);
+                        if (status.isError()) status.throwException();
+                        raw = text.flip().toString();
+                    } else raw = decoder.decode(ByteBuffer.wrap(data)).toString();
                 } catch (CharacterCodingException e) {
                     raw = new String(data, Charset.forName("GB18030"));
                 }
             } else {
-                throw bad("支持 PDF、网页、DOCX、TXT、CSV、XLS 和 XLSX 原件");
+                throw bad("支持 PDF、Word、图片、网页、TXT、CSV、XLS 和 XLSX 原件");
             }
         } catch (IOException | IllegalArgumentException e) {
             throw bad("原件无法读取，请核对文件格式");
@@ -153,7 +253,46 @@ class DocumentReader {
         if (!"PDF".equals(format) && trim(summary).isBlank()) summary = abstractFrom(raw);
         return new Records.Acquired(limit(withDefault(givenTitle, title), 400), format, fileName, media,
                 sourceUrl, fetchedUrl, sourceName, authors, publisher, published, external, limit(summary, 12000),
-                limit(trim(raw).replaceAll("(?m)^[\\t ]+$", "").replaceAll("\\n{3,}", "\n\n"), MAX_TEXT), bodyHash, data);
+                cleanText(raw), bodyHash, data);
+    }
+
+    private String cleanText(String raw) {
+        return limit(trim(raw).replaceAll("(?m)^[\\t ]+$", "").replaceAll("\\n{3,}", "\n\n"), MAX_TEXT);
+    }
+
+    static String imageType(String format) {
+        return switch (format) {
+            case "JPG", "JPEG" -> "image/jpeg";
+            default -> "image/" + format.toLowerCase(Locale.ROOT);
+        };
+    }
+
+    static boolean imagePreview(Path file, String format) throws IOException {
+        return Files.size(file) <= MAX_BYTES && imagePixels(file, format) <= 24_000_000L;
+    }
+
+    private static long imagePixels(Path file, String format) throws IOException {
+        try (var input = new FileImageInputStream(file.toFile())) {
+            return image(input, format);
+        }
+    }
+
+    private static long image(ImageInputStream input, String format) throws IOException {
+        var readers = ImageIO.getImageReaders(input);
+        if (!readers.hasNext()) throw new IOException("Unreadable image header");
+        var reader = readers.next();
+        try {
+            String actual = reader.getFormatName().toUpperCase(Locale.ROOT);
+            if ("JPG".equals(actual)) actual = "JPEG";
+            if (!actual.equals("JPG".equals(format) ? "JPEG" : format)) throw new IOException("Unexpected image format");
+            reader.setInput(input, true, true);
+            int width = reader.getWidth(0);
+            int height = reader.getHeight(0);
+            if (width < 1 || height < 1) throw new IOException("Invalid image dimensions");
+            return (long) width * height;
+        } finally {
+            reader.dispose();
+        }
     }
 
     Document html(byte[] bytes, String url, String contentType) throws IOException {

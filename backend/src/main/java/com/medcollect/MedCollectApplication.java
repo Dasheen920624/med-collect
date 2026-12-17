@@ -28,10 +28,11 @@ public class MedCollectApplication {
 
     @Bean
     MultipartConfigElement multipartConfig(MultipartProperties properties, OriginalFiles originals) throws IOException {
-        var config = properties.createMultipartConfig();
-        if (!Support.trim(config.getLocation()).isBlank()) return config;
-        return new MultipartConfigElement(originals.uploadDirectory().toString(), config.getMaxFileSize(),
-                config.getMaxRequestSize(), config.getFileSizeThreshold());
+        String location = Support.trim(properties.getLocation());
+        if (location.isEmpty()) location = originals.uploadDirectory().toString();
+        long maximum = DocumentReader.MAX_UPLOAD_BYTES;
+        return new MultipartConfigElement(location, maximum, maximum + 1024 * 1024,
+                Math.toIntExact(properties.getFileSizeThreshold().toBytes()));
     }
 
     @Bean

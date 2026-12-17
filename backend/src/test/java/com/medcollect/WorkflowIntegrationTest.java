@@ -62,6 +62,7 @@ class WorkflowIntegrationTest {
     private static final AtomicInteger CREATES = new AtomicInteger();
     private static final AtomicInteger INTERRUPT_FIRST_CREATE_READ = new AtomicInteger();
     private static final AtomicReference<String> INTERRUPT_CREATE_RESPONSE = new AtomicReference<>();
+    private static final AtomicReference<String> REJECT_ATTACHMENT = new AtomicReference<>();
     private static final Map<String, AtomicInteger> FILE_WRITES = new ConcurrentHashMap<>();
     private static final AtomicInteger BINDS = new AtomicInteger();
     private static final AtomicReference<Map<String, String>> SAVED_FORM = new AtomicReference<>();
@@ -206,13 +207,14 @@ class WorkflowIntegrationTest {
         await(endpoint, "knowledge", "SYNCED");
         var receipt = getBody(endpoint + "/sync-receipt");
         assertThat(receipt.path("attachmentMatches").asBoolean()).isTrue();
+        assertThat(receipt.path("attachmentLinkMatches").asBoolean()).isTrue();
         assertThat(receipt.path("pdfMatches").isNull()).isTrue();
         String path = BUSINESS_AFFIXES.get(remoteId).getFirst();
         assertThat(path).endsWith(".docx");
         assertThat(REMOTE_FILES.get(path)).isEqualTo(word);
         var row = BUSINESS_RECORDS.get(remoteId);
         assertThat(WIRE.readTree(row.get("content")).path("content").path("references").asText())
-                .contains("<a", path, "target=\"_blank\"");
+                .contains("<a", CdssClient.attachmentHref(path)).doesNotContain("?preview=1");
 
         // Simulate a word record synchronized before originals were bound.
         var layout = (com.fasterxml.jackson.databind.node.ObjectNode) WIRE.readTree(row.get("content"));
@@ -239,6 +241,12 @@ class WorkflowIntegrationTest {
         assertThat(getBody(endpoint + "/sync-receipt").path("attachmentMatches").asBoolean()).isTrue();
         assertThat(adminPost(endpoint + "/word-attachment", Map.of("revision", currentRevision(endpoint)))
                 .path("versionNo").asInt()).isEqualTo(2);
+        mockNativeAttachmentLinks(row, List.of(path));
+        assertThat(getBody(endpoint + "/sync-receipt").path("attachmentLinkMatches").asBoolean()).isFalse();
+        assertThat(adminPost(endpoint + "/original-attachment", Map.of("revision", currentRevision(endpoint)))
+                .path("versionNo").asInt()).isEqualTo(3);
+        assertThat(getBody(endpoint + "/sync-receipt").path("attachmentLinkMatches").asBoolean()).isTrue();
+        assertThat(BUSINESS_AFFIXES.get(remoteId)).containsExactly(path);
     }
 
     @Test
@@ -255,6 +263,81 @@ class WorkflowIntegrationTest {
                 .isEqualTo("DOI: 10.19401/j.cnki.1007-3639.2022.05.011");
         assertThat(KnowledgeText.withoutWebAddresses("DOI: 10.3760/cma.j.cn311282-20221023-00589"))
                 .isEqualTo("DOI: 10.3760/cma.j.cn311282-20221023-00589");
+    }
+
+    @Test
+    void retainsCsvOriginalWhenOnlyItsReviewedKnowledgeIsSynchronized() throws Exception {
+        byte[] bytes = "报告原文\n示例字段\n3,4".getBytes(StandardCharsets.UTF_8);
+        var uploaded = body(mvc.perform(multipart("/api/materials/upload")
+                .file(new MockMultipartFile("file", "本地表格.csv", "text/csv", bytes))
+                .param("title", "collector-seed-csv-knowledge")
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String material = "/api/materials/" + uploaded.path("materialId").asText();
+        mvc.perform(get(material + "/original").with(user("reviewer").roles("REVIEWER")))
+                .andExpect(status().isOk()).andExpect(content().bytes(bytes));
+        postBody(material + "/decision", Map.of("revision", 1, "approved", true, "sourceAbstract", "采集端保留的表格摘要。"));
+        var draft = postBody(material + "/drafts", Map.of("typeCode", "31", "knowledgeClass", "17", "useAi", false));
+        String endpoint = "/api/knowledge/" + draft.path("id").asText();
+        var pending = postBody(endpoint + "/submit", Map.of("revision", draft.path("revision").asInt()));
+        var approved = compareAndApprove(endpoint, pending.path("revision").asInt(), "CREATE");
+        int uploads = FILE_WRITES.size();
+        postBody(endpoint + "/sync", Map.of("revision", approved.path("revision").asInt()));
+        var synced = await(endpoint, "knowledge", "SYNCED");
+        assertThat(synced.path("remoteId").asText()).isEqualTo("csv-knowledge");
+        assertThat(BUSINESS_AFFIXES.getOrDefault("csv-knowledge", List.of())).isEmpty();
+        assertThat(FILE_WRITES).hasSize(uploads);
+        var receipt = getBody(endpoint + "/sync-receipt");
+        assertThat(receipt.path("summaryMatches").asBoolean()).isTrue();
+        assertThat(receipt.path("attachmentUrl").isNull()).isTrue();
+    }
+
+    @Test
+    void verifiesImageBytesAndLinkAndKeepsBusinessRecordUncreatedWhenUploadIsRejected() throws Exception {
+        String remoteId = "verified-image-attachment";
+        var image = new java.awt.image.BufferedImage(24, 16, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        var output = new java.io.ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(image, "PNG", output);
+        byte[] bytes = output.toByteArray();
+        var uploaded = body(mvc.perform(multipart("/api/materials/upload")
+                .file(new MockMultipartFile("file", "样例图片.png", "image/png", bytes))
+                .param("title", "collector-seed-" + remoteId).with(user("collector").roles("ADMIN")).with(csrf())));
+        String material = "/api/materials/" + uploaded.path("materialId").asText();
+        mvc.perform(get(material + "/original").param("preview", "true").with(user("reviewer").roles("REVIEWER")))
+                .andExpect(status().isOk()).andExpect(content().contentType("image/png")).andExpect(content().bytes(bytes));
+        postBody(material + "/decision", Map.of("revision", 1, "approved", true, "sourceAbstract", "用于原件验收的图片摘要。"));
+        var draft = postBody(material + "/drafts", Map.of("typeCode", "31", "knowledgeClass", "17", "useAi", false));
+        String endpoint = "/api/knowledge/" + draft.path("id").asText();
+        var pending = postBody(endpoint + "/submit", Map.of("revision", draft.path("revision").asInt()));
+        var approved = compareAndApprove(endpoint, pending.path("revision").asInt(), "CREATE");
+        String materialId = uploaded.path("materialId").asText();
+        var sizeUpdate = "UPDATE mc_material SET size_bytes=:size WHERE id=:id";
+        store.db().sql(sizeUpdate).param("size", 3_221_225_473L).param("id", materialId).update();
+        try {
+            mvc.perform(post(endpoint + "/sync").contentType(MediaType.APPLICATION_JSON)
+                    .content(json.writeValueAsBytes(Map.of("revision", approved.path("revision").asInt())))
+                    .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("3,221,225,472")));
+            assertThat(BUSINESS_RECORDS).doesNotContainKey(remoteId);
+        } finally {
+            store.db().sql(sizeUpdate).param("size", bytes.length).param("id", materialId).update();
+        }
+        REJECT_ATTACHMENT.set(".png");
+        try {
+            postBody(endpoint + "/sync", Map.of("revision", approved.path("revision").asInt()));
+            var rejected = await(endpoint, "knowledge", "SYNC_FAILED");
+            assertThat(rejected.path("remoteId").isNull()).isTrue();
+            assertThat(BUSINESS_RECORDS).doesNotContainKey(remoteId);
+            postBody(endpoint + "/sync", Map.of("revision", rejected.path("revision").asInt()));
+            await(endpoint, "knowledge", "SYNCED");
+        } finally {
+            REJECT_ATTACHMENT.set(null);
+        }
+        String path = BUSINESS_AFFIXES.get(remoteId).getFirst();
+        assertThat(REMOTE_FILES.get(path)).isEqualTo(bytes);
+        var receipt = getBody(endpoint + "/sync-receipt");
+        assertThat(receipt.path("attachmentMatches").asBoolean()).isTrue();
+        assertThat(receipt.path("attachmentLinkMatches").asBoolean()).isTrue();
+        assertThat(receipt.path("attachmentUrl").asText()).endsWith(".png");
     }
 
     @Test
@@ -502,6 +585,7 @@ class WorkflowIntegrationTest {
     }
 
     @Autowired MockMvc mvc;
+    @Autowired jakarta.servlet.MultipartConfigElement multipartConfig;
     @Autowired ObjectMapper json;
     @Autowired Store store;
     @Autowired CollectionService collection;
@@ -600,9 +684,19 @@ class WorkflowIntegrationTest {
 
     @Test
     void keepsPdfOriginalAndReconcilesInterruptedRemoteWrites() throws Exception {
-        JsonNode limits = getBody("/api/session").path("uploadLimits");
-        assertThat(limits.path("pdfBytes").asLong()).isEqualTo(4_294_967_296L);
-        assertThat(limits.path("otherBytes").asLong()).isEqualTo(20_971_520L);
+        var session = getBody("/api/session");
+        assertThat(session.path("businessOriginalBytes").asLong()).isEqualTo(3_221_225_472L);
+        JsonNode limits = session.path("uploadLimits");
+        assertThat(limits.path("fileBytes").asLong()).isEqualTo(3_221_225_472L);
+        assertThat(limits.path("pdfBytes").asLong()).isEqualTo(3_221_225_472L);
+        assertThat(limits.path("otherBytes").asLong()).isEqualTo(3_221_225_472L);
+        assertThat(multipartConfig.getMaxFileSize()).isEqualTo(3_221_225_472L);
+        assertThat(multipartConfig.getMaxRequestSize()).isEqualTo(3_222_274_048L);
+        var oversized = new MockMultipartFile("file", "over-limit.csv", "text/csv", new byte[] {1}) {
+            @Override public long getSize() { return 3_221_225_473L; }
+        };
+        mvc.perform(multipart("/api/materials/upload").file(oversized).with(user("collector").roles("ADMIN")).with(csrf()))
+                .andExpect(status().isPayloadTooLarge()).andExpect(jsonPath("$.message").value("单份原件最大 3 GB"));
         byte[] pdf = pdf();
         JsonNode uploaded = body(mvc.perform(multipart("/api/materials/upload")
                 .file(new MockMultipartFile("file", "synthetic.pdf", "application/pdf", pdf))
@@ -2845,6 +2939,10 @@ class WorkflowIntegrationTest {
                             if (!folder.find()) throw new AssertionError("Missing attachment directory");
                             String fileName = new String(name.group(1).getBytes(StandardCharsets.ISO_8859_1),StandardCharsets.UTF_8);
                             String storage = "knowledgeAffix/" + folder.group(1) + "/" + fileName;
+                            String rejected = REJECT_ATTACHMENT.get();
+                            if (rejected != null && fileName.endsWith(rejected) && REJECT_ATTACHMENT.compareAndSet(rejected, null)) {
+                                yield Map.of("code", 1, "success", false, "message", "图片附件被测试接口拒绝");
+                            }
                             int start = multipart.indexOf("\r\n\r\n",name.end()) + 4;
                             int end = multipart.lastIndexOf("\r\n--");
                             REMOTE_FILES.put(storage, Arrays.copyOfRange(request,start,end));

@@ -41,13 +41,17 @@ class BusinessPdfLinks {
     }
 
     Result addMissingWord(String id, int revision, String actor) {
-        return withWriter(() -> addWordWithLease(id, revision, actor));
+        return withWriter(() -> repairAttachmentWithLease(id, revision, actor, true));
+    }
+
+    Result repairAttachment(String id, int revision, String actor) {
+        return withWriter(() -> repairAttachmentWithLease(id, revision, actor, false));
     }
 
     private Result withWriter(java.util.function.Supplier<Result> action) {
         if (!cdss.writeEnabled()) throw conflict("服务端尚未启用 4.23 同步");
         var lease = id();
-        if (!reviews.claimWriter(lease,Duration.ofMinutes(4).toMillis()))
+        if (!reviews.claimWriter(lease,Duration.ofMinutes(15).toMillis()))
             throw conflict("4.23 正在办理另一条知识，请稍后重试");
         try {
             return action.get();
@@ -108,11 +112,11 @@ class BusinessPdfLinks {
         return result(actual,remote,name,path,saved.versionNo()+1);
     }
 
-    private Result addWordWithLease(String id, int revision, String actor) {
+    private Result repairAttachmentWithLease(String id, int revision, String actor, boolean wordOnly) {
         var draft = currentSynced(id, revision);
         String remote = draft.remoteId();
         var material = store.requireActive(store.material(draft.materialId()));
-        if (!material.word()) throw conflict("该知识没有可补绑的 Word 原件");
+        if (!material.businessAttachment() || (wordOnly && !material.word())) throw conflict("该知识没有可补绑的业务原件");
         var category = workflow.schema(draft).category();
         var saved = reviews.savedVersion(draft).orElseThrow(() -> conflict("缺少已同步版本"));
         var baseline = versionSnapshot(saved.afterJson());
@@ -122,41 +126,47 @@ class BusinessPdfLinks {
             throw conflict("请核对最新业务内容。仅可补绑类别有效、停用、未发布且未锁定的采集知识");
 
         String displayName = store.displayFileName(material);
-        String path = CdssClient.namedOriginalPath(id, displayName, material.sha256(), material.formatCode());
-        String name = CdssClient.pdfFileName(path);
+        String path = business.matchingOriginalPath(before, material);
         String attachmentId = id.replace("-", "");
         var original = store.verifiedOriginal(material);
         ObjectNode actual = before;
-        if (before.path("attachments").isEmpty()) {
-            if (!baseline.path("attachments").isEmpty() || !business.emptyAttachmentSection(before)
-                    || !business.emptyAttachmentSection(baseline))
-                throw conflict("已有附件或参考文献需要保留，请在知识修订中核对原件");
-            if (!material.sha256().equals(cdss.attachmentChecksum(path, false))) {
-                cdss.uploadOriginal(id, displayName, material, original);
+        if (path == null) {
+            cdss.validateOriginalTransfer(material);
+            if (!baseline.path("attachments").equals(before.path("attachments"))
+                    || before.path("attachments").valueStream().anyMatch(row -> attachmentId.equals(row.path("id").asText()))) {
+                throw conflict("已有附件关系发生变化，请从知识修订中核对原件");
             }
-            if (!material.sha256().equals(cdss.attachmentChecksum(path, false)))
-                throw new CdssClient.RemoteFailure("4.23 上传的 Word 文件校验值与原件不符");
+            path = CdssClient.namedOriginalPath(id, displayName, material.sha256(), material.formatCode());
+            if (!material.sha256().equals(cdss.attachmentChecksum(path, material.pdf()))) {
+                path = cdss.uploadOriginal(id, displayName, material, original);
+            }
+            if (!material.sha256().equals(cdss.attachmentChecksum(path, material.pdf())))
+                throw new CdssClient.RemoteFailure("4.23 上传的文件校验值与原件不符");
             if (!before.equals(business.snapshot(remote, category))) throw conflict("4.23 状态已变化，请重新核对");
-            cdss.bindAttachment(remote, path, name, attachmentId);
+            cdss.bindAttachment(remote, path, CdssClient.pdfFileName(path), attachmentId);
             actual = business.snapshot(remote, category);
+            String preserved = business.restoreReferences(before.path("content").asText(), actual);
+            if (preserved != null) {
+                cdss.update(remote, business.attachmentReferenceForm(actual, category, preserved));
+                actual = business.snapshot(remote, category);
+            }
         }
-        if (!business.sameOutsidePdfLinks(before, actual) || !verifiedWordLink(actual, path, name, attachmentId, material.sha256()))
-            throw conflict("4.23 原件、正文或状态与补绑要求不符，请核对附件与同步记录");
-        if (completeWordLink(baseline, path, name, attachmentId)) return result(actual, remote, name, path, saved.versionNo());
-        if (!baseline.path("attachments").isEmpty()) throw conflict("已有同步版本的附件与当前记录不符");
-        recordRepair(draft, baseline, actual, "", path, "Word 原件链接", "BUSINESS_WORD_ATTACHED", actor);
+        String name = business.attachmentName(actual, path);
+        if (!business.sameOutsidePdfLinks(before, actual)) throw conflict("4.23 正文或状态变化，请核对附件与同步记录");
+        String content = business.readableAttachmentContent(actual, path, name);
+        if (content != null) {
+            var withAttachment = actual;
+            cdss.update(remote, business.attachmentReferenceForm(actual, category, content));
+            actual = business.snapshot(remote, category);
+            if (!actual.path("attachments").equals(withAttachment.path("attachments"))) throw conflict("4.23 附件关系发生变化");
+        }
+        if (!business.sameOutsidePdfLinks(before, actual) || !business.originalLink(actual, path)
+                || !material.sha256().equals(cdss.attachmentChecksum(path, material.pdf()))) {
+            throw conflict("4.23 原件、正文或状态与修复要求不符，请核对附件与同步记录");
+        }
+        if (before == actual && business.originalLink(baseline, path)) return result(actual, remote, name, path, saved.versionNo());
+        recordRepair(draft, before == actual ? baseline : before, actual, "", path, "原件链接", "BUSINESS_ORIGINAL_REPAIRED", actor);
         return result(actual, remote, name, path, saved.versionNo() + 1);
-    }
-
-    private boolean completeWordLink(ObjectNode snapshot, String path, String name, String attachmentId) {
-        var bound = snapshot.path("attachments").path(0);
-        return snapshot.path("attachments").size() == 1 && path.equals(bound.path("path").asText())
-                && name.equals(bound.path("name").asText()) && attachmentId.equals(bound.path("id").asText())
-                && business.attachmentReferencesOnly(snapshot, true) && business.nativePdfPreview(snapshot, path, name);
-    }
-
-    private boolean verifiedWordLink(ObjectNode snapshot, String path, String name, String attachmentId, String sha256) {
-        return completeWordLink(snapshot, path, name, attachmentId) && sha256.equals(cdss.attachmentChecksum(path, false));
     }
 
     private Records.Knowledge currentSynced(String id, int revision) {

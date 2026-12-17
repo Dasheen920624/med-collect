@@ -53,6 +53,9 @@ class SyncService {
         var approval = reviews.approved(id).orElse(null);
         requireWriteAuthority(current, approval);
         boolean metadata = approval != null && approval.plan().metadataCorrection();
+        if (material.businessAttachment() && (approval == null || approval.plan().uploadOriginal())) {
+            cdss.validateOriginalTransfer(material);
+        }
         if (!metadata) workflow.requireSource(material, current.typeCode());
         if (!metadata && current.syncPhase() == null && approval != null && approval.plan().operation() != BusinessKnowledge.Operation.SKIP) {
             workflow.requireManualQuality(current, material);
@@ -99,8 +102,8 @@ class SyncService {
             else if (!business.targetCategory(business.snapshot(remoteId,schema.category()), knowledge, schema.category())) categoryChanged(knowledge);
             if (material.businessAttachment()) {
                 syncOriginal(owned(id, token), material, remoteId, token, actor, null);
+                restoreNewOriginalReferences(knowledge, material, schema, remoteId);
                 ensureReadableOriginalReferences(id, material, remoteId, schema.category(), token);
-                if (material.word()) restoreNewWordReferences(knowledge, material, schema, remoteId);
             }
             ObjectNode actual = business.snapshot(remoteId, schema.category());
             business.verifyCreated(knowledge, material, actual, true, legacyCreation(id));
@@ -151,6 +154,7 @@ class SyncService {
                               SyncReviews.Approved approval, String token, String actor) {
         var category = schema.category();
         String remoteId;
+        String attachment = knowledge.attachmentUrl();
         boolean legacy = legacyCreation(knowledge.id());
         if (CREATE_RECEIVED.equals(knowledge.syncPhase())) {
             remoteId = knowledge.remoteId();
@@ -168,18 +172,19 @@ class SyncService {
             var form = business.createForm(knowledge, material, schema);
             business.requirePublishableForm(form, material);
             cdss.prepareWrite();
-            checkpoint(knowledge.id(), token, actor, "POSTING", null, null);
+            if (material.businessAttachment()) attachment = prepareOriginal(knowledge, material);
+            checkpoint(knowledge.id(), token, actor, "POSTING", null, attachment);
             try {
                 remoteId = cdss.create(form);
             } catch (CdssClient.Rejected e) {
                 checkpoint(knowledge.id(), token, actor, null, null, null);
                 throw e;
             }
-            checkpoint(knowledge.id(), token, actor, CREATE_RECEIVED, remoteId, null);
+            checkpoint(knowledge.id(), token, actor, CREATE_RECEIVED, remoteId, attachment);
             legacy = false;
         }
         business.verifyCreated(knowledge, material, business.snapshot(remoteId, category), false, legacy);
-        checkpoint(knowledge.id(), token, actor, "CREATED", remoteId, null);
+        checkpoint(knowledge.id(), token, actor, "CREATED", remoteId, attachment);
         return remoteId;
     }
 
@@ -209,10 +214,12 @@ class SyncService {
             return;
         }
         origins.requireOwned(remoteId);
-        if (material.word() && !plan.uploadOriginal() && business.matchingOriginalPath(current, material) == null) {
-            throw new BusinessKnowledge.ReviewChanged("业务知识缺少 Word 原件，请重新核对同步差异并审核");
+        if (material.businessAttachment() && !plan.metadataCorrection() && !plan.uploadOriginal()
+                && business.matchingOriginalPath(current, material) == null) {
+            throw new BusinessKnowledge.ReviewChanged("业务知识缺少原件，请重新核对同步差异并审核");
         }
         if (knowledge.syncPhase() == null || "UPDATE_POSTING".equals(knowledge.syncPhase())) {
+            String attachment = knowledge.attachmentUrl();
             if (!business.matchesUpdate(plan, current, false)) {
                 if (!plan.baseline().equals(BusinessKnowledge.fingerprint(current))) {
                     if (knowledge.syncPhase() == null) throw new BusinessKnowledge.ReviewChanged("4.23 原业务记录已变化，请重新对比并审核");
@@ -233,10 +240,11 @@ class SyncService {
                     business.requirePublishableForm(plan.form(), material);
                 }
                 cdss.prepareWrite();
-                checkpoint(id, token, actor, "UPDATE_POSTING", remoteId, null);
+                if (plan.uploadOriginal()) attachment = prepareOriginal(knowledge, material);
+                checkpoint(id, token, actor, "UPDATE_POSTING", remoteId, attachment);
                 cdss.update(remoteId, business.updateForm(plan,schema.category(),plan.form().get("content")));
             }
-            checkpoint(id, token, actor, "UPDATED", remoteId, null);
+            checkpoint(id, token, actor, "UPDATED", remoteId, attachment);
         }
         current = business.snapshot(remoteId, schema.category());
         if (plan.metadataCorrection() && plan.before().path("attachments").valueStream().anyMatch(file -> {
@@ -265,7 +273,7 @@ class SyncService {
                 }
             }
         }
-        current = ensureReadableOriginalReferences(id, material, remoteId, schema.category(), token);
+        if (material.businessAttachment()) current = ensureReadableOriginalReferences(id, material, remoteId, schema.category(), token);
         if (!business.receipt(knowledge,material,current,plan).verified()) {
             throw new CdssClient.RemoteFailure("4.23 回读的标题、类别、摘要或原件与已审核更新不一致");
         }
@@ -279,12 +287,12 @@ class SyncService {
         String namedPath = CdssClient.namedOriginalPath(knowledge.id(), displayName, material.sha256(), material.formatCode());
         String attachment = knowledge.attachmentUrl();
         if (attachment == null) {
-            attachment = cdss.uploadOriginal(knowledge.id(), displayName, material, store.verifiedOriginal(material));
-            checkpoint(knowledge.id(), token, actor, "UPLOADED", remoteId, attachment);
+            attachment = prepareOriginal(knowledge, material);
         }
         if (!material.sha256().equals(cdss.attachmentChecksum(attachment, material.pdf()))) {
             throw new CdssClient.RemoteFailure("4.23 上传的文件校验值与原件不符，未确认附件绑定");
         }
+        if (!"UPLOADED".equals(knowledge.syncPhase())) checkpoint(knowledge.id(), token, actor, "UPLOADED", remoteId, attachment);
         if (!cdss.hasAttachment(remoteId, attachment)) {
             String attachmentId = knowledge.id().replace("-", "");
             if (replacementId != null) {
@@ -302,7 +310,19 @@ class SyncService {
         checkpoint(knowledge.id(), token, actor, "ATTACHED", remoteId, attachment);
     }
 
-    private void restoreNewWordReferences(Knowledge draft, Material material, KnowledgeTemplates.Schema schema, String remoteId) {
+    private String prepareOriginal(Knowledge draft, Material material) {
+        var local = store.verifiedOriginal(material);
+        String name = store.displayFileName(material);
+        String target = CdssClient.namedOriginalPath(draft.id(), name, material.sha256(), material.formatCode());
+        if (material.sha256().equals(cdss.attachmentChecksum(target, material.pdf()))) return target;
+        String path = cdss.uploadOriginal(draft.id(), name, material, local);
+        if (!material.sha256().equals(cdss.attachmentChecksum(path, material.pdf()))) {
+            throw new CdssClient.RemoteFailure("4.23 暂未返回与原件一致的文件，知识尚未写入");
+        }
+        return path;
+    }
+
+    private void restoreNewOriginalReferences(Knowledge draft, Material material, KnowledgeTemplates.Schema schema, String remoteId) {
         var current = business.snapshot(remoteId, schema.category());
         String approved = business.createForm(draft, material, schema).get("content");
         String restored = business.restoreReferences(approved, current);
@@ -314,21 +334,20 @@ class SyncService {
         Knowledge draft = owned(id, token);
         ObjectNode current = business.snapshot(remoteId, category);
         String originalPath = draft.attachmentUrl();
-        if (originalPath == null && material.businessAttachment()) originalPath = business.matchingOriginalPath(current, material);
-        String displayName = store.displayFileName(material);
-        if (originalPath != null && CdssClient.pdfFileName(originalPath)
-                .equals(CdssClient.pdfFileName(CdssClient.namedOriginalPath(id, displayName, material.sha256(), material.formatCode())))) {
-            displayName = CdssClient.pdfFileName(originalPath);
-        }
-        String content = business.readableAttachmentContent(current, originalPath, displayName);
+        if (originalPath == null) originalPath = business.matchingOriginalPath(current, material);
+        if (originalPath == null) throw new CdssClient.RemoteFailure("4.23 未回读到知识原件");
+        String content = business.readableAttachmentContent(current, originalPath, business.attachmentName(current, originalPath));
         if (content != null) {
             cdss.update(remoteId, business.attachmentReferenceForm(current, category, content));
-            current = business.snapshot(remoteId, category);
-            if (business.readableAttachmentContent(current, originalPath, displayName) != null) {
-                throw new CdssClient.RemoteFailure("4.23 未保留中文显示名称和原件链接");
+            ObjectNode after = business.snapshot(remoteId, category);
+            if (!business.sameOutsidePdfLinks(current, after) || !current.path("attachments").equals(after.path("attachments"))) {
+                throw new CdssClient.RemoteFailure("4.23 保存原件链接后，业务正文、附件关系或状态发生变化");
             }
+            current = after;
         }
-        return refreshNativePdfPreviews(remoteId,category,current);
+        if (material.pdf()) current = refreshNativePdfPreviews(remoteId, category, current);
+        if (!business.originalLink(current, originalPath)) throw new CdssClient.RemoteFailure("4.23 未回读到可打开的原件链接");
+        return current;
     }
 
     private ObjectNode refreshNativePdfPreviews(String remoteId, KnowledgeTemplates.Category category, ObjectNode current) {
@@ -418,6 +437,7 @@ class SyncService {
 
     private void checkpoint(String id, String token, String actor, String phase, String remote, String attachment) {
         transactions.executeWithoutResult(tx -> {
+            reviews.renewWriter(token, LEASE_MILLIS);
             changed(store.db().sql("""
                     UPDATE mc_knowledge SET sync_phase = :phase, remote_id = :remote, attachment_url = :attachment,
                       sync_lease = :lease, updated_at = :now WHERE id = :id AND status = 'SYNCING' AND sync_token = :token

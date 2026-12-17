@@ -31,7 +31,7 @@ class SyncReviews {
     record Preview(String id, boolean approved, BusinessKnowledge.Operation operation, String doi, boolean mayResetBusinessReview,
                    BusinessKnowledge.Candidate target, List<BusinessKnowledge.Candidate> candidates,
                    List<BusinessKnowledge.Difference> differences, List<BusinessKnowledge.Candidate> related,
-                   boolean similarityChecked, List<String> qualityIssues) {}
+                   boolean similarityChecked, boolean uploadOriginal, List<String> qualityIssues) {}
     record Version(String id, String knowledgeId, String remoteId, int versionNo, BusinessKnowledge.Operation operation,
                    String reviewer, long approvedAt, long syncedAt) {}
     private record Recorded(String beforeJson, String afterJson, String changesJson) {}
@@ -445,6 +445,12 @@ class SyncReviews {
                 """).param("token", token).param("until", now + duration).param("now", now).update() == 1;
     }
 
+    void renewWriter(String token, long duration) {
+        changed(store.db().sql("""
+                UPDATE mc_sync_writer SET lease_until = :until WHERE id = 1 AND lease_token = :token
+                """).param("token", token).param("until", store.now() + duration).update());
+    }
+
     void releaseWriter(String token) {
         store.db().sql("UPDATE mc_sync_writer SET lease_token = NULL, lease_until = NULL WHERE id = 1 AND lease_token = :token")
                 .param("token", token).update();
@@ -505,7 +511,8 @@ class SyncReviews {
                 || plan.before().path("auditStatus").asInt() != 0 || plan.before().path("releaseStatus").asInt() != 0);
         var related = plan.related().stream().map(this::withCurrentOrigin).toList();
         return new Preview(id, approved && operation != REFERENCE_ONLY, operation, plan.doi(), mayReset,
-                target, candidates, plan.differences(), related, plan.similarityChecked(), qualityIssues);
+                target, candidates, plan.differences(), related, plan.similarityChecked(),
+                (operation == CREATE || operation == UPDATE) && plan.uploadOriginal(), qualityIssues);
     }
 
     private BusinessKnowledge.Plan readPlan(String raw) {

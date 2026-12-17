@@ -170,8 +170,8 @@ class Store {
                 .param("id", materialId).param("path", path).update();
     }
 
-    Path stagePdfUpload() throws IOException {
-        return Files.createTempFile(originals.uploadDirectory(), "medcollect-pdf-", ".pdf");
+    Path stageOriginal() throws IOException {
+        return Files.createTempFile(originals.uploadDirectory(), "medcollect-original-", ".part");
     }
 
     Path verifiedOriginal(Material material) {
@@ -185,7 +185,7 @@ class Store {
     private Path originalFile(Material material, boolean reuseCheck) {
         try {
             var path = originals.original(originalPath(material.id()));
-            long max = material.pdf() ? DocumentReader.MAX_PDF_BYTES : DocumentReader.MAX_BYTES;
+            long max = DocumentReader.MAX_ARCHIVED_BYTES;
             var stamp = originalStamp(path, material);
             if (stamp.bytes() <= 0 || stamp.bytes() > max || stamp.bytes() != material.sizeBytes()) {
                 throw new IOException("Original size differs from the material record");

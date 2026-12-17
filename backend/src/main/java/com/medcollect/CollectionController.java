@@ -68,7 +68,10 @@ class CollectionController {
                 "admin", authentication.getAuthorities().stream().anyMatch(a -> a.getAuthority().equals("ROLE_ADMIN")),
                 "webSearch", !Support.trim(settings.searxUrl()).isBlank(), "cdssConfigured", cdss.configured(),
                 "cdssSync", cdss.writeEnabled(),
-                "uploadLimits", Map.of("pdfBytes", DocumentReader.MAX_PDF_BYTES, "otherBytes", DocumentReader.MAX_BYTES));
+                "businessOriginalFormats", DocumentReader.BUSINESS_FORMATS,
+                "businessOriginalBytes", DocumentReader.MAX_UPLOAD_BYTES,
+                "uploadLimits", Map.of("fileBytes", DocumentReader.MAX_UPLOAD_BYTES,
+                        "pdfBytes", DocumentReader.MAX_UPLOAD_BYTES, "otherBytes", DocumentReader.MAX_UPLOAD_BYTES));
     }
 
     @GetMapping("/dashboard")
@@ -231,9 +234,9 @@ class CollectionController {
     }
 
     @GetMapping("/materials/{id}/original")
-    ResponseEntity<Resource> original(@PathVariable String id, @RequestParam(defaultValue = "false") boolean preview) {
+    ResponseEntity<Resource> original(@PathVariable String id, @RequestParam(defaultValue = "false") boolean preview) throws IOException {
         Material material = store.material(id);
-        if (preview && !material.pdf() && !"METADATA".equals(material.formatCode())) {
+        if (preview && !material.pdf() && !material.image() && !"METADATA".equals(material.formatCode())) {
             String text = store.extractedText(material);
             String previewText = material.title() + "\n\n" + (Support.trim(text).isEmpty()
                     ? "暂无可阅读的提取文本，请下载原件查看。" : "原件文字预览。可下载原件查看全文与排版。\n\n" + text);
@@ -243,12 +246,13 @@ class CollectionController {
                     .header("X-Frame-Options", "DENY")
                     .body(new ByteArrayResource(previewText.getBytes(StandardCharsets.UTF_8)));
         }
-        boolean inline = preview && material.pdf();
+        var path = store.readableOriginal(material);
+        boolean inline = preview && (material.pdf() || (material.image() && DocumentReader.imagePreview(path, material.formatCode())));
         var disposition = (inline ? ContentDisposition.inline() : ContentDisposition.attachment())
                 .filename(store.displayFileName(material), StandardCharsets.UTF_8).build();
-        var file = new FileSystemResource(store.readableOriginal(material));
+        var file = new FileSystemResource(path);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
-                .contentType(inline ? MediaType.APPLICATION_PDF : MediaType.APPLICATION_OCTET_STREAM)
+                .contentType(inline ? MediaType.parseMediaType(material.mimeType()) : MediaType.APPLICATION_OCTET_STREAM)
                 .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
                 .header("X-Content-Type-Options", "nosniff")
                 .header("X-Frame-Options", inline ? "SAMEORIGIN" : "DENY")

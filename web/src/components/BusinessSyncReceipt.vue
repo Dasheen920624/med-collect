@@ -4,7 +4,7 @@ import { ExternalLink } from '@lucide/vue'
 import { api, send } from '../api'
 import KnowledgeDifferences from './KnowledgeDifferences.vue'
 
-const props = defineProps({ draft: Object, canRepairWord: Boolean })
+const props = defineProps({ draft: Object, canRepairOriginal: Boolean })
 const emit = defineEmits(['changed'])
 const result = ref(null)
 const busy = ref(false)
@@ -25,7 +25,8 @@ const checks = computed(() => {
     ['业务正文栏目', r.fieldsMatch],
     ['业务字典关联', r.relationsMatch],
     ['采集端原件 SHA-256', r.originalMatches],
-    ['业务端原件 SHA-256', r.attachmentMatches ?? r.pdfMatches]
+    ['业务端原件 SHA-256', r.attachmentMatches ?? r.pdfMatches],
+    ['业务知识页原件链接', r.attachmentLinkMatches]
   ].filter(([, matches]) => typeof matches === 'boolean')
 })
 const enabled = computed(() => ({ '1': '启用', '0': '停用' })[result.value?.enabled] || '未返回')
@@ -38,11 +39,11 @@ async function verify() {
   finally { busy.value = false }
 }
 
-async function addWord() {
+async function repairOriginal() {
   busy.value = true
   error.value = ''
   try {
-    await send('/knowledge/' + props.draft.id + '/word-attachment', { revision: props.draft.revision })
+    await send('/knowledge/' + props.draft.id + '/original-attachment', { revision: props.draft.revision })
     emit('changed')
     await verify()
   } catch (e) { error.value = e.message }
@@ -65,9 +66,13 @@ async function addWord() {
           <dt>{{ label }}</dt><dd>{{ matches ? '一致' : '有差异或缺失' }}</dd>
         </div>
       </dl>
+      <a v-if="result.attachmentUrl" class="link" :href="result.attachmentUrl" target="_blank" rel="noopener noreferrer">
+        {{ result.attachmentName }} <ExternalLink :size="14" />
+      </a>
       <KnowledgeDifferences :differences="result.differences ?? []" :expected-label="baseline" />
-      <button v-if="canRepairWord && result.collectorCreated && result.attachmentMatches === false && result.enabled === '0' && result.publication === '0'"
-        type="button" class="button secondary" :disabled="busy" @click="addWord">补绑 Word 原件</button>
+      <button v-if="canRepairOriginal && result.collectorCreated && (result.attachmentMatches === false || result.attachmentLinkMatches === false)
+                     && result.enabled === '0' && result.publication === '0'"
+        type="button" class="button secondary" :disabled="busy" @click="repairOriginal">修复业务原件链接</button>
       <div v-if="result.qualityIssues?.length" class="message">
         <strong>待复核事项</strong>
         <ul><li v-for="issue in result.qualityIssues" :key="issue">{{ issue }}</li></ul>

@@ -1,8 +1,22 @@
 # 医疗文献采集系统 Docker 部署与更新
 
+## 2026-12-17 统一原件上传与业务附件
+
+3.27 发行 `0.1.36-20261217-103412-bd1fe3e8bd65`，JAR SHA-256 为 `bd1fe3e8bd658b17337308d14ae90c731f0c3297d0c46e4b883def1a4c23126e`。发行目录为 `/zoesoft/med-collect/releases/0.1.36-20261217-103412-bd1fe3e8bd65/`，前一发行是 `0.1.36-20261217-101815-ab9a89c5cc83`。沿用 Oracle 表结构与原件卷。
+
+手工上传与业务附件同步的单份上限均为 **3 GiB（3,221,225,472 字节）**。应用使用同一上限校验文件，multipart 单次请求可以额外容纳 1 MiB 的表单开销。历史版本中已存入的 4 GiB 内原件仍可下载。手工上传支持 PDF、DOC、DOCX、PNG、JPG、JPEG、GIF、BMP、TXT、CSV、XLS、XLSX、HTML。文件使用原件卷的 `.uploads` 暂存，通过校验后移动到原件目录。Oracle 存储原件路径、摘要和文件指纹。文本和办公文件提供限长文字预览，完整内容和排版可下载原件查看。较大的旧版 DOC 可能仅能下载。网站抓取与业务文献导入沿用各自的下载限制。
+
+业务附件允许 PDF、DOC、DOCX、PNG、JPG、JPEG、GIF、BMP。手工上传在选中超限文件时提示文件名。若历史原件超过 3 GiB，审核页会提醒并停用附件同步操作，接口在写入业务记录前核验大小。其他格式原件由采集端保留，继续支持同步审核后的知识内容。
+
+同步时先上传原件并回读指纹，再写知识和绑定附件。PDF 知识页链接打开预览，Word 和图片链接下载原件。标题、类别、摘要、原件 SHA-256 和知识页链接都通过回读后，采集端登记同步完成。管理端的「修复业务原件链接」适用于采集系统首建、停用、未发布且未锁定的最新版本，补绑或修复后登记同步版本。[开发交接](handoff.md#节点-70--统一原件上传与业务附件)
+
+负责 4.23 上传服务的人员应核对 multipart 的单份文件、总请求及网关限制。按 3 GiB 接收原件时，总请求需要额外容纳 multipart 开销，例如 `3073MB`。参考业务源码 `jc-common/src/main/java/com/zoe/boot/upload/UploadService.java` 的 `saveFile` 使用 `MultipartFile.getBytes()`。若现网仍使用该实现，需要让业务附件直接流式写入磁盘，并以实际文件完成接收、下载和指纹联调。采集端大于 100 MiB 的业务附件上传请求超时为 15 分钟。[Spring Boot multipart 配置](https://docs.spring.io/spring-boot/3.5/api/java/org/springframework/boot/autoconfigure/web/servlet/MultipartProperties.html) · [Nginx 请求体上限](https://nginx.org/en/docs/http/ngx_http_core_module.html#client_max_body_size)
+
+Vue 构建和 68 项 Java 测试通过。隔离环境用浏览器上传恰好 3 GiB 的 DOCX，验证超限 1 字节提示、文字预览、跨 2 GiB 分段读取以及完整下载指纹。图片、超过 20 MiB 的 CSV 和 XLSX、HTML 和 TXT 均完成预览与下载检查。业务附件超限拦截通过接口测试。3.27 的两个手工上传入口均通过 3 GiB 提示复验。4.23 完成了现有 Word 原件的知识页下载和指纹回读。本次 3 GiB 满载传输在采集端验收。凭据保存于 `/zoesoft/med-collect/operations/unified-originals-20261217/`。
+
 ## 2026-12-17 4 GB PDF 上传与进度
 
-3.27 发行 `0.1.36-20261217-090340-5186c2e4f753`，JAR SHA-256 为 `5186c2e4f753f95358a73eb32c6397493e578c26bed29f758a61698441e284af`。发行目录为 `/zoesoft/med-collect/releases/0.1.36-20261217-090340-5186c2e4f753/`。`previous.env` 指向 `0.1.36-20261216-174533-501735ce1fba`。应用沿用 Oracle 表结构和原件卷。
+该次发行 `0.1.36-20261217-090340-5186c2e4f753`，JAR SHA-256 为 `5186c2e4f753f95358a73eb32c6397493e578c26bed29f758a61698441e284af`。发行目录为 `/zoesoft/med-collect/releases/0.1.36-20261217-090340-5186c2e4f753/`。该次切换前的发行是 `0.1.36-20261216-174533-501735ce1fba`。应用沿用 Oracle 表结构和原件卷。
 
 手工上传单份 PDF 上限为 4 GiB，即 4,294,967,296 字节。其他格式单份上限为 20 MiB。Spring Boot 的 multipart 单次请求上限为 4097 MiB，包含表单开销。若在应用前加设代理，需要让上传路由接受这一请求大小，并给足大文件传输时间。[Spring Boot multipart 配置](https://docs.spring.io/spring-boot/3.5/api/java/org/springframework/boot/autoconfigure/web/servlet/MultipartProperties.html)
 
