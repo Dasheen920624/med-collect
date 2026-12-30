@@ -1,6 +1,14 @@
 ARG TEMURIN_IMAGE=eclipse-temurin:21-jre-jammy
 FROM ${TEMURIN_IMAGE}
 
+RUN sed -i -e 's|http://archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' \
+    -e 's|http://security.ubuntu.com/ubuntu|https://security.ubuntu.com/ubuntu|g' /etc/apt/sources.list \
+    && apt-get -o Acquire::Languages=none -o Acquire::https::Timeout=30 -o Acquire::Retries=2 update \
+    && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-osd \
+        tesseract-ocr-eng tesseract-ocr-chi-sim tesseract-ocr-chi-tra tesseract-ocr-fra \
+        tesseract-ocr-deu tesseract-ocr-spa \
+    && rm -rf /var/lib/apt/lists/*
+
 ARG JAR_SHA256
 LABEL org.opencontainers.image.title="med-collect" \
       cn.zoesoft.med-collect.jar-sha256="${JAR_SHA256}"

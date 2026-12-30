@@ -3,6 +3,8 @@ package com.medcollect;
 import static com.medcollect.Records.*;
 import static com.medcollect.Support.*;
 
+import com.medcollect.CollectionSettings.OutputLanguage;
+
 import java.sql.Types;
 import java.util.HashSet;
 import java.util.List;
@@ -26,30 +28,33 @@ import org.springframework.web.server.ResponseStatusException;
 class ParseJobs {
     private static final Logger log = LoggerFactory.getLogger(ParseJobs.class);
     private static final String INTERRUPTED = "解析中断或超时，可按原设置重试";
-    private static final String COLUMNS = "id, material_id, state, started_at, queued_at, actor, request_json";
+    private static final String COLUMNS = "id, material_id, state, started_at, queued_at, actor, request_json, parse_language";
     record Entry(@NotNull @Valid DraftInput draft, @NotBlank @Size(max = 400) String label) {}
     record Batch(@NotNull @Size(min = 1, max = 50) List<@NotNull @Valid Entry> entries) {}
-    record Job(String id, String label, String state, long queuedAt, String actor, String resultId, String error) {}
+    record Job(String id, String label, String state, long queuedAt, String actor, String resultId, String error,
+               OutputLanguage parseLanguage) {}
     record Progress(String parseState, List<Job> jobs) {}
     private record Attempt(String id, String materialId, String state, long startedAt, long queuedAt,
-                           String actor, String requestJson) {}
+                           String actor, String requestJson, OutputLanguage parseLanguage) {}
     private record Status(String id, String state, long startedAt, long queuedAt,
-                          String actor, String requestJson, String resultId, String errorMessage) {}
+                          String actor, String requestJson, String resultId, String errorMessage, OutputLanguage parseLanguage) {}
 
     private final Store store;
     private final KnowledgeWorkflow workflow;
     private final MaterialService materials;
     private final ModelService model;
+    private final CollectionSettings collectionSettings;
     private final TransactionTemplate transactions;
     private final Executor workers;
     private final Semaphore slots = new Semaphore(2);
 
-    ParseJobs(Store store, KnowledgeWorkflow workflow, MaterialService materials, ModelService model,
+    ParseJobs(Store store, KnowledgeWorkflow workflow, MaterialService materials, ModelService model, CollectionSettings collectionSettings,
               TransactionTemplate transactions, @Qualifier("parseExecutor") Executor workers) {
         this.store = store;
         this.workflow = workflow;
         this.materials = materials;
         this.model = model;
+        this.collectionSettings = collectionSettings;
         this.transactions = transactions;
         this.workers = workers;
     }
@@ -57,7 +62,7 @@ class ParseJobs {
     List<Job> list(String materialId) {
         long since = since();
         return store.db().sql("""
-                SELECT p.id, p.state, p.started_at, p.queued_at, p.actor, p.request_json, k.id result_id, p.error_message
+                SELECT p.id, p.state, p.started_at, p.queued_at, p.actor, p.request_json, k.id result_id, p.error_message, p.parse_language
                 FROM mc_parse_attempt p LEFT JOIN mc_knowledge k ON k.id=p.result_id
                 WHERE p.material_id=:material AND p.queued_at IS NOT NULL
                 ORDER BY CASE WHEN p.state='QUEUED' OR (p.state='RUNNING' AND p.started_at>:since) THEN 0 ELSE 1 END,
@@ -65,8 +70,10 @@ class ParseJobs {
                 """).param("material", materialId).param("since", since).query(Status.class).list().stream()
                 .map(row -> {
                     boolean expired = "RUNNING".equals(row.state()) && row.startedAt() <= since;
-                    return new Job(row.id(), entry(row.requestJson()).label(), expired ? "FAILED" : row.state(),
-                            row.queuedAt(), row.actor(), row.resultId(), expired ? INTERRUPTED : row.errorMessage());
+                    var input = entry(row.requestJson());
+                    return new Job(row.id(), input.label(), expired ? "FAILED" : row.state(),
+                            row.queuedAt(), row.actor(), row.resultId(), expired ? INTERRUPTED : row.errorMessage(),
+                            input.draft().useAi() ? OutputLanguage.fromSaved(row.parseLanguage()) : null);
                 }).toList();
     }
 
@@ -77,10 +84,11 @@ class ParseJobs {
 
     Progress enqueue(String materialId, Batch batch, String actor) {
         var material = store.material(materialId);
+        var language = collectionSettings.outputLanguage();
         var ids = new HashSet<>();
         var plans = batch.entries().stream().map(input -> {
             if (input.draft().requestId() == null || !ids.add(input.draft().requestId())) throw bad("请为每个解析项提供独立的请求编号");
-            return workflow.prepareParse(material, input.draft());
+            return workflow.prepareParse(material, input.draft(), language);
         }).toList();
         transactions.executeWithoutResult(tx -> {
             store.lockUnmergedMaterial(materialId);
@@ -103,23 +111,26 @@ class ParseJobs {
         var active = workflow.activeParse(plan);
         if (active != null) {
             if (active.queuedAt() == null) throw conflict("同一对象已有解析在运行，请稍后查看结果");
+            if (plan.language() != null && plan.language() != OutputLanguage.fromSaved(active.parseLanguage())) {
+                throw conflict("同一对象已有其他输出语言的解析任务，请在该任务结束后重新提交");
+            }
             return;
         }
         long now = store.now();
         store.db().sql("""
                 INSERT INTO mc_parse_attempt (id, material_id, state, started_at, queued_at, actor, request_json,
-                    type_code, class_code, parse_target_key)
-                VALUES (:id,:material,'QUEUED',:now,:now,:actor,:request,:type,:category,:target)
+                    type_code, class_code, parse_target_key, parse_language)
+                VALUES (:id,:material,'QUEUED',:now,:now,:actor,:request,:type,:category,:target,:language)
                 """).param("id", id).param("material", materialId).param("now", now).param("actor", actor)
                 .param("request", model.write(new Entry(plan.request(), label.strip())), Types.CLOB)
                 .param("type", plan.request().typeCode()).param("category", plan.classKey(), Types.VARCHAR)
-                .param("target", plan.targetKey(), Types.VARCHAR).update();
+                .param("target", plan.targetKey(), Types.VARCHAR).param("language", plan.languageValue(), Types.VARCHAR).update();
     }
 
     Progress retry(String materialId, String id, String actor) {
         var original = attempt(id);
         if (original == null || !materialId.equals(original.materialId())) throw missing("解析任务不存在");
-        var plan = workflow.prepareParse(store.material(materialId), entry(original.requestJson()).draft());
+        var plan = workflow.prepareParse(store.material(materialId), entry(original.requestJson()).draft(), original.parseLanguage());
         transactions.executeWithoutResult(tx -> {
             store.lockUnmergedMaterial(materialId);
             if (workflow.activeParse(plan) != null) throw conflict("该解析对象已有任务在处理");
@@ -170,7 +181,7 @@ class ParseJobs {
                 """).param("id", next.id()).param("started", started).param("queued", next.queuedAt()).update();
         if (claimed == 0) return true;
         try {
-            workflow.runQueuedParse(next.materialId(), entry(next.requestJson()).draft(), next.actor(), result -> {
+            workflow.runQueuedParse(next.materialId(), entry(next.requestJson()).draft(), next.parseLanguage(), next.actor(), result -> {
                 int finished = store.db().sql("""
                         UPDATE mc_parse_attempt SET state='COMPLETED', finished_at=:now, result_id=:result
                         WHERE id=:id AND state='RUNNING' AND started_at=:started AND started_at>:since

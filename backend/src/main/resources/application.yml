@@ -27,6 +27,8 @@ spring:
       maximum-pool-size: 8
 medcollect:
   original-dir: ${MEDCOLLECT_ORIGINAL_DIR:./.medcollect/originals}
+  pdf-ocr-command: ${MEDCOLLECT_PDF_OCR_COMMAND:tesseract}
+  pdf-ocr-languages: ${MEDCOLLECT_PDF_OCR_LANGUAGES:eng+chi_sim+chi_tra+fra+deu+spa}
   admin-user: ${MEDCOLLECT_ADMIN_USER:admin}
   admin-password: ${MEDCOLLECT_ADMIN_PASSWORD:}
   reviewer-user: ${MEDCOLLECT_REVIEWER_USER:}

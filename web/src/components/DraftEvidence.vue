@@ -10,6 +10,7 @@ const emit = defineEmits(['page','find'])
       <li v-for="excerpt in excerpts" :key="excerpt.page+'/'+excerpt.text">
         <div class="evidence-head">
           <span v-if="excerpt.section">{{ excerpt.section }}</span>
+          <span v-if="excerpt.ocr" class="muted">OCR 识别</span>
           <button v-if="excerpt.page" type="button" class="link" @click="emit('page',excerpt.page)">跳到 PDF 第 {{ excerpt.page }} 页</button>
           <button v-else type="button" class="link" @click="emit('find',excerpt.text)">在原文中查找摘录</button>
         </div>

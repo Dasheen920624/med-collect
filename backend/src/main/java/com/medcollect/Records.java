@@ -88,10 +88,12 @@ final class Records {
                      String summary, String templateJson, String fieldsJson, String relationsJson,
                      KnowledgeStatus status, int revision, String modelName, long createdAt, long updatedAt,
                      String remoteId, String attachmentUrl, String syncPhase, Long syncLease,
-                     String syncToken, String syncError, String updateTargetId, String parseTargetKey) {
+                     String syncToken, String syncError, String updateTargetId, String parseTargetKey,
+                     CollectionSettings.OutputLanguage parseLanguage) {
         Knowledge withText(String body, String values) {
             return new Knowledge(id,materialId,title,typeCode,knowledgeClass,body,templateJson,values,relationsJson,status,
-                    revision,modelName,createdAt,updatedAt,remoteId,attachmentUrl,syncPhase,syncLease,syncToken,syncError,updateTargetId,parseTargetKey);
+                    revision,modelName,createdAt,updatedAt,remoteId,attachmentUrl,syncPhase,syncLease,syncToken,syncError,
+                    updateTargetId,parseTargetKey,parseLanguage);
         }
     }
     record DraftTarget(@NotBlank @Size(max=40) String relation, @NotBlank @Size(max=80) String value) {

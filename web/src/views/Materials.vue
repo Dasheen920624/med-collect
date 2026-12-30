@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Download, ExternalLink, FileText, Search, Sparkles, Upload } from '@lucide/vue'
 import { api, categoryOptions, original, send } from '../api'
 import { usePagedList } from '../usePagedList'
-import { businessText, date, dateRange, knowledgeStates, materialStates, modes, relations, selection, size } from '../labels'
+import { businessText, date, dateRange, knowledgeStates, materialStates, modes, parseLanguages, relations, selection, size } from '../labels'
 import PdfReader from '../components/PdfReader.vue'
 import DirectoryTree from '../components/DirectoryTree.vue'
 import UploadOriginal from '../components/UploadOriginal.vue'
@@ -609,7 +609,7 @@ watch(() => props.subjectId, () => {
       <p v-if="item.parseState === 'RUNNING'" class="muted" role="status">解析在后台进行，关闭窗口后可从列表继续查看。</p>
       <ul v-if="item.parseJobs.length" class="simple-list parse-jobs">
         <li v-for="job in item.parseJobs" :key="job.id">
-          <div><strong>{{ job.label }}</strong><small class="subline">{{ date(job.queuedAt, true) }} · {{ job.actor }}</small>
+          <div><strong>{{ job.label }}</strong><small class="subline">{{ date(job.queuedAt, true) }} · {{ job.actor }}<template v-if="job.parseLanguage"> · {{ parseLanguages[job.parseLanguage] }}</template></small>
             <p v-if="job.error" class="message error">{{ businessText(job.error) }}</p></div>
           <div class="actions">
             <StateBadge :state="job.state" :labels="jobStates" />
@@ -645,7 +645,8 @@ watch(() => props.subjectId, () => {
     </section>
     <section v-else-if="detailMode === 'parse'" class="form-section form-grid">
       <h3><Sparkles :size="18" /> 生成设置</h3>
-      <p v-if="item.knowledge.total" class="muted">{{ forceNew?'重新解析将生成独立待审稿，已有结果可继续查看。':'已解析的模板和对象将直接打开保存的结果。' }}</p>
+      <p v-if="item.material.formatCode === 'PDF'" class="muted">扫描页会在模型解析时自动识别文字。请在审核时按依据页码对照原件。</p>
+      <p v-if="item.knowledge.total" class="muted">{{ forceNew?'重新解析将生成独立待审稿，已有结果可继续查看。':'模型解析会复用相同模板、对象和输出语言的已有结果。' }}</p>
       <div class="two-fields parse-template-fields">
         <label>知识类型<select v-model="chosen.typeCode" :disabled="busy" @change="chooseType">
           <option value="">选择知识类型</option><option v-for="entry in categories" :key="entry.code" :value="entry.code">{{ entry.name }}</option>

@@ -10,7 +10,10 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.function.Function;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.text.PDFTextStripper;
@@ -26,9 +29,15 @@ final class PdfAnalysis {
     private static final Pattern HEADER = Pattern.compile("(?i)(?:Serial No\\.|Vol\\. \\d.*No\\.|^\\h*\\d+\\h*$)");
     private static final String ABBREVIATION = "([A-Z][A-Za-z0-9-]{1,11})";
 
-    record Excerpt(int page, String section, String text, boolean direct) {}
+    record Excerpt(int page, String section, String text, boolean direct, boolean ocr) {
+        Excerpt(int page, String section, String text, boolean direct) {
+            this(page, section, text, direct, false);
+        }
+    }
     record Selection(List<Excerpt> excerpts, List<String> aliases, List<Page> frontPages) {}
-    record Page(int number, String text) {}
+    record Page(int number, String text, boolean ocr) {
+        Page(int number, String text) { this(number,text,false); }
+    }
     static final int CITATION_PAGES = 2;
     private record Section(int page, List<String> path, String text) {
         String heading() { return path.isEmpty() ? "" : path.getLast(); }
@@ -40,7 +49,12 @@ final class PdfAnalysis {
     }
 
     static Selection select(PDDocument pdf, ParseScope scope) throws IOException {
-        List<Page> pages = pages(pdf, false, scope.target() == null ? 40 : pdf.getNumberOfPages());
+        return select(pdf, scope, pages(pdf, false, scope.target() == null ? 40 : pdf.getNumberOfPages()));
+    }
+
+    static Selection select(PDDocument pdf, ParseScope scope, List<Page> pages) throws IOException {
+        Map<Integer,Page> recognized = pages.stream().filter(Page::ocr)
+                .collect(Collectors.toMap(Page::number, Function.identity()));
         List<String> names = names(scope, pages);
         Pattern target = target(names);
         List<Ranked> candidates = new ArrayList<>();
@@ -60,7 +74,7 @@ final class PdfAnalysis {
             boolean hasOwnedSection = candidates.stream().anyMatch(row -> row.score()==100);
             if (hasOwnedSection) candidates.removeIf(row -> row.score()==70);
             for (Page page : pages(pdf, true, pdf.getNumberOfPages())) {
-                addTables(candidates,page,scope,target,hasOwnedSection);
+                addTables(candidates,recognized.getOrDefault(page.number(),page),scope,target,hasOwnedSection);
             }
             if (List.of("1005","1006").contains(scope.classCode()) && candidates.stream().anyMatch(row -> row.score()>=115)) {
                 candidates.replaceAll(row -> row.score()==70
@@ -95,7 +109,10 @@ final class PdfAnalysis {
                 .sorted(Comparator.comparingInt(Ranked::score).reversed().thenComparingInt(Ranked::order))
                 .limit(scope.hasClassFocus() ? 28 : target == null ? 140 : 120)
                 .sorted(Comparator.comparingInt((Ranked row) -> row.excerpt().page()).thenComparingInt(Ranked::order))
-                .map(Ranked::excerpt).distinct().toList();
+                .map(Ranked::excerpt)
+                .map(excerpt -> recognized.containsKey(excerpt.page())
+                        ? new Excerpt(excerpt.page(),excerpt.section(),excerpt.text(),excerpt.direct(),true) : excerpt)
+                .distinct().toList();
         return new Selection(excerpts,names,pages.stream().limit(CITATION_PAGES).toList());
     }
 

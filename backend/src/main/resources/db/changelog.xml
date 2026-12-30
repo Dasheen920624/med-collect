@@ -20,4 +20,5 @@
   <include file="016-source-archive.sql" relativeToChangelogFile="true"/>
   <include file="017-collection-identity.xml" relativeToChangelogFile="true"/>
   <include file="018-original-merge.sql" relativeToChangelogFile="true"/>
+  <include file="019-knowledge-language.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

@@ -37,7 +37,7 @@ import org.springframework.stereotype.Component;
 @Component
 class DocumentReader {
     static final int MAX_BYTES = 20 * 1024 * 1024;
-    static final long MAX_UPLOAD_BYTES = 3L * 1024 * 1024 * 1024;
+    static final long MAX_UPLOAD_BYTES = 2L * 1024 * 1024 * 1024;
     static final String UPLOAD_SIZE_MESSAGE = "单份原件最大 " + MAX_UPLOAD_BYTES / (1024L * 1024 * 1024) + " GB";
     // Originals accepted during the earlier 4 GiB releases remain readable.
     static final long MAX_ARCHIVED_BYTES = 4L * 1024 * 1024 * 1024;
@@ -318,14 +318,6 @@ class DocumentReader {
         }
     }
 
-    String pdfForAnalysis(Path file) {
-        try (var pdf = Loader.loadPDF(file.toFile(), IOUtils.createTempFileOnlyStreamCache())) {
-            return limit(pdfText(pdf, 40), 42_000);
-        } catch (IOException e) {
-            return "";
-        }
-    }
-
     static String compactText(String text) {
         return text.replaceAll("(?U)\\s+", "");
     }
@@ -338,28 +330,11 @@ class DocumentReader {
         }
     }
 
-    PdfAnalysis.Selection pdfForAnalysis(Path file, ParseScope scope) {
-        try (var pdf = Loader.loadPDF(file.toFile(), IOUtils.createTempFileOnlyStreamCache())) {
-            return PdfAnalysis.select(pdf, scope);
-        } catch (IOException e) {
-            return new PdfAnalysis.Selection(java.util.List.of(), scope.names(), java.util.List.of());
-        }
-    }
-
     KnowledgeCitations.Suggestion pdfCitation(Records.Material material, Path file) {
         try (var pdf = Loader.loadPDF(file.toFile(), IOUtils.createTempFileOnlyStreamCache())) {
             return KnowledgeCitations.suggest(material, PdfAnalysis.pages(pdf, false, PdfAnalysis.CITATION_PAGES));
         } catch (IOException e) {
             return KnowledgeCitations.EMPTY;
-        }
-    }
-
-    String pdfForClassifying(Path file) {
-        try (var pdf = Loader.loadPDF(file.toFile(), IOUtils.createTempFileOnlyStreamCache())) {
-            return limit(PdfAnalysis.pages(pdf, false, 4).stream().map(PdfAnalysis.Page::text)
-                    .collect(java.util.stream.Collectors.joining("\n")), 8_000);
-        } catch (IOException e) {
-            return "";
         }
     }
 

@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { Cable, Database, Sparkles } from '@lucide/vue'
+import { Cable, Database, Languages, Sparkles } from '@lucide/vue'
 import { api, send } from '../api'
 import { businessText } from '../labels'
 import PageHeader from '../components/PageHeader.vue'
@@ -8,6 +8,7 @@ import PageHeader from '../components/PageHeader.vue'
 const emit = defineEmits(['notice'])
 const form = ref(null)
 const saved = ref(null)
+const collection = ref(null)
 const issue = ref('')
 const busy = ref('')
 const modelResult = ref('')
@@ -29,7 +30,9 @@ function apply(settings) {
 }
 
 async function load() {
-  apply(await api('/settings'))
+  const [settings, options] = await Promise.all([api('/settings'), api('/settings/collection')])
+  apply(settings)
+  collection.value = options
 }
 
 async function save() {
@@ -41,6 +44,16 @@ async function save() {
     apply(next)
     modelResult.value = ''
     emit('notice', '模型配置已保存')
+  } catch (e) { issue.value = e.message }
+  finally { busy.value = '' }
+}
+
+async function saveCollection() {
+  busy.value = 'collection'
+  issue.value = ''
+  try {
+    collection.value = await send('/settings/collection', { translateToChinese: collection.value.translateToChinese }, 'PUT')
+    emit('notice', '采集配置已保存')
   } catch (e) { issue.value = e.message }
   finally { busy.value = '' }
 }
@@ -65,10 +78,19 @@ onMounted(async () => {
 
 <template>
   <PageHeader title="系统设置">
-    <template #description><p>维护解析模型并检查业务系统连接。</p></template>
+    <template #description><p>设置知识生成语言、解析模型和业务连接。</p></template>
   </PageHeader>
   <p v-if="issue" class="message error" role="alert">{{ issue }}</p>
   <div v-if="form" class="settings-grid">
+    <section class="panel collection-settings">
+      <div class="panel-head"><h2><Languages :size="20" /> 采集配置</h2></div>
+      <form class="form-grid panel-body" @submit.prevent="saveCollection">
+        <label class="check"><input v-model="collection.translateToChinese" type="checkbox" role="switch"
+          aria-describedby="knowledge-language-help" :disabled="Boolean(busy)" /> 多语言知识翻译成中文</label>
+        <small id="knowledge-language-help" class="muted">开启后，英文 PDF 等资料的知识题名、摘要和正文以简体中文生成。关闭后，按原文语言生成。保存后对新提交的模型解析生效。</small>
+        <button class="button primary fit" :disabled="Boolean(busy)">{{ busy === 'collection' ? '正在保存…' : '保存采集配置' }}</button>
+      </form>
+    </section>
     <section class="panel">
       <div class="panel-head"><h2><Sparkles :size="20" /> 大模型配置</h2><span class="badge blue">OpenAI 兼容</span></div>
       <form id="settings-form" class="form-grid panel-body" @submit.prevent="save">

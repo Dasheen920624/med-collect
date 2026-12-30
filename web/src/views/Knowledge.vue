@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ExternalLink, FileText, RefreshCw, Search, Send, Sparkles, Trash2 } from '@lucide/vue'
 import { api, categoryOptions, list, send } from '../api'
 import { usePagedList } from '../usePagedList'
-import { businessText, date, knowledgeStates, relations, size } from '../labels'
+import { businessText, date, knowledgeStates, parseLanguages, relations, size } from '../labels'
 import Drawer from '../components/Drawer.vue'
 import EmptyState from '../components/EmptyState.vue'
 import BusinessRelation from '../components/BusinessRelation.vue'
@@ -801,7 +801,8 @@ watch(() => props.detail, applyDetail)
         <dl class="metadata"><div><dt>来源原文</dt><dd><OriginalLink :material="content.material"/></dd></div>
           <div><dt>知识类别</dt><dd>{{ draft.schema.category.name }} · {{ classLabel || draft.knowledgeClass || '子类待确认' }}</dd></div>
           <div><dt>知识出处</dt><dd>{{ form.fields.laiyuan || content.material.citation || '待核实' }}</dd></div>
-          <div><dt>生成方式</dt><dd>{{ draft.modelName || '手工建稿' }}</dd></div></dl></details>
+          <div><dt>生成方式</dt><dd>{{ draft.modelName || '手工建稿' }}</dd></div>
+          <div v-if="draft.parseLanguage"><dt>生成语言</dt><dd>{{ parseLanguages[draft.parseLanguage] }}</dd></div></dl></details>
       <details v-if="Object.values(draft.relations).some(v=>v.length)" :key="draft.id" class="review-metadata" @toggle="showResultRelations=$event.target.open">
         <summary>关联业务字典</summary><div v-if="showResultRelations" class="form-grid">
           <BusinessRelation v-for="key in Object.keys(draft.relations).filter(k=>draft.relations[k].length)" :key="key" :type="draft.typeCode"
@@ -833,6 +834,7 @@ watch(() => props.detail, applyDetail)
       <div><dt>模板</dt><dd>{{ draft.schema.origin }} · 规则版本 {{ draft.schema.profileRevision || 0 }}</dd></div>
       <div><dt>来源原文</dt><dd>{{ content.material.title }}</dd></div>
       <div v-if="draft.modelName"><dt>解析模型</dt><dd><Sparkles :size="14" /> {{ draft.modelName }}</dd></div>
+      <div v-if="draft.parseLanguage"><dt>生成语言</dt><dd>{{ parseLanguages[draft.parseLanguage] }}</dd></div>
       <div v-if="draft.remoteId"><dt>业务主键</dt><dd class="hash">{{ draft.remoteId }}</dd></div>
       <div v-else-if="draft.updateTargetId"><dt>版本更新目标</dt><dd class="hash">{{ draft.updateTargetId }}</dd></div>
       <div v-if="draft.remoteUrl"><dt>业务预览</dt><dd><a :href="draft.remoteUrl" target="_blank" rel="noopener noreferrer">打开业务知识 <ExternalLink :size="14" /></a></dd></div>

@@ -338,9 +338,11 @@ class SyncReviews {
                 : Map.of(KnowledgeText.SOURCE, trim(text.fields().get(KnowledgeText.SOURCE)));
         changed(store.db().sql("""
                 INSERT INTO mc_knowledge (id, material_id, title, type_code, knowledge_class, summary, template_json,
-                    fields_json, relations_json, status, revision, model_name, created_at, updated_at, update_target_id, parse_target_key)
+                    fields_json, relations_json, status, revision, model_name, created_at, updated_at,
+                    update_target_id, parse_target_key, parse_language)
                 SELECT :draft, :material, :title, :type, :classCode, :summary, :schema, :fields,
-                    :relations, :status, 1, model_name, :now, :now, remote_id, :parseTarget FROM mc_knowledge WHERE id = :id
+                    :relations, :status, 1, model_name, :now, :now, remote_id, :parseTarget, parse_language
+                FROM mc_knowledge WHERE id = :id
                 """).param("draft", draft).param("material",material.id()).param("title",nextTitle).param("summary",text.summary(),Types.CLOB)
                 .param("type", guideClass == null ? previous.typeCode() : destination.category().code())
                 .param("classCode", guideClass == null ? previous.knowledgeClass() : destination.knowledgeClass(), Types.VARCHAR)

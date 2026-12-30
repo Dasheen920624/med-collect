@@ -312,12 +312,12 @@ class WorkflowIntegrationTest {
         var approved = compareAndApprove(endpoint, pending.path("revision").asInt(), "CREATE");
         String materialId = uploaded.path("materialId").asText();
         var sizeUpdate = "UPDATE mc_material SET size_bytes=:size WHERE id=:id";
-        store.db().sql(sizeUpdate).param("size", 3_221_225_473L).param("id", materialId).update();
+        store.db().sql(sizeUpdate).param("size", 2_147_483_649L).param("id", materialId).update();
         try {
             mvc.perform(post(endpoint + "/sync").contentType(MediaType.APPLICATION_JSON)
                     .content(json.writeValueAsBytes(Map.of("revision", approved.path("revision").asInt())))
                     .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isConflict())
-                    .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("3,221,225,472")));
+                    .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("2,147,483,648")));
             assertThat(BUSINESS_RECORDS).doesNotContainKey(remoteId);
         } finally {
             store.db().sql(sizeUpdate).param("size", bytes.length).param("id", materialId).update();
@@ -687,19 +687,20 @@ class WorkflowIntegrationTest {
 
     @Test
     void keepsPdfOriginalAndReconcilesInterruptedRemoteWrites() throws Exception {
+        long fileLimit = 2_147_483_648L;
         var session = getBody("/api/session");
-        assertThat(session.path("businessOriginalBytes").asLong()).isEqualTo(3_221_225_472L);
+        assertThat(session.path("businessOriginalBytes").asLong()).isEqualTo(fileLimit);
         JsonNode limits = session.path("uploadLimits");
-        assertThat(limits.path("fileBytes").asLong()).isEqualTo(3_221_225_472L);
-        assertThat(limits.path("pdfBytes").asLong()).isEqualTo(3_221_225_472L);
-        assertThat(limits.path("otherBytes").asLong()).isEqualTo(3_221_225_472L);
-        assertThat(multipartConfig.getMaxFileSize()).isEqualTo(3_221_225_472L);
-        assertThat(multipartConfig.getMaxRequestSize()).isEqualTo(3_222_274_048L);
+        assertThat(limits.path("fileBytes").asLong()).isEqualTo(fileLimit);
+        assertThat(limits.path("pdfBytes").asLong()).isEqualTo(fileLimit);
+        assertThat(limits.path("otherBytes").asLong()).isEqualTo(fileLimit);
+        assertThat(multipartConfig.getMaxFileSize()).isEqualTo(fileLimit);
+        assertThat(multipartConfig.getMaxRequestSize()).isEqualTo(fileLimit + 1024 * 1024);
         var oversized = new MockMultipartFile("file", "over-limit.csv", "text/csv", new byte[] {1}) {
-            @Override public long getSize() { return 3_221_225_473L; }
+            @Override public long getSize() { return fileLimit + 1; }
         };
         mvc.perform(multipart("/api/materials/upload").file(oversized).with(user("collector").roles("ADMIN")).with(csrf()))
-                .andExpect(status().isPayloadTooLarge()).andExpect(jsonPath("$.message").value("单份原件最大 3 GB"));
+                .andExpect(status().isPayloadTooLarge()).andExpect(jsonPath("$.message").value("单份原件最大 2 GB"));
         byte[] pdf = pdf();
         JsonNode uploaded = body(mvc.perform(multipart("/api/materials/upload")
                 .file(new MockMultipartFile("file", "synthetic.pdf", "application/pdf", pdf))
@@ -2421,6 +2422,57 @@ class WorkflowIntegrationTest {
     }
 
     @Test
+    void generatesEnglishPdfKnowledgeInTheConfiguredLanguageWithoutReplacingEarlierDrafts() throws Exception {
+        String settings = "/api/settings/collection";
+        mvc.perform(get(settings).with(user("collector").roles("ADMIN")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.translateToChinese").value(true));
+        mvc.perform(put(settings).contentType(MediaType.APPLICATION_JSON).content("{\"translateToChinese\":false}")
+                .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isForbidden());
+
+        String source = "Foreign output fixture. The document compares 2 image orientations.";
+        byte[] pdf = pdf(source);
+        var upload = body(mvc.perform(multipart("/api/materials/upload")
+                .file(new MockMultipartFile("file","language-fixture.pdf","application/pdf",pdf))
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String material = "/api/materials/"+upload.path("materialId").asText();
+        postBody(material+"/decision",Map.of("revision",1,"approved",true));
+        var request = Map.of("typeCode","31","knowledgeClass","17","useAi",true,"reuseExisting",true);
+        var firstId = java.util.UUID.randomUUID().toString();
+        var queued = new java.util.HashMap<>(request);
+        queued.put("requestId",firstId);
+        enqueue(material+"/parse-jobs",Map.of("entries",List.of(Map.of("draft",queued,"label","PDF 语言测试"))));
+        assertThat(awaitParse(material+"/parse-jobs",firstId,"COMPLETED").path("parseLanguage").asText()).isEqualTo("CHINESE");
+        var first = getBody("/api/knowledge/"+firstId);
+        assertThat(first.path("knowledge").path("title").asText()).isEqualTo("影像方向比较");
+        assertThat(first.path("knowledge").path("summary").asText()).isEqualTo("文档比较了两种影像方向。");
+        assertThat(first.path("modelExcerpts").get(0).path("text").asText()).contains(source);
+
+        try {
+            assertThat(setTranslation(false).path("translateToChinese").asBoolean()).isFalse();
+            var second = postBody(material+"/drafts", request);
+            assertThat(second.path("id").asText()).isNotEqualTo(firstId);
+            assertThat(second.path("parseLanguage").asText()).isEqualTo("SOURCE");
+            assertThat(second.path("title").asText()).isEqualTo("Image orientation comparison");
+            assertThat(second.path("summary").asText()).isEqualTo("The document compares 2 image orientations.");
+            assertThat(postBody(material+"/drafts", request).path("id")).isEqualTo(second.path("id"));
+            var secondDetail = getBody("/api/knowledge/"+second.path("id").asText());
+            assertThat(secondDetail.path("modelExcerpts")).isEqualTo(first.path("modelExcerpts"));
+            assertThat(getBody("/api/knowledge/"+firstId).path("knowledge")).isEqualTo(first.path("knowledge"));
+            mvc.perform(get(material+"/original").with(user("reviewer").roles("REVIEWER")))
+                    .andExpect(status().isOk()).andExpect(content().bytes(pdf));
+        } finally {
+            setTranslation(true);
+        }
+        assertThat(postBody(material+"/drafts",request).path("id").asText()).isEqualTo(firstId);
+    }
+
+    private JsonNode setTranslation(boolean enabled) throws Exception {
+        return body(mvc.perform(put("/api/settings/collection").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("translateToChinese",enabled)))
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+    }
+
+    @Test
     void savesParseQueueAndRetriesOnlyTheFailedTarget() throws Exception {
         var upload = body(mvc.perform(multipart("/api/materials/upload").file(new MockMultipartFile("file", "queued.txt",
                 "text/plain", "独立核对两项解析结果和原文证据。".getBytes(StandardCharsets.UTF_8)))
@@ -2443,14 +2495,21 @@ class WorkflowIntegrationTest {
         assertThat(awaitParse(url, second, "FAILED").path("error")).isEqualTo(failed.path("error"));
         expectConflict(url + "/" + first + "/retry", Map.of());
         try {
+            setTranslation(false);
             allowTargetC = true;
             enqueue(url + "/" + second + "/retry", Map.of());
-            assertThat(awaitParse(url, second, "COMPLETED").path("resultId").asText()).isEqualTo(second);
+            var retried = awaitParse(url, second, "COMPLETED");
+            assertThat(retried.path("resultId").asText()).isEqualTo(second);
+            assertThat(retried.path("parseLanguage").asText()).isEqualTo("CHINESE");
+            assertThat(getBody("/api/knowledge/" + second).path("knowledge").path("parseLanguage").asText()).isEqualTo("CHINESE");
             assertThat(getBody(material).path("parseState").asText()).isEqualTo("COMPLETED");
             assertThat(getBody(material).path("knowledge").path("total").asInt()).isEqualTo(2);
             assertThat(getBody("/api/knowledge/" + second).path("events").findValuesAsText("note"))
                     .contains("独立核对两项解析结果和原文证据。");
-        } finally { allowTargetC = false; }
+        } finally {
+            allowTargetC = false;
+            setTranslation(true);
+        }
     }
 
     @Test
@@ -2910,6 +2969,17 @@ class WorkflowIntegrationTest {
                         }
                         case "/v1/chat/completions" -> {
                             MODEL_REQUEST.set(new String(request, StandardCharsets.UTF_8));
+                            if (MODEL_REQUEST.get().contains("Foreign output fixture")) {
+                                var messages = WIRE.readTree(request).path("messages");
+                                var input = WIRE.readTree(messages.get(1).path("content").asText());
+                                String language = input.path("outputLanguage").asText();
+                                boolean chinese = "zh-CN".equals(language);
+                                String content = WIRE.writeValueAsString(Map.of(
+                                        "title", chinese ? "影像方向比较" : "Image orientation comparison",
+                                        "summary", chinese ? "文档比较了两种影像方向。" : "The document compares 2 image orientations.",
+                                        "fields",Map.of(),"evidenceIds",List.of(1)));
+                                yield Map.of("choices",List.of(Map.of("message",Map.of("content",content))));
+                            }
                             if (MODEL_REQUEST.get().contains("Endocrine guide classification fixture")) {
                                 String classCode = MODEL_REQUEST.get().contains("without a valid class") ? "179999" : "1705";
                                 yield Map.of("choices",List.of(Map.of("finish_reason","stop","message",Map.of("content",WIRE.writeValueAsString(

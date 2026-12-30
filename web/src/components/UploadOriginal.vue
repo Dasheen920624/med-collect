@@ -18,7 +18,7 @@ const error = ref('')
 const currentUpload = ref(null)
 const receipts = []
 const uploadedCount = ref(0)
-const fileLimit = computed(() => props.uploadLimits?.fileBytes ?? 3 * 1024 ** 3)
+const fileLimit = computed(() => props.uploadLimits?.fileBytes ?? 2 * 1024 ** 3)
 const limitHelp = computed(() => `手工上传和业务附件同步的单份上限均为 ${formatBytes(fileLimit.value)}（${fileLimit.value.toLocaleString('zh-CN')} 字节）。每次可上传 1 至 20 份原件。`)
 const percent = computed(() => currentUpload.value ? Math.floor(currentUpload.value.loaded / currentUpload.value.size * 100) : 0)
 const validCount = computed(() => files.value.filter(file => !uploadIssue(file)).length)

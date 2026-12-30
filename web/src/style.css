@@ -315,6 +315,16 @@ label small { color: var(--muted); font-weight: 400; }
 .message.success { background: #eaf7ef; border-color: #bfe4ce; color: #226044; }
 .settings-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 18px; align-items: start; }
 .settings-grid .panel + .panel { margin-bottom: 0; }
+.collection-settings { grid-column: 1 / -1; }
+.collection-settings input[role=switch] {
+  appearance: none; width: 36px; height: 20px; padding: 2px; border: 0; border-radius: 12px; background: #74859a;
+}
+.collection-settings input[role=switch]::before {
+  content: ''; display: block; width: 16px; height: 16px; border-radius: 50%; background: white;
+}
+.collection-settings input[role=switch]:checked { background: var(--blue); }
+.collection-settings input[role=switch]:checked::before { transform: translateX(16px); }
+.collection-settings input[role=switch]:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
 .settings-connection .metadata { margin: 0; }
 .toast {
   position: fixed; z-index: 30; inset: auto auto 24px 50%; margin: 0; border: 0; transform: translateX(-50%); display: flex;

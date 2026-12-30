@@ -18,7 +18,7 @@ class KnowledgeEvidence {
     private static final Pattern CITED_PAGES = Pattern.compile(
             "(?i)(?<![A-Za-z0-9])PDF\\h*第?\\h*([1-9]\\d{0,4})(?:\\h*[-–—至～~]\\h*([1-9]\\d{0,4}))?\\h*页");
     private static final int MAX_CITED_PAGES = 20;
-    record ModelExcerpt(int generation, int page, String section, String text) {}
+    record ModelExcerpt(int generation, int page, String section, String text, boolean ocr, int order) {}
     record RevisionEvidence(String citation, List<Integer> pages, boolean pagesSaved) {}
     record SavedPages(List<Integer> pages) {}
 
@@ -33,7 +33,7 @@ class KnowledgeEvidence {
     void generated(String id, String actor, int generation, List<PdfAnalysis.Excerpt> evidence, boolean pdf) {
         if (evidence.isEmpty()) {
             if (pdf && generation > 1) {
-                store.event("KNOWLEDGE",id,MODEL_PDF_EXCERPT,actor,model.write(new ModelExcerpt(generation,0,"","")));
+                store.event("KNOWLEDGE",id,MODEL_PDF_EXCERPT,actor,model.write(new ModelExcerpt(generation,0,"","",false,0)));
             }
             return;
         }
@@ -41,9 +41,11 @@ class KnowledgeEvidence {
             store.event("KNOWLEDGE",id,"PARSE_EVIDENCE",actor,evidence.getFirst().text());
             return;
         }
+        int order = 0;
         for (var excerpt : evidence) {
             String text = excerpt.text().replaceAll("[\\p{Cc}&&[^\\r\\n\\t]]","");
-            var citation = new ModelExcerpt(generation,excerpt.page(),excerpt.section(),text);
+            var citation = new ModelExcerpt(generation,excerpt.page(),excerpt.section(),text,excerpt.ocr(),
+                    excerpt.ocr() ? ++order : 0);
             store.event("KNOWLEDGE",id,MODEL_PDF_EXCERPT,actor,model.write(citation));
         }
     }
@@ -70,10 +72,11 @@ class KnowledgeEvidence {
         int generation = saved.stream().mapToInt(ModelExcerpt::generation).max().orElse(0);
         if (generation>0) {
             return saved.stream().filter(excerpt -> excerpt.generation()==generation && !excerpt.text().isBlank())
-                    .sorted(Comparator.comparingInt(ModelExcerpt::page).thenComparing(ModelExcerpt::section)).toList();
+                    .sorted(Comparator.comparingInt(ModelExcerpt::page).thenComparingInt(ModelExcerpt::order)
+                            .thenComparing(ModelExcerpt::section)).toList();
         }
         return events.stream().filter(event -> "PARSE_EVIDENCE".equals(event.action()) && !trim(event.note()).isEmpty())
-                .limit(1).map(event -> new ModelExcerpt(0,0,"",limit(event.note(),300))).toList();
+                .limit(1).map(event -> new ModelExcerpt(0,0,"",limit(event.note(),300),false,0)).toList();
     }
 
     RevisionEvidence revisionEvidence(Records.Material material, String note, List<Records.Event> events) {

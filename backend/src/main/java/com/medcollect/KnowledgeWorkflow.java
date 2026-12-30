@@ -3,6 +3,8 @@ package com.medcollect;
 import static com.medcollect.Records.*;
 import static com.medcollect.Support.*;
 
+import com.medcollect.CollectionSettings.OutputLanguage;
+
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -25,7 +27,9 @@ class KnowledgeWorkflow {
     private final Store store;
     private final TemplateProfiles templates;
     private final ModelService model;
+    private final CollectionSettings collectionSettings;
     private final DocumentReader reader;
+    private final PdfOcr pdfOcr;
     private final KnowledgeEvidence evidence;
     private final ObjectMapper json;
     private final CdssClient cdss;
@@ -37,14 +41,17 @@ class KnowledgeWorkflow {
                   String summary, KnowledgeTemplates.Schema schema, Map<String, String> fields,
                   Map<String, List<String>> relations, KnowledgeStatus status, int revision, String modelName,
                   long createdAt, long updatedAt, String remoteId, String remoteUrl, String syncPhase,
-                  Long syncLease, String syncError, String updateTargetId) {}
+                  Long syncLease, String syncError, String updateTargetId, OutputLanguage parseLanguage) {}
 
     KnowledgeWorkflow(Store store, TemplateProfiles templates, ModelService model, DocumentReader reader, KnowledgeEvidence evidence,
-                      ObjectMapper json, CdssClient cdss, TransactionTemplate transactions, BusinessDictionaries dictionaries, AppSettings settings) {
+                      ObjectMapper json, CdssClient cdss, TransactionTemplate transactions, BusinessDictionaries dictionaries, AppSettings settings,
+                      CollectionSettings collectionSettings, PdfOcr pdfOcr) {
         this.store = store;
         this.templates = templates;
         this.model = model;
+        this.collectionSettings = collectionSettings;
         this.reader = reader;
+        this.pdfOcr = pdfOcr;
         this.evidence = evidence;
         this.json = json;
         this.cdss = cdss;
@@ -184,12 +191,13 @@ class KnowledgeWorkflow {
     }
 
     record ParsePlan(Material material, DraftInput request, KnowledgeTemplates.Schema schema,
-                     List<KnowledgeTemplates.ClassChoice> classChoices) {
+                     List<KnowledgeTemplates.ClassChoice> classChoices, OutputLanguage language) {
         String targetKey() { return request.target() == null ? null : request.target().key(); }
         String classKey() { return request.autoClass() ? "AUTO" : request.knowledgeClass(); }
+        String languageValue() { return language == null ? null : language.name(); }
     }
 
-    ParsePlan prepareParse(Material material, DraftInput request) {
+    ParsePlan prepareParse(Material material, DraftInput request, OutputLanguage language) {
         store.requireUnmerged(material);
         requireSource(material,request.typeCode());
         if (material.status() != MaterialStatus.APPROVED) throw conflict("请先完成原文审核");
@@ -209,11 +217,12 @@ class KnowledgeWorkflow {
         }
         String classCode = trim(schema.knowledgeClass()).isEmpty() ? null : schema.knowledgeClass();
         return new ParsePlan(material, new DraftInput(request.typeCode(), classCode, request.useAi(),
-                request.requestId(), request.reuseExisting(), target, automatic), schema, choices);
+                request.requestId(), request.reuseExisting(), target, automatic), schema, choices,
+                request.useAi() ? OutputLanguage.fromSaved(language) : null);
     }
 
     Detail create(String materialId, DraftInput request, String actor) {
-        var plan = prepareParse(store.material(materialId), request);
+        var plan = prepareParse(store.material(materialId), request, collectionSettings.outputLanguage());
         String id = request.requestId() == null ? id() : request.requestId().toString();
         if (request.requestId() != null) {
             Detail existing = existingDraft(id, plan);
@@ -237,8 +246,8 @@ class KnowledgeWorkflow {
         }
     }
 
-    void runQueuedParse(String materialId, DraftInput request, String actor, Consumer<String> finish) {
-        var plan = prepareParse(store.material(materialId), request);
+    void runQueuedParse(String materialId, DraftInput request, OutputLanguage language, String actor, Consumer<String> finish) {
+        var plan = prepareParse(store.material(materialId), request, language);
         String id = request.requestId().toString();
         boolean recovered = transactions.execute(tx -> {
             store.lockActiveMaterial(materialId);
@@ -263,15 +272,15 @@ class KnowledgeWorkflow {
     }
 
     private ModelService.Analysis analyze(Material material, KnowledgeTemplates.Schema schema, DraftTarget selected,
-                                          BusinessCatalog.Option target, List<KnowledgeTemplates.ClassChoice> choices) {
+                                          BusinessCatalog.Option target, List<KnowledgeTemplates.ClassChoice> choices, OutputLanguage language) {
         var scope = new ParseScope(trim(schema.knowledgeClass()),templates.className(schema),
                 selected == null ? null : selected.relation(),target);
-        var pdf = material.pdf() ? reader.pdfForAnalysis(store.verifiedOriginal(material),scope) : null;
+        var pdf = material.pdf() ? pdfOcr.forAnalysis(store.verifiedOriginal(material),material.sha256(),scope) : null;
         String original = material.pdf() ? "" : trim(store.extractedText(material));
         if (original.isBlank() && (pdf == null || pdf.excerpts().isEmpty()) && trim(material.sourceAbstract()).isBlank()) {
             throw bad("未取得可读文字，请核验原件或手工录入摘要");
         }
-        return model.analyze(material,schema,original,scope,pdf,choices);
+        return model.analyze(material,schema,original,scope,pdf,choices,language);
     }
 
     Detail reparseRevision(String id, int revision, String actor) {
@@ -283,7 +292,8 @@ class KnowledgeWorkflow {
         if (material.status() != MaterialStatus.APPROVED) throw conflict("请先完成原文审核");
         var schema = schema(knowledge);
         var selected = DraftTarget.fromKey(knowledge.parseTargetKey());
-        var analysis = analyze(material,schema,selected,resolveParseTarget(schema,selected),List.of());
+        var language = collectionSettings.outputLanguage();
+        var analysis = analyze(material,schema,selected,resolveParseTarget(schema,selected),List.of(),language);
         Map<String, String> parsedFields = validateFields(material, schema, analysis.fields());
         String originalCitation = trim(fields(knowledge).get(KnowledgeText.SOURCE));
         var citation = originalCitation.isBlank() ? analysis.citation() : KnowledgeCitations.EMPTY;
@@ -299,10 +309,11 @@ class KnowledgeWorkflow {
             }
             changed(store.db().sql("""
                     UPDATE mc_knowledge SET title=:title, summary=:summary, fields_json=:fields,
-                      model_name=:model, revision=revision+1, updated_at=:now
+                      model_name=:model, parse_language=:language, revision=revision+1, updated_at=:now
                     WHERE id=:id AND revision=:revision AND status='DRAFT'
                     """).param("title", limit(analysis.title(),100)).param("summary",separated.summary(),Types.CLOB)
                     .param("fields",model.write(separated.fields()),Types.CLOB).param("model",analysis.model())
+                    .param("language",language.name())
                     .param("now",store.now()).param("id",id).param("revision",revision).update());
             store.event("KNOWLEDGE",id,"REVISION_REPARSED",actor,analysis.model());
             evidence.generated(id,actor,revision+1,analysis.evidence(),material.pdf());
@@ -319,7 +330,7 @@ class KnowledgeWorkflow {
     private MapSqlParameterSource parseKey(ParsePlan plan) {
         return new MapSqlParameterSource().addValue("material", plan.material().id())
                 .addValue("type", plan.request().typeCode()).addValue("category", plan.classKey(), Types.VARCHAR)
-                .addValue("target", plan.targetKey(), Types.VARCHAR);
+                .addValue("target", plan.targetKey(), Types.VARCHAR).addValue("language", plan.languageValue(), Types.VARCHAR);
     }
 
     private static final String AUTO_RESULT = """
@@ -332,19 +343,21 @@ class KnowledgeWorkflow {
 
     private String reusableDraft(ParsePlan plan) {
         if (!plan.request().reuseExisting()) return null;
+        String sameLanguage = plan.language() == null ? "" : "AND COALESCE(k.parse_language, 'CHINESE')=:language";
         return store.db().sql("""
                 SELECT k.id FROM mc_knowledge k WHERE %s AND type_code=:type
                 AND %s
                 AND (parse_target_key=:target OR (parse_target_key IS NULL AND :target IS NULL))
+                %s
                 ORDER BY created_at DESC, id DESC FETCH FIRST 1 ROW ONLY
-                """.formatted(ORIGINAL_GROUP, plan.request().autoClass() ? AUTO_RESULT : CLASS_RESULT))
+                """.formatted(ORIGINAL_GROUP, plan.request().autoClass() ? AUTO_RESULT : CLASS_RESULT, sameLanguage))
                 .paramSource(parseKey(plan)).query(String.class).optional().orElse(null);
     }
 
-    record ActiveParse(String id, Long queuedAt) {}
+    record ActiveParse(String id, Long queuedAt, OutputLanguage parseLanguage) {}
     ActiveParse activeParse(ParsePlan plan) {
         return store.db().sql("""
-                SELECT id, queued_at FROM mc_parse_attempt WHERE material_id=:material
+                SELECT id, queued_at, parse_language FROM mc_parse_attempt WHERE material_id=:material
                 AND (state='QUEUED' OR (state='RUNNING' AND started_at>:since))
                 AND (type_code IS NULL OR (%s)) ORDER BY started_at, id FETCH FIRST 1 ROW ONLY
                 """.formatted(SAME_PARSE_TARGET))
@@ -359,8 +372,8 @@ class KnowledgeWorkflow {
             if (reusable != null) return reusable;
             if (activeParse(plan) != null) throw conflict("该解析对象正在处理，请稍后查看结果");
             store.db().sql("""
-                    INSERT INTO mc_parse_attempt (id, material_id, type_code, class_code, parse_target_key, state, started_at)
-                    VALUES (:id, :material, :type, :category, :target, 'RUNNING', :now)
+                    INSERT INTO mc_parse_attempt (id, material_id, type_code, class_code, parse_target_key, parse_language, state, started_at)
+                    VALUES (:id, :material, :type, :category, :target, :language, 'RUNNING', :now)
                     """).paramSource(parseKey(plan).addValue("id",attempt).addValue("now",store.now())).update();
             return null;
         });
@@ -391,7 +404,7 @@ class KnowledgeWorkflow {
                 if (classification != null) schema = templates.schema(request.typeCode(),classification.code());
                 choices = List.of();
             }
-            var result = analyze(material,schema,request.target(),target,choices);
+            var result = analyze(material,schema,request.target(),target,choices,plan.language());
             if (result.classification() != null) {
                 classification = result.classification();
                 schema = templates.schema(request.typeCode(),classification.code());
@@ -416,6 +429,7 @@ class KnowledgeWorkflow {
                 .addValue("summary", text.summary(), Types.CLOB)
                 .addValue("schema", model.write(schema), Types.CLOB).addValue("fields", model.write(text.fields()), Types.CLOB)
                 .addValue("relations",model.write(links),Types.CLOB).addValue("target",targetKey,Types.VARCHAR)
+                .addValue("language",plan.languageValue(),Types.VARCHAR)
                 .addValue("model", modelName, Types.VARCHAR).addValue("now", now);
         String usedModel = modelName;
         var modelExcerpts = excerpts;
@@ -426,9 +440,9 @@ class KnowledgeWorkflow {
                 store.lockActiveMaterial(materialId);
                 store.db().sql("""
                     INSERT INTO mc_knowledge (id, material_id, title, type_code, knowledge_class, summary, template_json,
-                      fields_json, relations_json, status, revision, model_name, created_at, updated_at, parse_target_key)
+                      fields_json, relations_json, status, revision, model_name, created_at, updated_at, parse_target_key, parse_language)
                     VALUES (:id, :material, :title, :type, :class, :summary, :schema,
-                      :fields, :relations, 'DRAFT', 1, :model, :now, :now,:target)
+                      :fields, :relations, 'DRAFT', 1, :model, :now, :now, :target, :language)
                     """).paramSource(params).update();
                 store.event("KNOWLEDGE", id, usedModel == null ? "CREATED" : "PARSED", actor, usedModel);
                 if (request.autoClass()) store.event("KNOWLEDGE",id,AUTO_CLASSIFIED,actor,parsedClass == null ? null : model.write(parsedClass));
@@ -483,7 +497,7 @@ class KnowledgeWorkflow {
                 knowledge.knowledgeClass(), knowledge.summary(), schema(knowledge), fields(knowledge), relations(knowledge),
                 knowledge.status(), knowledge.revision(), knowledge.modelName(), knowledge.createdAt(), knowledge.updatedAt(),
                 knowledge.remoteId(), knowledge.remoteId() == null ? null : cdss.previewUrl(knowledge.remoteId()),
-                knowledge.syncPhase(), knowledge.syncLease(), knowledge.syncError(), knowledge.updateTargetId());
+                knowledge.syncPhase(), knowledge.syncLease(), knowledge.syncError(), knowledge.updateTargetId(), knowledge.parseLanguage());
     }
 
     @Transactional
@@ -549,7 +563,8 @@ class KnowledgeWorkflow {
     private ModelService.Classification suggestClass(Material material, KnowledgeTemplates.Category category,
                                                     List<KnowledgeTemplates.ClassChoice> choices, String targetName, String summary) {
         if (choices.isEmpty()) return null;
-        String original = material.pdf() ? reader.pdfForClassifying(store.verifiedOriginal(material)) : store.extractedText(material);
+        String original = material.pdf() ? pdfOcr.text(store.verifiedOriginal(material),material.sha256(),4,8_000)
+                : store.extractedText(material);
         return model.classify(material,category,original,targetName,summary,choices);
     }
 
@@ -714,7 +729,8 @@ class KnowledgeWorkflow {
             throw conflict("仅当前待人工审核的版本可发起预审核");
         }
         Material material = store.requireActive(store.material(draft.materialId()));
-        String text = material.pdf() ? reader.pdfForAnalysis(store.verifiedOriginal(material)) : store.extractedText(material);
+        String text = material.pdf() ? pdfOcr.text(store.verifiedOriginal(material),material.sha256(),40,42_000)
+                : store.extractedText(material);
         var result = model.review(draft, material, text);
         store.event("KNOWLEDGE", id, "AI_REVIEW", actor, "版本 " + revision + " · " + result.model() + " · "
                 + (result.findings().isEmpty() ? "未返回核对提示" : String.join(" / ", result.findings())));

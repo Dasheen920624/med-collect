@@ -28,6 +28,7 @@ class KnowledgeController {
     private final BusinessPdfLinks pdfLinks;
     private final KnowledgeEvidence evidence;
     private final MaterialService materials;
+    private final CollectionSettings collectionSettings;
 
     record Change(@Positive int revision, @Size(max = 1000) String note) {}
     record GuideRevision(@Positive int revision, @jakarta.validation.constraints.NotBlank @Size(max = 60) String knowledgeClass) {}
@@ -55,7 +56,8 @@ class KnowledgeController {
 
     KnowledgeController(KnowledgeWorkflow workflow, KnowledgeTemplates templates,
                         Store store, SyncService sync, SyncReviews reviews, ModelService model, ParseJobs parses,
-                        BusinessPublication publication, BusinessPdfLinks pdfLinks, KnowledgeEvidence evidence, MaterialService materials) {
+                        BusinessPublication publication, BusinessPdfLinks pdfLinks, KnowledgeEvidence evidence, MaterialService materials,
+                        CollectionSettings collectionSettings) {
         this.workflow = workflow;
         this.templates = templates;
         this.store = store;
@@ -67,6 +69,7 @@ class KnowledgeController {
         this.pdfLinks = pdfLinks;
         this.evidence = evidence;
         this.materials = materials;
+        this.collectionSettings = collectionSettings;
     }
 
     @GetMapping("/categories")
@@ -287,6 +290,14 @@ class KnowledgeController {
     @PutMapping("/settings")
     ModelService.View settings(@Valid @RequestBody ModelService.Settings input, Principal actor) {
         return model.save(input, actor.getName());
+    }
+
+    @GetMapping("/settings/collection")
+    CollectionSettings.Options collectionSettings() { return collectionSettings.options(); }
+
+    @PutMapping("/settings/collection")
+    CollectionSettings.Options collectionSettings(@Valid @RequestBody CollectionSettings.Options input, Principal actor) {
+        return collectionSettings.save(input, actor.getName());
     }
 
     @PostMapping("/settings/model-test")

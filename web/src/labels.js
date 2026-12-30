@@ -1,4 +1,5 @@
 export const materialStates = { PENDING: '待审核', APPROVED: '已通过', RETURNED: '已退回' }
+export const parseLanguages = { CHINESE: '简体中文', SOURCE: '原文语言' }
 export const knowledgeStates = {
   DRAFT: '草稿', PENDING: '待审核', APPROVED: '待同步', RETURNED: '已退回',
   SYNCING: '同步中', SYNC_FAILED: '同步异常', SYNCED: '已同步', REFERENCE_ONLY: '业务原有 · 仅对照', SYNC_DECLINED: '不予同步',
