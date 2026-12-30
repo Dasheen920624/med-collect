@@ -81,9 +81,9 @@ final class Records {
                             @Size(max = 12000) String sourceAbstract, @Size(max = 400) String title) {}
 
     record KnowledgeList(String id, String materialId, String materialTitle, String title, String typeCode, String knowledgeClass,
-                         KnowledgeStatus status, long updatedAt, String remoteId, String syncPhase,
-                         String reviewer, Long reviewedAt, Long aiReviewedAt, String deliveredOperation, String businessRelease,
-                         Integer versionNo) {}
+                         KnowledgeStatus status, int revision, long updatedAt, String remoteId, String syncPhase,
+                         String reviewer, Long reviewedAt, Long aiReviewedAt, String aiRecommendation, Integer aiReviewRevision,
+                         String deliveredOperation, String businessRelease, Integer versionNo) {}
     record Knowledge(String id, String materialId, String title, String typeCode, String knowledgeClass,
                      String summary, String templateJson, String fieldsJson, String relationsJson,
                      KnowledgeStatus status, int revision, String modelName, long createdAt, long updatedAt,

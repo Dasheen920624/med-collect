@@ -1,5 +1,7 @@
 export const materialStates = { PENDING: '待审核', APPROVED: '已通过', RETURNED: '已退回' }
 export const parseLanguages = { CHINESE: '简体中文', SOURCE: '原文语言' }
+export const aiRecommendations = { PASS: '建议通过', REVISE: '建议修改', REJECT: '建议退回' }
+export const aiSeverities = { HIGH: '高风险', MEDIUM: '需核对', LOW: '建议完善' }
 export const knowledgeStates = {
   DRAFT: '草稿', PENDING: '待审核', APPROVED: '待同步', RETURNED: '已退回',
   SYNCING: '同步中', SYNC_FAILED: '同步异常', SYNCED: '已同步', REFERENCE_ONLY: '业务原有 · 仅对照', SYNC_DECLINED: '不予同步',
@@ -17,7 +19,7 @@ export const relations = {
 }
 export const actions = {
   PROVENANCE_SEPARATED: '分离知识出处与正文', ARCHIVED: '移出工作台', SYNC_DECLINED: '确认不予同步', SIMILAR_ACCEPTED: '核对相似资料后同意新增',
-  AI_REVIEW: 'AI 预审核', PARSE_EVIDENCE: '模型原始摘录', MODEL_PDF_EXCERPT: '模型原始摘录', REVISION_PDF_PAGES: '保存原件依据页',
+  AI_REVIEW: 'AI 知识审核', PARSE_EVIDENCE: '模型原始摘录', MODEL_PDF_EXCERPT: '模型原始摘录', REVISION_PDF_PAGES: '保存原件依据页',
   PARSED_CITATION: '解析带入出处', REVIEW_CITATION_EDITED: '审核中修订出处',
   AUTO_CLASSIFIED: '模型匹配子类', REVIEW_CLASS_CHANGED: '审核中调整知识子类',
   SOURCE_ARCHIVED: '归档来源', SOURCE_REMOVED: '移除来源', SOURCE_UNLINKED: '任务解除关联', SOURCE_HISTORY_RETAINED: '保留历史来源记录',

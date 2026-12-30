@@ -133,6 +133,7 @@ class MaterialRemoval {
             db.sql("INSERT INTO mc_removed_material(material_id,fingerprint,pending_path,removed_at) VALUES(:id,:fp,:path,:now)")
                     .param("id",id).param("fp",material.fingerprint()).param("path",path).param("now",store.now()).update();
             if (!drafts.isEmpty()) {
+                db.sql("DELETE FROM mc_knowledge_ai_review WHERE knowledge_id IN (:ids)").param("ids",drafts).update();
                 db.sql("DELETE FROM mc_sync_review WHERE knowledge_id IN (:ids)").param("ids",drafts).update();
                 db.sql("DELETE FROM mc_event WHERE entity_type='KNOWLEDGE' AND entity_id IN (:ids)").param("ids",drafts).update();
                 db.sql("DELETE FROM mc_knowledge WHERE material_id=:id").param("id",id).update();

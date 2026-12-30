@@ -3,8 +3,9 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ExternalLink, FileText, RefreshCw, Search, Send, Sparkles, Trash2 } from '@lucide/vue'
 import { api, categoryOptions, list, send } from '../api'
 import { usePagedList } from '../usePagedList'
-import { businessText, date, knowledgeStates, parseLanguages, relations, size } from '../labels'
+import { aiRecommendations, businessText, date, knowledgeStates, parseLanguages, relations, size } from '../labels'
 import Drawer from '../components/Drawer.vue'
+import AiReviewPanel from '../components/AiReviewPanel.vue'
 import EmptyState from '../components/EmptyState.vue'
 import BusinessRelation from '../components/BusinessRelation.vue'
 import BusinessTargetPicker from '../components/BusinessTargetPicker.vue'
@@ -220,6 +221,7 @@ const panelIssue = ref('')
 const comparisonIssue = ref('')
 const advice = ref(null)
 const adviceBusy = ref(false), adviceIssue = ref('')
+const aiReviewSection = ref(null)
 let adviceRequest = 0
 const versions = ref(null)
 const versionDetail = ref(null)
@@ -232,6 +234,9 @@ const review = computed(() => content.value?.syncReview)
 const archived = computed(() => !!content.value?.material.archivedAt)
 const pending = computed(() => !archived.value && draft.value?.status === 'PENDING')
 const editable = computed(() => !resultsView.value && !archived.value && ['DRAFT', 'RETURNED'].includes(draft.value?.status))
+const canAiReview = computed(() => !archived.value && ['DRAFT', 'RETURNED', 'PENDING'].includes(draft.value?.status))
+const aiReview = computed(() => advice.value || content.value?.aiReview || null)
+const aiTone = code => code === 'PASS' ? 'green' : code === 'REJECT' ? 'red' : 'amber'
 const canEditEvidence = computed(() => editable.value || (!resultsView.value && pending.value))
 const canEditClass = computed(() => canEditEvidence.value && content.value?.classificationEditable)
 const classChanged = computed(() => canEditClass.value && (form.value?.knowledgeClass || '') !== (draft.value?.knowledgeClass || ''))
@@ -378,6 +383,10 @@ watch(() => content.value?.material?.id, async (id, _, onCleanup) => {
 })
 
 async function preReview() {
+  if (changedFields.value) {
+    adviceIssue.value = '请先保存修改后再发起 AI 知识审核'
+    return
+  }
   const seq = ++adviceRequest
   const id = draft.value.id
   adviceBusy.value = true
@@ -386,8 +395,13 @@ async function preReview() {
     const result = await send('/knowledge/' + id + '/pre-review', { revision: draft.value.revision })
     if (seq === adviceRequest) {
       advice.value = result
+      if (content.value?.knowledge?.id === id) content.value.aiReview = result
+      load(table.value.page)
       api('/knowledge/' + id).then(data => {
-        if (seq === adviceRequest && draft.value?.id === id) content.value.events = data.events
+        if (seq === adviceRequest && draft.value?.id === id) {
+          content.value.events = data.events
+          content.value.aiReview = data.aiReview || result
+        }
       }).catch(() => { /* Keep advice visible even if audit log refresh fails. */ })
     }
   } catch (e) {
@@ -395,6 +409,13 @@ async function preReview() {
   } finally {
     if (seq === adviceRequest) adviceBusy.value = false
   }
+}
+
+async function adoptAiReview(text) {
+  note.value = text
+  if (reading.value === 'source') { reading.value = 'split'; await nextTick() }
+  noteInput.value?.scrollIntoView({ block: 'center' })
+  noteInput.value?.focus({ preventScroll: true })
 }
 
 function closeDraft() {
@@ -405,7 +426,7 @@ function closeDraft() {
   if (props.materialData) emit('close')
 }
 
-async function openDraft(id, page) {
+async function openDraft(id, page, focusAi = false) {
   const seq=++detailRequest
   try {
     const data=await api('/knowledge/' + id)
@@ -415,6 +436,11 @@ async function openDraft(id, page) {
     setDraft(data, true)
     removeReason.value=''
     panelIssue.value = ''
+    if (focusAi) {
+      resultsView.value = false
+      await nextTick()
+      aiReviewSection.value?.scrollIntoView({ block: 'start' })
+    }
     if (!kept) {
       const result=await api('/knowledge/'+id+'/siblings')
       if (seq===detailRequest) siblings.value=result
@@ -576,7 +602,7 @@ async function save(submit) {
   panelIssue.value = ''
   const id = draft.value.id
   try {
-    const revision = await persist()
+    const revision = submit && !changedFields.value ? draft.value.revision : await persist()
     if (submit) await send('/knowledge/' + id + '/submit', { revision })
     await openDraft(id)
     await load(table.value.page)
@@ -730,11 +756,13 @@ watch(() => props.detail, applyDetail)
           <td>{{ (table.page-1)*table.size+i+1 }}</td><td><button class="link record-title" @click="openDraft(row.id)">{{ row.title }}</button><small v-if="row.versionNo" class="subline">V{{ row.versionNo }}</small></td>
           <td>{{ categories[row.typeCode] || row.typeCode }}</td>
           <td><button class="link record-title" @click="emit('navigate','materials',row.materialId)">{{ row.materialTitle }}</button></td>
-          <td><StateBadge :state="processState(row)" :labels="processLabels" /></td>
+          <td><StateBadge :state="processState(row)" :labels="processLabels" />
+            <span v-if="row.aiRecommendation && row.aiReviewRevision === row.revision" class="badge ai-list-badge" :class="aiTone(row.aiRecommendation)">AI {{ aiRecommendations[row.aiRecommendation] || row.aiRecommendation }}</span>
+            <small v-else-if="row.aiRecommendation && ['DRAFT','RETURNED','PENDING'].includes(row.status)" class="subline">AI 审核待更新</small></td>
           <td>{{ row.reviewer || '—' }}<small v-if="row.reviewedAt" class="subline">{{ date(row.reviewedAt,true) }}</small></td>
           <td class="actions-cell"><div class="table-actions">
             <button class="link" @click="openDraft(row.id)">{{ listActions[row.status] || '详情' }}</button>
-            <button v-if="row.aiReviewedAt && row.status==='PENDING'" class="link" @click="openDraft(row.id)">预审核意见</button>
+            <button v-if="row.aiReviewedAt && ['DRAFT','RETURNED','PENDING'].includes(row.status)" class="link" @click="openDraft(row.id, null, true)">AI 建议</button>
           </div></td>
         </tr></tbody></table>
     </ListViewport>
@@ -790,8 +818,10 @@ watch(() => props.detail, applyDetail)
           <option v-if="content.modelExcerpts?.length" value="model-evidence">模型原始摘录</option>
           <option v-if="isPdf" value="revision-evidence">修订稿依据</option>
           <option value="info">资料信息</option></select><button class="link" @click="metadata.open=true;metadata.scrollIntoView({block:'nearest'})">资料信息</button></div></div>
-      <details v-if="latestAdvice" class="raw-text"><summary>AI 预审核 · 查看意见</summary><p class="reading-text">{{ latestAdvice.note }}</p></details>
-      <p v-else class="muted">AI 预审核 · 未预审</p>
+      <AiReviewPanel v-if="canAiReview || aiReview || latestAdvice" compact :review="aiReview" :legacy-note="latestAdvice?.note"
+        :current-revision="draft.revision" :can-run="canAiReview" :disabled="busy || changedFields"
+        :disabled-hint="changedFields ? '请先保存修改后再发起 AI 审核' : ''" :busy="adviceBusy" :error="adviceIssue"
+        @run="preReview" @locate="locateEvidence" />
       <article data-chapter="summary" class="form-section"><h3>{{ draft.title }}</h3><h4>摘要</h4><p class="reading-text">{{ draft.summary || '待补充摘要' }}</p></article>
       <section v-for="f in otherFields.filter(f=>draft.fields[f.id])" :data-chapter="f.id" :key="f.id" class="form-section">
         <h4>{{ f.label }}</h4><p class="reading-text">{{ draft.fields[f.id] }}</p></section>
@@ -993,19 +1023,13 @@ watch(() => props.detail, applyDetail)
         <details v-if="versionDetail.after" class="raw-text"><summary>同步后快照</summary><pre>{{ snapshotText(versionDetail.after) }}</pre></details>
       </section>
     </section>
-    <section v-if="pending || latestAdvice" class="form-section form-grid">
-      <div class="toolbar">
-        <h3>AI 预审核</h3>
-        <button v-if="pending" class="button secondary" :disabled="busy || adviceBusy" @click="preReview"><Sparkles :size="16" />
-          {{ adviceBusy ? '正在生成核对提示' : (advice || latestAdvice) ? '重新预审核' : '生成核对提示' }}</button>
-      </div>
-      <p v-if="adviceIssue" class="message" role="status">{{ adviceIssue }}。可对照原文继续人工审核。</p>
-      <ul v-if="advice?.findings.length" class="simple-list">
-        <li v-for="(finding, index) in advice.findings" :key="index">{{ finding }} <button v-if="advice.quotes?.[index]" class="link" @click="locateEvidence(advice.quotes[index])">定位依据</button></li>
-      </ul>
-      <p v-else-if="advice" class="muted">模型未返回核对提示。</p>
-      <p v-else-if="latestAdvice" class="reading-text">{{ latestAdvice.note }}</p>
-    </section>
+    <div v-if="canAiReview || aiReview || latestAdvice" ref="aiReviewSection" class="form-section">
+      <AiReviewPanel :review="aiReview" :legacy-note="latestAdvice?.note"
+        :current-revision="draft.revision" :can-run="canAiReview" :disabled="busy || changedFields"
+        :disabled-hint="changedFields ? '请先保存当前修改后再发起 AI 知识审核' : ''" :busy="adviceBusy" :error="adviceIssue"
+        :can-adopt="pending || canDecline || canReopen"
+        @run="preReview" @locate="locateEvidence" @adopt="adoptAiReview" />
+    </div>
     <div v-if="pending || canDecline || canReopen || (canSync && draft.syncPhase === 'POSTING')" class="form-section form-grid">
       <h3>{{ draft.syncPhase === 'POSTING' ? '业务记录复核' : '人工审核' }}</h3>
       <label>意见<textarea ref="noteInput" v-model.trim="note" rows="3" maxlength="1000" placeholder="填写审核意见、退回原因或复核结果"></textarea></label>

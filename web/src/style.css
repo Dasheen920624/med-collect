@@ -195,6 +195,7 @@ td .link { overflow-wrap: anywhere; }
 }
 .badge.green { background: #e3f4eb; color: #176448; }
 .badge.amber { background: #fff1df; color: #8c4c13; }
+.badge.red { background: #fdecec; color: #b42318; }
 .badge.blue { background: #e8f1ff; color: #1b57a4; }
 .badge.gray { background: #edf1f5; color: #4e627a; }
 .pagination {
@@ -732,3 +733,18 @@ th.usage-cell,th.actions-cell { width: 1%; }
 .picker-label { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex: 1; min-width: 0; }
 .picker-label > span { overflow-wrap: anywhere; }
 .picker-empty { padding: 14px 8px; text-align: center; font-size: 13px; }
+.ai-list-badge { display: inline-flex; margin-left: 6px; font-size: 11px; padding: 2px 7px; }
+.ai-review-card { display: grid; gap: 10px; border: 1px solid #d4e3f4; border-radius: 9px; padding: 14px; background: #f8fbff; }
+.ai-review-card.compact { margin-top: 10px; padding: 11px 13px; }
+.ai-review-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ai-review-heading h3 { margin: 0; }
+.ai-review-summary { border-radius: 7px; padding: 9px 12px; font-size: .92rem; line-height: 1.6; border: 1px solid var(--line); background: #fff; }
+.ai-review-summary.green { background: #eaf7ef; border-color: #bfe4ce; color: #175c42; }
+.ai-review-summary.amber { background: #fff7eb; border-color: #f4d6a8; color: #80450f; }
+.ai-review-summary.red { background: #fff1ef; border-color: #f3c6be; color: #9c2719; }
+.ai-review-items { background: #fff; border: 1px solid var(--line); border-radius: 7px; padding: 2px 12px; }
+.ai-review-item { display: grid !important; gap: 6px; justify-content: stretch !important; }
+.ai-item-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ai-item-field { font-weight: 650; font-size: 13px; color: #274463; }
+.ai-item-quote { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font-size: 12px; color: var(--muted); background: #f6f9fc; border-radius: 5px; padding: 6px 9px; }
+.ai-review-meta { display: block; font-size: 12px; }

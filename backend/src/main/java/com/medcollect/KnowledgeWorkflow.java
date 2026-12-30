@@ -168,14 +168,15 @@ class KnowledgeWorkflow {
         var selected = store.page("k.id", from, order, filters, page, size, String.class);
         if (selected.rows().isEmpty()) return new Page<>(List.of(), selected.total(), selected.page(), selected.size());
         String columns = """
-                k.id, m.id material_id, m.title material_title, k.title, k.type_code, k.knowledge_class, k.status, k.updated_at, k.remote_id, k.sync_phase, k.business_release,
+                k.id, m.id material_id, m.title material_title, k.title, k.type_code, k.knowledge_class, k.status, k.revision, k.updated_at, k.remote_id, k.sync_phase, k.business_release,
                 (SELECT MAX(v.version_no) FROM mc_sync_version v WHERE v.knowledge_id = k.id) version_no,
                 (SELECT e.actor FROM mc_event e WHERE e.entity_type = 'KNOWLEDGE' AND e.entity_id = k.id
                   AND e.action IN ('APPROVED','RETURNED','SYNC_DECLINED') ORDER BY e.occurred_at DESC, e.id DESC FETCH FIRST 1 ROW ONLY) reviewer,
                 (SELECT MAX(e.occurred_at) FROM mc_event e WHERE e.entity_type = 'KNOWLEDGE' AND e.entity_id = k.id
                   AND e.action IN ('APPROVED','RETURNED','SYNC_DECLINED')) reviewed_at,
-                (SELECT MAX(e.occurred_at) FROM mc_event e WHERE e.entity_type = 'KNOWLEDGE' AND e.entity_id = k.id
-                  AND e.action = 'AI_REVIEW') ai_reviewed_at,
+                COALESCE(ar.reviewed_at, (SELECT MAX(e.occurred_at) FROM mc_event e WHERE e.entity_type = 'KNOWLEDGE' AND e.entity_id = k.id
+                  AND e.action = 'AI_REVIEW')) ai_reviewed_at,
+                ar.recommendation ai_recommendation, ar.draft_revision ai_review_revision,
                 CASE WHEN k.status <> 'SYNCED' THEN NULL WHEN k.sync_phase = 'SKIPPED' THEN 'SKIP'
                   ELSE COALESCE((SELECT v.operation FROM mc_sync_version v WHERE v.knowledge_id = k.id
                           ORDER BY v.version_no DESC, v.id DESC FETCH FIRST 1 ROW ONLY),
@@ -185,7 +186,8 @@ class KnowledgeWorkflow {
         // Read version and review information only for the selected page.
         var rows = store.db().sql("SELECT " + columns + """
                  FROM mc_knowledge k JOIN mc_material origin ON origin.id=k.material_id
-                   JOIN mc_material m ON m.id=COALESCE(origin.merged_into_id,origin.id) WHERE k.id IN (:ids) ORDER BY
+                   JOIN mc_material m ON m.id=COALESCE(origin.merged_into_id,origin.id)
+                   LEFT JOIN mc_knowledge_ai_review ar ON ar.knowledge_id = k.id WHERE k.id IN (:ids) ORDER BY
                 """ + order).param("ids",selected.rows()).query(KnowledgeList.class).list();
         return new Page<>(rows, selected.total(), selected.page(), selected.size());
     }
@@ -630,6 +632,8 @@ class KnowledgeWorkflow {
         long versions = store.db().sql("SELECT COUNT(*) FROM mc_sync_version WHERE knowledge_id=:id")
                 .param("id", id).query(Long.class).single();
         if (versions > 0) throw conflict("此稿件已有业务版本记录，不能移除");
+        store.db().sql("DELETE FROM mc_knowledge_ai_review WHERE knowledge_id=:id")
+                .param("id", id).update();
         store.db().sql("DELETE FROM mc_sync_review WHERE knowledge_id=:id AND approved_at IS NULL")
                 .param("id", id).update();
         changed(store.db().sql("""
@@ -663,7 +667,21 @@ class KnowledgeWorkflow {
                 }
             }
         }
-        return transition(id, revision, "('DRAFT', 'RETURNED')", KnowledgeStatus.PENDING, actor, null);
+        Detail next = transition(id, revision, "('DRAFT', 'RETURNED')", KnowledgeStatus.PENDING, actor, null);
+        carryForwardAiReview(id, revision, next.revision());
+        return next;
+    }
+
+    private void carryForwardAiReview(String id, int fromRevision, int toRevision) {
+        var existing = store.db().sql("SELECT result_json FROM mc_knowledge_ai_review WHERE knowledge_id = :id AND draft_revision = :prev")
+                .param("id", id).param("prev", fromRevision).query(String.class).optional();
+        if (existing.isEmpty()) return;
+        var current = model.read(existing.get(), ModelService.ReviewAdvice.class);
+        var updated = new ModelService.ReviewAdvice(current.model(), current.recommendation(), current.conclusion(),
+                current.items(), current.findings(), current.quotes(), toRevision, current.actor(), current.reviewedAt());
+        store.db().sql("UPDATE mc_knowledge_ai_review SET draft_revision = :next, result_json = :json WHERE knowledge_id = :id AND draft_revision = :prev")
+                .param("next", toRevision).param("json", model.write(updated), Types.CLOB)
+                .param("id", id).param("prev", fromRevision).update();
     }
 
     record DuplicateDraft(String id, String title, KnowledgeStatus status) {}
@@ -723,17 +741,58 @@ class KnowledgeWorkflow {
                 input.approved() ? KnowledgeStatus.APPROVED : KnowledgeStatus.RETURNED, actor, note);
     }
 
+    ModelService.ReviewAdvice aiReview(String id) {
+        return store.db().sql("SELECT result_json FROM mc_knowledge_ai_review WHERE knowledge_id = :id")
+                .param("id", id).query(String.class).optional()
+                .map(raw -> model.read(raw, ModelService.ReviewAdvice.class))
+                .orElse(null);
+    }
+
     ModelService.ReviewAdvice preReview(String id, int revision, String actor) {
         Knowledge draft = store.knowledge(id);
-        if (draft.status() != KnowledgeStatus.PENDING || draft.revision() != revision) {
-            throw conflict("仅当前待人工审核的版本可发起预审核");
+        if (!java.util.Set.of(KnowledgeStatus.DRAFT, KnowledgeStatus.RETURNED, KnowledgeStatus.PENDING).contains(draft.status())
+                || draft.revision() != revision) {
+            throw conflict("仅当前草稿、退回或待审核版本的稿件可发起 AI 知识审核");
         }
         Material material = store.requireActive(store.material(draft.materialId()));
-        String text = material.pdf() ? pdfOcr.text(store.verifiedOriginal(material),material.sha256(),40,42_000)
+        String text = material.pdf() ? pdfOcr.text(store.verifiedOriginal(material), material.sha256(), 40, 42_000)
                 : store.extractedText(material);
-        var result = model.review(draft, material, text);
-        store.event("KNOWLEDGE", id, "AI_REVIEW", actor, "版本 " + revision + " · " + result.model() + " · "
-                + (result.findings().isEmpty() ? "未返回核对提示" : String.join(" / ", result.findings())));
+        long now = store.now();
+        var result = model.review(draft, schema(draft), fields(draft), material, text, actor, now);
+        String recommendationLabel = switch (result.recommendation()) {
+            case PASS -> "建议通过";
+            case REVISE -> "建议修改";
+            case REJECT -> "建议退回";
+        };
+        transactions.executeWithoutResult(tx -> {
+            Knowledge latest = store.knowledge(id);
+            if (latest.revision() != revision) {
+                throw conflict("稿件在 AI 审核期间已更新，请核对最新版本后重试");
+            }
+            String serialized = model.write(result);
+            int updated = store.db().sql("""
+                    UPDATE mc_knowledge_ai_review
+                    SET draft_revision = :revision, recommendation = :rec, model_name = :model,
+                        actor = :actor, reviewed_at = :now, result_json = :json
+                    WHERE knowledge_id = :id
+                    """).param("revision", revision).param("rec", result.recommendation().name())
+                    .param("model", result.model()).param("actor", actor).param("now", now)
+                    .param("json", serialized, Types.CLOB).param("id", id).update();
+            if (updated == 0) {
+                store.db().sql("""
+                        INSERT INTO mc_knowledge_ai_review (knowledge_id, draft_revision, recommendation, model_name, actor, reviewed_at, result_json)
+                        VALUES (:id, :revision, :rec, :model, :actor, :now, :json)
+                        """).param("id", id).param("revision", revision).param("rec", result.recommendation().name())
+                        .param("model", result.model()).param("actor", actor).param("now", now)
+                        .param("json", serialized, Types.CLOB).update();
+            }
+            String summary = result.conclusion();
+            if (!result.findings().isEmpty()) {
+                summary = summary + " · " + String.join(" / ", result.findings());
+            }
+            store.event("KNOWLEDGE", id, "AI_REVIEW", actor,
+                    limit("版本 " + revision + " · " + recommendationLabel + " · " + result.model() + " · " + summary, 1000));
+        });
         return result;
     }
 

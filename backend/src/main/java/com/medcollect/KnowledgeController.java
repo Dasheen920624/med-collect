@@ -128,6 +128,7 @@ class KnowledgeController {
         result.put("revisionEvidence", evidence.revisionEvidence(original,note,events));
         result.put("deliverySource", KnowledgeText.businessSource(original, note));
         result.put("deliveryCitation", KnowledgeText.businessCitation(original, note));
+        result.put("aiReview", workflow.aiReview(id));
         result.put("syncReview", reviews.preview(draft));
         result.put("canRevise", reviews.canRevise(draft));
         return result;

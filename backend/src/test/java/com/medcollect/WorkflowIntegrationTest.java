@@ -825,7 +825,7 @@ class WorkflowIntegrationTest {
                         .content(json.writeValueAsBytes(Map.of("revision",pending.path("revision").asInt())))
                         .with(user("reviewer").roles("REVIEWER")).with(csrf()))
                 .andExpect(status().isBadGateway()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
-        assertThat(precheck).contains("AI 预审核响应达到输出上限").doesNotContain("整理摘要");
+        assertThat(precheck).contains("AI 知识审核响应达到输出上限").doesNotContain("整理摘要");
         var before = postBody(endpoint+"/sync-review",Map.of("revision",pending.path("revision").asInt()));
         assertThat(before.path("qualityIssues")).isEmpty();
         String citation = "甲市人民医院《"+title+"》 DOI "+doi+" https://example.org/original/"+doi;
@@ -2833,6 +2833,77 @@ class WorkflowIntegrationTest {
         }
     }
 
+    @Test
+    void persistsStructuredAiKnowledgeReviewAcrossDraftAndPendingStates() throws Exception {
+        String originalText = "成人空腹静脉血\n血清样本检测须在采血后2小时内离心分离，避免溶血干扰结果。";
+        var uploaded = body(mvc.perform(multipart("/api/materials/upload").file(new MockMultipartFile("file",
+                "ai-review-sample.txt", "text/plain", originalText.getBytes(StandardCharsets.UTF_8)))
+                .param("title", "AI审核回归示例检验指南")
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String materialId = uploaded.path("materialId").asText();
+        String material = "/api/materials/" + materialId;
+        postBody(material + "/decision", Map.of("revision", 1, "approved", true, "sourceAbstract", "空腹静脉血清检验说明。"));
+
+        var draft = postBody(material + "/drafts", Map.of("typeCode", "8-1", "knowledgeClass", "08", "useAi", false));
+        String draftId = draft.path("id").asText();
+        String endpoint = "/api/knowledge/" + draftId;
+        draft = putBody(endpoint, Map.of("revision", draft.path("revision").asInt(),
+                "title", "AI审核回归示例检验指南",
+                "summary", "本检验用于评估成人相关血清指标，采样前待核实具体离心时间限制，结合临床症状综合判读，具体参考范围由本院实验室依据验证流程确定。",
+                "fields", Map.of("sampleGather", "空腹静脉血清，待核实分离时间",
+                        "clinicalMean", "用于辅助临床评估，结果须结合病史和其他检查综合分析，不能单独作为诊断依据。"),
+                "relations", Map.of(), "knowledgeClass", "08"));
+
+        var firstReview = postBody(endpoint + "/pre-review", Map.of("revision", draft.path("revision").asInt()));
+        assertThat(MODEL_REQUEST.get()).contains("generatedFields").contains("空腹静脉血清，待核实分离时间");
+        assertThat(firstReview.path("recommendation").asText()).isEqualTo("REVISE");
+        assertThat(firstReview.path("conclusion").asText()).contains("补充");
+        assertThat(firstReview.path("items")).hasSize(1);
+        assertThat(firstReview.path("items").get(0).path("field").asText()).isEqualTo("标本采集");
+        assertThat(firstReview.path("items").get(0).path("severity").asText()).isEqualTo("HIGH");
+        assertThat(firstReview.path("items").get(0).path("quote").asText()).isEqualTo("成人空腹静脉血 血清样本检测须在采血后2小时内离心分离");
+        assertThat(firstReview.path("draftRevision").asInt()).isEqualTo(draft.path("revision").asInt());
+
+        var rereadDetail = getBody(endpoint);
+        assertThat(rereadDetail.path("aiReview").path("recommendation").asText()).isEqualTo("REVISE");
+        assertThat(rereadDetail.path("aiReview").path("items").get(0).path("quote").asText()).contains("2小时内离心分离");
+        var listRow = getBody("/api/knowledge?materialId=" + materialId).path("rows").get(0);
+        assertThat(listRow.path("aiRecommendation").asText()).isEqualTo("REVISE");
+        assertThat(listRow.path("aiReviewRevision").asInt()).isEqualTo(draft.path("revision").asInt());
+
+        var updated = putBody(endpoint, Map.of("revision", draft.path("revision").asInt(),
+                "title", "AI审核回归示例检验指南",
+                "summary", "本检验用于评估成人相关血清指标并辅助临床诊断评估，标本采集后须在2小时内离心分离血清并避免溶血干扰，结果应结合患者临床症状、病史及其他相关检查结果综合判读，具体检测方法与参考范围由各医疗机构实验室依据本地已验证流程确定。",
+                "fields", Map.of("sampleGather", "成人空腹静脉血，采血后2小时内离心分离血清，避免溶血。",
+                        "clinicalMean", "用于辅助临床评估，结果须结合病史和其他检查综合分析，不能单独作为诊断依据。"),
+                "relations", Map.of(), "knowledgeClass", "08"));
+        var pending = postBody(endpoint + "/submit", Map.of("revision", updated.path("revision").asInt()));
+        // Edited before submit -> AI review from earlier revision stays stale until re-run.
+        assertThat(getBody(endpoint).path("aiReview").path("draftRevision").asInt()).isEqualTo(draft.path("revision").asInt());
+        var secondReview = postBody(endpoint + "/pre-review", Map.of("revision", pending.path("revision").asInt()));
+        assertThat(secondReview.path("recommendation").asText()).isEqualTo("PASS");
+        assertThat(secondReview.path("items")).isEmpty();
+        assertThat(secondReview.path("draftRevision").asInt()).isEqualTo(pending.path("revision").asInt());
+        assertThat(getBody(endpoint).path("aiReview").path("recommendation").asText()).isEqualTo("PASS");
+
+        // Submitting an unchanged AI-reviewed draft carries forward its AI review revision automatically.
+        var carried = postBody(material + "/drafts", Map.of("typeCode", "1", "knowledgeClass", "01", "useAi", false));
+        String carriedEndpoint = "/api/knowledge/" + carried.path("id").asText();
+        postBody(carriedEndpoint + "/pre-review", Map.of("revision", carried.path("revision").asInt()));
+        var submittedUnchanged = postBody(carriedEndpoint + "/submit", Map.of("revision", carried.path("revision").asInt()));
+        assertThat(getBody(carriedEndpoint).path("aiReview").path("draftRevision").asInt())
+                .isEqualTo(submittedUnchanged.path("revision").asInt());
+
+        // Ensure unsubmitted draft with persisted AI review can be deleted cleanly without FK errors.
+        var extra = postBody(material + "/drafts", Map.of("typeCode", "1", "knowledgeClass", "01", "useAi", false));
+        String extraEndpoint = "/api/knowledge/" + extra.path("id").asText();
+        postBody(extraEndpoint + "/pre-review", Map.of("revision", extra.path("revision").asInt()));
+        mvc.perform(delete(extraEndpoint).contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsBytes(Map.of("revision", extra.path("revision").asInt(), "reason", "清理多余草稿")))
+                        .with(user("collector").roles("ADMIN")).with(csrf()))
+                .andExpect(status().isNoContent());
+    }
+
     private static String base() { return "http://127.0.0.1:" + REMOTE.getAddress().getPort(); }
 
     private static HttpServer remote() {
@@ -3004,6 +3075,22 @@ class WorkflowIntegrationTest {
                             if (MODEL_REQUEST.get().contains("findings")) {
                                 if (MODEL_REQUEST.get().contains("Collection evidence continuation fixture")) {
                                     yield Map.of("choices",List.of(Map.of("finish_reason","length","message",Map.of("content",""))));
+                                }
+                                if (MODEL_REQUEST.get().contains("AI审核回归示例")) {
+                                    String content = MODEL_REQUEST.get().contains("待核实")
+                                            ? WIRE.writeValueAsString(Map.of(
+                                                    "recommendation", "REVISE",
+                                                    "conclusion", "标本采集缺少2小时内离心分离的限定，建议补充后通过。",
+                                                    "findings", List.of(Map.of(
+                                                            "field", "标本采集",
+                                                            "severity", "HIGH",
+                                                            "note", "原文档明确要求采血后2小时内离心分离并避免溶血，建议补充完整。",
+                                                            "quote", "成人空腹静脉血 血清样本检测须在采血后2小时内离心分离"))))
+                                            : WIRE.writeValueAsString(Map.of(
+                                                    "recommendation", "PASS",
+                                                    "conclusion", "生成内容与原文档一致，关键限定完整，建议通过。",
+                                                    "findings", List.of()));
+                                    yield Map.of("choices", List.of(Map.of("finish_reason", "stop", "message", Map.of("content", content))));
                                 }
                                 yield Map.of("choices", List.of(Map.of("finish_reason", "stop", "message",
                                         Map.of("content", "{\"findings\":[\"核对原文所述研究对象和限定条件\"]}"))));
