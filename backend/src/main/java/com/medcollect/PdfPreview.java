@@ -5,6 +5,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.Map;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import javax.imageio.ImageIO;
 
 import org.apache.pdfbox.Loader;
@@ -45,9 +46,20 @@ class PdfPreview {
         }
     }
 
+    private void acquireSlot(String busyMessage) {
+        try {
+            if (!renderSlots.tryAcquire(5, TimeUnit.SECONDS)) {
+                throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, busyMessage);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "预览请求已中断，请重试", e);
+        }
+    }
+
     @GetMapping("/{page}")
     ResponseEntity<byte[]> page(@PathVariable String id, @PathVariable int page) throws IOException {
-        if (!renderSlots.tryAcquire()) throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, "页面正在生成，请稍后重试");
+        acquireSlot("页面正在生成，请稍后重试");
         try (var doc = open(id)) {
             if (page < 1 || page > doc.getNumberOfPages()) throw Support.bad("PDF 页码超出范围");
             var bounds = doc.getPage(page - 1).getCropBox();
@@ -71,7 +83,7 @@ class PdfPreview {
     Map<String,Integer> locate(@PathVariable String id, @RequestParam String q) throws IOException {
         String term = compact(q);
         if (term.isEmpty() || q.length()>300) throw Support.bad("请输入 1 至 300 字的原文片段");
-        if (!renderSlots.tryAcquire()) throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS,"原件正在读取，请稍后重试");
+        acquireSlot("原件正在读取，请稍后重试");
         try (var doc = open(id)) {
             class Locator extends PDFTextStripper {
                 int match;

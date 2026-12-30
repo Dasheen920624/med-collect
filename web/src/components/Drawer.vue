@@ -11,7 +11,10 @@ function present() {
   const focus=element.contains(document.activeElement) ? document.activeElement : null
   if (element.open) element.close()
   if (props.embedded) element.show()
-  else element.showModal()
+  else {
+    element.showModal()
+    window.dispatchEvent(new Event('medcollect:modal-opened'))
+  }
   focus?.focus({preventScroll:true})
 }
 onMounted(()=>{ opener=document.activeElement; present() })

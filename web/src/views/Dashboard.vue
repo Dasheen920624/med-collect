@@ -2,8 +2,9 @@
 import { ref, watch } from 'vue'
 import { ArrowRight } from '@lucide/vue'
 import { list } from '../api'
-import { modes, scheduleText, taskState } from '../labels'
+import { modes, runStates, scheduleText } from '../labels'
 import PageHeader from '../components/PageHeader.vue'
+import StateBadge from '../components/StateBadge.vue'
 
 const props = defineProps({ subjectId: String })
 const emit = defineEmits(['navigate'])
@@ -38,7 +39,9 @@ watch(() => props.subjectId, async (subjectId, _, cleanup) => {
     <div class="flow-steps">
       <button v-for="([name,description,key,unit,view,detail],index) in steps" :key="view" @click="emit('navigate',view,detail)">
         <span class="flow-number" aria-hidden="true">{{ String(index + 1).padStart(2,'0') }}</span><strong>{{ name }}</strong><small>{{ description }}</small>
-        <span class="flow-count"><b>{{ stats[key] ?? '—' }}</b> {{ unit }}</span><span class="flow-enter">进入 <ArrowRight :size="15"/></span>
+        <span class="flow-count"><b>{{ stats[key] ?? '—' }}</b> {{ unit }}
+          <em v-if="key === 'materials' && stats.pendingMaterials > 0" class="flow-subcount">其中待审 {{ stats.pendingMaterials }} 份</em>
+        </span><span class="flow-enter">进入 <ArrowRight :size="15"/></span>
       </button>
     </div>
   </section>
@@ -46,7 +49,8 @@ watch(() => props.subjectId, async (subjectId, _, cleanup) => {
     <section class="desk-panel recent-work"><header><h2>最近采集任务</h2><button class="link" @click="emit('navigate','tasks')">全部任务 <ArrowRight :size="15"/></button></header>
       <div class="recent-label"><span>任务标题 / 采集方式</span><span>任务状态</span></div>
       <button v-for="task in recent" :key="task.id" class="recent-task" @click="emit('navigate','tasks',task.id)">
-        <span><strong>{{ task.name }}</strong><small>{{ modes[task.mode] }} · {{ scheduleText(task) }}</small></span><span>{{ taskState(task) }}</span>
+        <span><strong>{{ task.name }}</strong><small>{{ modes[task.mode] }} · {{ scheduleText(task) }}<template v-if="!task.enabled"> · 计划已暂停</template></small></span>
+        <StateBadge :state="task.latestRun?.status || 'WAITING'" :labels="{ ...runStates, WAITING: '待执行' }" />
       </button>
       <p v-if="!recent.length" class="desk-empty">{{ loading ? '正在读取任务…' : '当前范围暂无采集任务' }}</p>
     </section>

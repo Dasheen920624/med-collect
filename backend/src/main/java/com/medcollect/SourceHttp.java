@@ -81,9 +81,19 @@ class SourceHttp {
                 }
                 throw new IOException("来源返回 HTTP " + status);
             }
-            uri = httpUri(uri.resolve(hop.location()).toString());
+            uri = resolveRedirect(uri, hop.location());
         }
         throw new IOException("来源重定向次数过多");
+    }
+
+    static URI resolveRedirect(URI base, String location) throws IOException {
+        String target = trim(location).replace(" ", "%20");
+        if (target.isEmpty()) throw new IOException("来源重定向地址无效");
+        try {
+            return httpUri(base.resolve(target).toString());
+        } catch (IllegalArgumentException | org.springframework.web.server.ResponseStatusException e) {
+            throw new IOException("来源重定向地址无效", e);
+        }
     }
 
     private Hop fetchHop(URI uri) throws IOException {

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   Activity, BookOpenCheck, Cross, ChevronDown, CloudDownload, CircleUserRound, LogOut, Menu, Settings, X,
   LayoutDashboard, Inbox, Files, ScanText, ClipboardCheck, Rss, FolderTree, ListTree,
@@ -38,6 +38,7 @@ const form = ref({ username: '', password: '', confirmation: '' })
 const mobileMenu = ref(false)
 const route = ref({ view: 'overview', detail: '' })
 const workspaceContent = ref(null)
+const toastEl = ref(null)
 const toast = ref('')
 let toastTimer
 const collectionOpen = ref(true)
@@ -89,10 +90,18 @@ function go(view, detail = '') {
   mobileMenu.value = false
 }
 
+function promoteToast() {
+  const el = toastEl.value
+  if (!el || !toast.value || !el.showPopover) return
+  try { if (el.matches(':popover-open')) el.hidePopover() } catch { /* ignore */ }
+  try { el.showPopover() } catch { /* ignore */ }
+}
+
 function announce(message) {
   toast.value = message
   clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => { toast.value = '' }, 3800)
+  toastTimer = setTimeout(() => { toast.value = '' }, 4000)
+  nextTick(promoteToast)
 }
 
 async function authenticate() {
@@ -150,6 +159,7 @@ async function signOut() {
 onMounted(async () => {
   window.addEventListener('hashchange', readRoute)
   window.addEventListener('medcollect:session-expired', sessionExpired)
+  window.addEventListener('medcollect:modal-opened', promoteToast)
   readRoute()
   try {
     session.value = await api('/session')
@@ -163,6 +173,7 @@ onMounted(async () => {
 onUnmounted(() => {
   window.removeEventListener('hashchange', readRoute)
   window.removeEventListener('medcollect:session-expired', sessionExpired)
+  window.removeEventListener('medcollect:modal-opened', promoteToast)
   clearTimeout(toastTimer)
 })
 </script>
@@ -201,6 +212,7 @@ onUnmounted(() => {
       <div class="brand">
         <div class="brand-symbol"><BookOpenCheck :size="20" /></div>
         <div><strong>医疗文献采集</strong></div>
+        <button class="icon-button mobile-close" type="button" aria-label="关闭菜单" @click="mobileMenu = false"><X :size="20" /></button>
       </div>
 
       <nav aria-label="主导航">
@@ -229,12 +241,13 @@ onUnmounted(() => {
         <button class="icon-button mobile-toggle" aria-label="打开菜单" @click="mobileMenu = !mobileMenu"><Menu :size="22" /></button>
         <button class="link home-crumb" @click="go('overview')">医疗文献采集</button><span class="crumb-slash">/</span>
         <template v-if="hasClinicalScope">
-          <label class="context-field">专科<select aria-label="全局专科切换" :value="specialty" @change="selectScope($event.target.value)">
-            <option value="">全部专科</option><option v-for="n in subjects.filter(n => !n.parentId && n.enabled)" :key="n.id" :value="n.id">{{ n.name }}</option>
+          <label class="context-field">专科<select aria-label="全局专科切换" :class="{ 'is-scoped': !!specialty }" :value="specialty" @change="selectScope($event.target.value)">
+            <option value="">全部专科</option><option v-for="n in subjects.filter(n => !n.parentId && (n.enabled || n.id === specialty))" :key="n.id" :value="n.id">{{ n.name }}{{ n.enabled ? '' : '（停用）' }}</option>
             <option value="unassigned">未关联学科</option></select></label>
           <span class="crumb-slash">/</span>
-          <label class="context-field">病种<select aria-label="全局病种切换" v-model="disease" :disabled="!subjects.some(n => n.parentId === specialty)">
-            <option value="">全部病种</option><option v-for="n in subjects.filter(n => n.parentId === specialty && n.enabled)" :key="n.id" :value="n.id">{{ n.name }}</option></select></label>
+          <label class="context-field">病种<select aria-label="全局病种切换" :class="{ 'is-scoped': !!disease }" v-model="disease" :disabled="!subjects.some(n => n.parentId === specialty)">
+            <option value="">全部病种</option><option v-for="n in subjects.filter(n => n.parentId === specialty && (n.enabled || n.id === disease))" :key="n.id" :value="n.id">{{ n.name }}{{ n.enabled ? '' : '（停用）' }}</option></select></label>
+          <button v-if="scope" type="button" class="icon-button scope-clear" aria-label="清除全局学科筛选" title="清除全局学科筛选" @click="selectScope('')"><X :size="15" /></button>
         </template>
         <span v-else class="breadcrumb">{{ selected.name }}</span>
         <div class="top-account"><CircleUserRound :size="20" /><span>{{ session.username }}</span>
@@ -255,5 +268,5 @@ onUnmounted(() => {
       </div>
     </div>
   </div>
-  <div v-if="toast" class="toast" role="status">{{ toast }}<button class="icon-button" aria-label="关闭提示" @click="toast = ''"><X :size="16" /></button></div>
+  <div v-if="toast" ref="toastEl" popover="manual" class="toast" role="status">{{ toast }}<button class="icon-button" aria-label="关闭提示" @click="toast = ''"><X :size="16" /></button></div>
 </template>

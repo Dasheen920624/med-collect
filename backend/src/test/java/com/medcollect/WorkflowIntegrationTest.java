@@ -83,6 +83,7 @@ class WorkflowIntegrationTest {
     private static volatile boolean referenceFailure;
     private static final String LIBRARY_ARTICLE = "fixture-literature-paper";
     private static final String TARGET_ID = "target-knowledge-id";
+    private static final AtomicInteger EXPIRE_NEXT_AUTH = new AtomicInteger();
     private static final HttpServer REMOTE = remote();
 
     @Test
@@ -592,6 +593,8 @@ class WorkflowIntegrationTest {
     @Autowired SourceHttp sourceHttp;
     @Autowired BusinessKnowledge business;
     @Autowired KnowledgeWorkflow workflow;
+    @Autowired ModelService modelService;
+    @Autowired CdssClient cdssClient;
     @Autowired javax.sql.DataSource dataSource;
 
     @Test
@@ -2663,6 +2666,114 @@ class WorkflowIntegrationTest {
         expectConflict(endpoint+"/sync",Map.of("revision",revision));
     }
 
+    @Test
+    void reopensReferenceOnlyAndDeclinedDraftsForEditing() throws Exception {
+        String remote = "reopen-native-disease";
+        var existing = businessRecord(remote, "重开测试高血压诊疗规范2024版", "https://example.org/reopen-native");
+        existing.put("type", "1");
+        existing.put("knowledgeClass", "01");
+        BUSINESS_RECORDS.put(remote, existing);
+
+        var uploaded = body(mvc.perform(multipart("/api/materials/upload").file(new MockMultipartFile("file",
+                "reopen.txt", "text/plain", "高血压诊断和治疗参考原文。".getBytes(StandardCharsets.UTF_8)))
+                .param("title", "重开测试高血压诊疗规范2024版")
+                .with(user("collector").roles("ADMIN")).with(csrf())));
+        String material = "/api/materials/" + uploaded.path("materialId").asText();
+        postBody(material + "/decision", Map.of("revision", 1, "approved", true, "sourceAbstract", "初始摘要内容。"));
+        var draft = postBody(material + "/drafts", Map.of("typeCode", "1", "knowledgeClass", "01", "useAi", false));
+        String endpoint = "/api/knowledge/" + draft.path("id").asText();
+        postBody(endpoint + "/submit", Map.of("revision", draft.path("revision").asInt()));
+
+        var refReview = postBody(endpoint + "/sync-review", Map.of("revision", currentRevision(endpoint)));
+        assertThat(refReview.path("operation").asText()).isEqualTo("REFERENCE_ONLY");
+        assertThat(getBody(endpoint).path("knowledge").path("status").asText()).isEqualTo("REFERENCE_ONLY");
+
+        var reopenedFromRef = postBody(endpoint + "/reopen", Map.of("revision", currentRevision(endpoint), "note", "需补充专题限定词后重审"));
+        assertThat(reopenedFromRef.path("status").asText()).isEqualTo("RETURNED");
+        var afterRefReopen = getBody(endpoint);
+        assertThat(afterRefReopen.path("syncReview").isMissingNode() || afterRefReopen.path("syncReview").isNull()).isTrue();
+
+        var edited = putBody(endpoint, Map.of("revision", reopenedFromRef.path("revision").asInt(),
+                "title", "重开测试高血压诊疗规范2025版", "summary", "修订后的2025版高血压专题摘要。",
+                "fields", Map.of(), "relations", Map.of(), "knowledgeClass", "01"));
+        postBody(endpoint + "/submit", Map.of("revision", edited.path("revision").asInt()));
+        var nextReview = postBody(endpoint + "/sync-review", Map.of("revision", currentRevision(endpoint)));
+        assertThat(nextReview.path("operation").asText()).isEqualTo("CREATE");
+        assertThat(nextReview.path("related").findValuesAsText("id")).contains(remote);
+
+        var declined = postBody(endpoint + "/sync-decline", Map.of("revision", currentRevision(endpoint),
+                "reviewId", nextReview.path("id").asText(), "note", "暂不入库"));
+        assertThat(declined.path("status").asText()).isEqualTo("SYNC_DECLINED");
+
+        var reopenedFromDeclined = postBody(endpoint + "/reopen", Map.of("revision", currentRevision(endpoint), "note", "补充证据后重新提交"));
+        assertThat(reopenedFromDeclined.path("status").asText()).isEqualTo("RETURNED");
+        var afterDeclineReopen = getBody(endpoint);
+        assertThat(afterDeclineReopen.path("syncReview").isMissingNode() || afterDeclineReopen.path("syncReview").isNull()).isTrue();
+    }
+
+    @Test
+    void excludesArchivedMaterialsFromTaskSubjectScope() throws Exception {
+        var subject = adminPost("/api/classifications", Map.of("groupCode", "SUBJECT",
+                "name", "归档过滤测试学科-" + java.util.UUID.randomUUID(), "displayOrder", 99, "enabled", true));
+        String subjectId = subject.path("id").asText();
+        var task = adminPost("/api/tasks", Map.of("name", "归档过滤测试任务", "mode", "UPLOAD",
+                "enabled", true, "captureMode", "SINGLE", "resultLimit", 1, "intervalMinutes", 0, "scheduleMode", "MANUAL"));
+        String taskId = task.path("id").asText();
+        var uploaded = body(mvc.perform(multipart("/api/materials/upload").file(new MockMultipartFile("file",
+                "scope-archive.txt", "text/plain", "归档过滤测试原文内容。".getBytes(StandardCharsets.UTF_8)))
+                .param("taskId", taskId).with(user("collector").roles("ADMIN")).with(csrf())));
+        String materialId = uploaded.path("materialId").asText();
+        mvc.perform(put("/api/materials/classifications").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("groupCode", "SUBJECT", "materialIds", List.of(materialId), "classIds", List.of(subjectId))))
+                .with(user("reviewer").roles("REVIEWER")).with(csrf())).andExpect(status().isOk());
+
+        assertThat(getBody("/api/tasks?subjectId=" + subjectId).path("rows").findValuesAsText("id")).contains(taskId);
+        mvc.perform(post("/api/materials/" + materialId + "/archive").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("revision", 1, "reason", "清理重复测试稿")))
+                .with(user("collector").roles("ADMIN")).with(csrf())).andExpect(status().isNoContent());
+        assertThat(getBody("/api/tasks?subjectId=" + subjectId).path("rows").findValuesAsText("id")).doesNotContain(taskId);
+    }
+
+    @Test
+    void parsesReasoningWrappedModelJsonAndSafeRedirects() throws Exception {
+        JsonNode thinking = modelService.jsonObject("<think>先分析原文结构</think>\n```json\n{\"title\":\"高血压指南\"}\n```");
+        assertThat(thinking.path("title").asText()).isEqualTo("高血压指南");
+        JsonNode prose = modelService.jsonObject("整理结果如下：\n{\"summary\":\"摘要内容\"}\n以上供审核参考。");
+        assertThat(prose.path("summary").asText()).isEqualTo("摘要内容");
+
+        var resolved = SourceHttp.resolveRedirect(java.net.URI.create("https://example.org/docs/index.html"), "/files/new guide.pdf");
+        assertThat(resolved.toString()).isEqualTo("https://example.org/files/new%20guide.pdf");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                SourceHttp.resolveRedirect(java.net.URI.create("https://example.org/"), "javascript:alert(1)"))
+                .isInstanceOf(IOException.class).hasMessage("来源重定向地址无效");
+    }
+
+    @Test
+    void returnsFriendlyChineseValidationAndSyntaxErrors() throws Exception {
+        mvc.perform(post("/api/tasks").contentType(MediaType.APPLICATION_JSON)
+                .content("{bad-json").with(user("collector").roles("ADMIN")).with(csrf()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("请求内容格式无效，请检查后重试"));
+        mvc.perform(post("/api/tasks").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("name", "", "mode", "URL", "captureMode", "SINGLE",
+                        "resultLimit", 1, "intervalMinutes", 0, "scheduleMode", "MANUAL")))
+                .with(user("collector").roles("ADMIN")).with(csrf()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("请核对输入内容：必填项不能为空"));
+    }
+
+    @Test
+    void refreshesExpiredCdssTokenAutomaticallyOnUnauthorized() {
+        cdssClient.verifyConnection();
+        EXPIRE_NEXT_AUTH.set(1);
+        try {
+            assertThat(cdssClient.verifyConnection().isArray()).isTrue();
+            assertThat(EXPIRE_NEXT_AUTH.get()).isZero();
+        } finally {
+            EXPIRE_NEXT_AUTH.set(0);
+        }
+    }
+
     private static String base() { return "http://127.0.0.1:" + REMOTE.getAddress().getPort(); }
 
     private static HttpServer remote() {
@@ -2747,6 +2858,12 @@ class WorkflowIntegrationTest {
                         return;
                     }
                     int code = 200;
+                    if (!"/api/login".equals(path) && path.startsWith("/api/")
+                            && exchange.getRequestHeaders().getFirst("Authorization") != null
+                            && EXPIRE_NEXT_AUTH.compareAndSet(1, 0)) {
+                        exchange.sendResponseHeaders(401, -1);
+                        return;
+                    }
                     Object response = switch (path) {
                         case "/api/login" -> ok(Map.of("access_token", "fixture-token", "expires_in", 600));
                         case "/search" -> {

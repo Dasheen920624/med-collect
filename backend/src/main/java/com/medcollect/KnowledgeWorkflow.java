@@ -728,8 +728,10 @@ class KnowledgeWorkflow {
         changed(store.db().sql("""
                 UPDATE mc_knowledge SET status = 'RETURNED', revision = revision + 1, updated_at = :now,
                   sync_phase = NULL, sync_error = NULL WHERE id = :id AND revision = :revision
-                  AND status IN ('APPROVED', 'SYNC_FAILED') AND remote_id IS NULL AND sync_phase IS NULL
+                  AND status IN ('APPROVED', 'SYNC_FAILED', 'REFERENCE_ONLY', 'SYNC_DECLINED')
+                  AND remote_id IS NULL AND sync_phase IS NULL
                 """).param("id", id).param("revision", revision).param("now", store.now()).update());
+        store.db().sql("DELETE FROM mc_sync_review WHERE knowledge_id = :id").param("id", id).update();
         store.event("KNOWLEDGE", id, "RETURNED", actor, reason);
         return detail(id);
     }

@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { Plus, RefreshCw, Search } from '@lucide/vue'
 import { api, send } from '../api'
+import { date } from '../labels'
 import DirectoryTree from '../components/DirectoryTree.vue'
 import Pagination from '../components/Pagination.vue'
 import ListViewport from '../components/ListViewport.vue'
@@ -95,8 +96,14 @@ async function load() {
 }
 
 function edit(node) {
-  form.value = node ? { ...node, parentId: node.parentId || '' } :
-    { groupCode: group.value, parentId: group.value === 'MATERIAL' ? '' : current.value?.parentId || current.value?.id || '', name: '', businessCode: '', displayOrder: 10, enabled: true }
+  if (node) {
+    form.value = { ...node, parentId: node.parentId || '' }
+  } else {
+    const parentId = group.value === 'MATERIAL' ? '' : current.value?.parentId || current.value?.id || ''
+    const peers = groupNodes.value.filter(n => (n.parentId || '') === parentId)
+    const nextOrder = Math.max(0, ...peers.map(n => n.displayOrder || 0)) + 10
+    form.value = { groupCode: group.value, parentId, name: '', businessCode: '', displayOrder: nextOrder, enabled: true }
+  }
   formError.value = ''
 }
 
@@ -123,13 +130,14 @@ onMounted(load)
     <div class="tab-buttons"><button v-for="(name,k) in groups" :key="k" :aria-pressed="group===k" @click="group=k">{{ name }}</button></div>
   </PageHeader>
   <p v-if="error" class="message error" role="alert">{{ error }}</p>
-  <section v-if="reference" class="reference-strip"><div><strong>业务目录</strong><small>{{ reference.syncedAt ? '更新于 '+new Date(reference.syncedAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}) : '尚无同步记录' }} · {{ reference.specialties }} 个专科 · {{ reference.diseases }} 个病种</small></div>
+  <section v-if="reference" class="reference-strip"><div><strong>业务目录</strong><small>{{ reference.syncedAt ? '更新于 ' + date(reference.syncedAt, true) : '尚无同步记录' }} · {{ reference.specialties }} 个专科 · {{ reference.diseases }} 个病种</small></div>
     <button v-if="session.admin && reference.configured" class="button secondary" :disabled="refreshing" @click="refreshReference"><RefreshCw :size="15"/>{{ refreshing?'正在同步…':'同步业务资料' }}</button></section>
   <p v-if="reference?.error" class="message error">{{ reference.error }}</p>
   <div class="directory-layout">
     <DirectoryTree :key="group" :title="groups[group]" :nodes="groupNodes" :all-label="group === 'SUBJECT' ? '全部学科' : '全部分类'"
       :selected="selected" @select="selected=$event;query=''" />
-    <section class="panel list-panel"><div class="panel-head"><h2>{{ current?.name || groups[group] }}</h2>
+    <section class="panel list-panel"><div class="panel-head"><div class="actions"><h2>{{ current?.name || groups[group] }}</h2>
+      <button v-if="current" class="link" @click="selected = current.parentId || ''; query = ''">{{ current.parentId ? '返回上级' : '返回全部' }}</button></div>
       <button v-if="props.session.admin" class="button primary" @click="edit()"><Plus :size="16" />{{ addLabel }}</button></div>
       <div class="filters"><label class="search"><Search :size="15" /><input v-model.trim="query" placeholder="搜索分类名称或编码" aria-label="搜索分类" /></label></div>
       <ListViewport v-if="visible.length" label="分类列表" :reset-key="scrollKey"><table class="classification-list"><thead><tr><th>序号</th><th>名称</th><th v-if="group!=='MATERIAL'">{{ group==='SUBJECT' && !selected ? '病种数量' : '直属下级' }}</th><th>对应编码</th><th>状态</th><th class="usage-cell">使用情况</th><th class="actions-cell">操作</th></tr></thead>

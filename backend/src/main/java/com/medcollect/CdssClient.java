@@ -51,8 +51,12 @@ class CdssClient {
         RemoteFailure(String message) { super(message); }
     }
 
-    static final class Rejected extends RemoteFailure {
+    static class Rejected extends RemoteFailure {
         Rejected(String message) { super(message); }
+    }
+
+    private static final class Unauthorized extends Rejected {
+        Unauthorized(String message) { super(message); }
     }
 
     CdssClient(AppSettings settings, ObjectMapper json, Clock clock) throws java.security.GeneralSecurityException {
@@ -175,6 +179,21 @@ class CdssClient {
                 + "\r\n\r\n" + directory + "\r\n--" + boundary
                 + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + fileName
                 + "\"\r\nContent-Type: " + material.mimeType() + "\r\n\r\n";
+        Duration timeout = Duration.ofMinutes(material.sizeBytes() > 100L * 1024 * 1024 ? 15 : 2);
+        String first = token();
+        JsonNode result;
+        try {
+            result = uploadOriginalWithToken(boundary, prefix, file, timeout, first);
+        } catch (Unauthorized expired) {
+            invalidateToken(first);
+            result = uploadOriginalWithToken(boundary, prefix, file, timeout, token());
+        }
+        if (!expected.equals(result.path("url").asText().replaceFirst("^/", "")))
+            throw new RemoteFailure("4.23 未保留已校验的原件目录和显示名称");
+        return expected;
+    }
+
+    private JsonNode uploadOriginalWithToken(String boundary, String prefix, Path file, Duration timeout, String token) {
         HttpRequest.BodyPublisher body;
         try {
             body = HttpRequest.BodyPublishers.concat(HttpRequest.BodyPublishers.ofString(prefix),
@@ -182,12 +201,8 @@ class CdssClient {
         } catch (IOException e) {
             throw new RemoteFailure("采集端原件文件暂不可读取");
         }
-        Duration timeout = Duration.ofMinutes(material.sizeBytes() > 100L * 1024 * 1024 ? 15 : 2);
-        JsonNode result = data(send("/upload?category=knowledge-affix", "multipart/form-data; boundary=" + boundary,
-                body, token(), timeout));
-        if (!expected.equals(result.path("url").asText().replaceFirst("^/", "")))
-            throw new RemoteFailure("4.23 未保留已校验的原件目录和显示名称");
-        return expected;
+        return data(send("/upload?category=knowledge-affix", "multipart/form-data; boundary=" + boundary,
+                body, token, timeout));
     }
 
     static String namedPdfPath(String draftId, String displayName, String checksum) {
@@ -288,17 +303,28 @@ class CdssClient {
     }
 
     private InputStream openAttachment(String path) throws IOException {
-        var request=HttpRequest.newBuilder(URI.create(attachmentUrl(path))).timeout(Duration.ofSeconds(30))
-                .header("Authorization","Bearer "+token()).GET().build();
+        String first = token();
+        var response = fetchAttachment(path, first);
+        if (response.statusCode() == 401) {
+            response.body().close();
+            invalidateToken(first);
+            response = fetchAttachment(path, token());
+        }
+        if (response.statusCode() != 200) {
+            response.body().close();
+            throw new RemoteFailure("业务附件暂时不可读取，请核对 4.23 原件");
+        }
+        return response.body();
+    }
+
+    private HttpResponse<InputStream> fetchAttachment(String path, String bearer) throws IOException {
+        var request = HttpRequest.newBuilder(URI.create(attachmentUrl(path))).timeout(Duration.ofSeconds(30))
+                .header("Authorization", "Bearer " + bearer).GET().build();
         try {
-            var response=http.send(request,HttpResponse.BodyHandlers.ofInputStream());
-            if (response.statusCode()!=200) {
-                response.body().close();
-                throw new RemoteFailure("业务附件暂时不可读取，请核对 4.23 原件");
-            }
-            return response.body();
-        } catch(InterruptedException ex) {
-            Thread.currentThread().interrupt(); throw new RemoteFailure("读取 4.23 原件已中断");
+            return http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new RemoteFailure("读取 4.23 原件已中断");
         }
     }
 
@@ -346,7 +372,24 @@ class CdssClient {
     JsonNode verifyConnection() { return data(form("/knowledge/get-statistics-by-status", Map.of())); }
 
     private JsonNode form(String path, Map<String, String> form) {
-        return send(path, "application/x-www-form-urlencoded", formBytes(form), token());
+        return sendWithAuth(path, "application/x-www-form-urlencoded", formBytes(form));
+    }
+
+    private JsonNode sendWithAuth(String path, String contentType, byte[] body) {
+        String first = token();
+        try {
+            return send(path, contentType, body, first);
+        } catch (Unauthorized expired) {
+            invalidateToken(first);
+            return send(path, contentType, body, token());
+        }
+    }
+
+    private synchronized void invalidateToken(String failedToken) {
+        if (failedToken == null || failedToken.equals(accessToken)) {
+            accessToken = null;
+            tokenExpiry = 0;
+        }
     }
 
     private byte[] formBytes(Map<String, String> fields) {
@@ -392,9 +435,9 @@ class CdssClient {
             var response = http.send(request.POST(body).build(),
                     HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() == 401 || response.statusCode() == 403) {
-                synchronized (this) {
-                    accessToken = null;
-                    tokenExpiry = 0;
+                invalidateToken(token);
+                if (response.statusCode() == 401 && token != null) {
+                    throw new Unauthorized("4.23 访问令牌已失效，请重试");
                 }
                 throw new Rejected("4.23 拒绝当前访问，请检查账户权限或重试");
             }

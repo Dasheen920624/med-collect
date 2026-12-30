@@ -90,8 +90,11 @@ class Classifications {
     static String taskScope(String subjectId, java.util.Map<String, Object> params) {
         if (trim(subjectId).isBlank()) return "";
         return " AND EXISTS (SELECT 1 FROM mc_run sr JOIN mc_run_result rr ON rr.run_id = sr.id"
+                + " JOIN mc_material sm ON sm.id = rr.material_id"
+                + " JOIN mc_material target ON target.id = COALESCE(sm.merged_into_id, sm.id)"
                 + " WHERE sr.task_id = t.id AND rr.material_id IS NOT NULL"
-                + subjectScope("rr.material_id", subjectId, params) + ")";
+                + " AND sm.archived_at IS NULL AND target.archived_at IS NULL"
+                + subjectScope("target.id", subjectId, params) + ")";
     }
 
     private Node node(String id) {

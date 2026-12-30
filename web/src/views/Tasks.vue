@@ -49,7 +49,10 @@ const instruction = ref('')
 const suggestions = ref([])
 const error = ref('')
 const drawerError = ref('')
+const taskError = ref('')
+const runError = ref('')
 const busy = ref(false)
+const candidateIds = computed(() => selectedRun.value?.results.filter(entry => entry.status === 'CANDIDATE').map(entry => entry.id) || [])
 const { table, loading, scrollKey, search, load, resize } = usePagedList('/tasks', 10, error)
 let poll
 const scheduleModes = { MANUAL: '手动执行', INTERVAL: '按间隔执行', ONCE: '单次定时', DAILY: '每日定时' }
@@ -86,6 +89,13 @@ async function edit(task, quick = '') {
 }
 
 function scheduleMode(task) { return task.scheduleMode || (task.intervalMinutes ? 'INTERVAL' : 'MANUAL') }
+function onScheduleChange() {
+  const form = editing.value
+  if (!form) return
+  if (form.scheduleMode === 'INTERVAL' && (!form.intervalMinutes || form.intervalMinutes < 1)) form.intervalMinutes = 60
+  else if (form.scheduleMode === 'DAILY' && !form.dailyTime) form.dailyTime = '02:00'
+  else if (form.scheduleMode === 'MANUAL') form.enabled = true
+}
 function localDate(value) {
   if (!value) return ''
   const time = new Date(value)
@@ -118,7 +128,7 @@ async function save() {
     }
     const generatedName = form.queryText || urls[0] || editingSources.value.find(s => selectedSources.includes(s.id))?.name || modes[form.mode]
     const saved = await send(form.id ? '/tasks/' + form.id : '/tasks', {
-      ...form, resultLimit:form.mode==='URL' && form.unlimited ? 0 : form.resultLimit,
+      ...form, enabled: mode === 'MANUAL' ? true : form.enabled, resultLimit:form.mode==='URL' && form.unlimited ? 0 : form.resultLimit,
       name: form.name || Array.from(modes[form.mode] + '：' + generatedName).slice(0,120).join(''), intervalMinutes: mode === 'INTERVAL' ? form.intervalMinutes : 0, scheduleMode: mode,
       scheduleAt: mode === 'ONCE' && form.scheduleLocal ? new Date(form.scheduleLocal).getTime() : null,
       urls: form.mode === 'URL' ? urls : [],
@@ -140,6 +150,7 @@ async function openTask(id) {
   loadSources()
   try {
     selectedTask.value = await api('/tasks/' + id)
+    taskError.value = ''
     error.value = ''
   } catch (e) { error.value = e.message }
 }
@@ -148,18 +159,23 @@ async function openRun(id) {
   try {
     if (selectedRun.value?.run.id !== id) selectedCandidates.value = []
     selectedRun.value = await api('/runs/' + id)
+    runError.value = ''
     error.value = ''
-  } catch (e) { error.value = e.message }
+  } catch (e) {
+    if (selectedRun.value) runError.value = e.message
+    else error.value = e.message
+  }
 }
 
 async function captureSelected() {
   busy.value = true
+  runError.value = ''
   try {
     const result = await send('/runs/' + selectedRun.value.run.id + '/capture', { resultIds: selectedCandidates.value })
     await openRun(result.id)
     await load()
     emit('notice', '已提交所选搜索结果')
-  } catch (e) { error.value = e.message }
+  } catch (e) { runError.value = e.message }
   finally { busy.value = false }
 }
 
@@ -197,12 +213,17 @@ async function run(task) {
     return
   }
   busy.value = true
+  taskError.value = ''
   try {
     const result = await send('/tasks/' + task.id + '/runs')
     emit('notice', '已发起采集，可查看执行详情')
     await openRun(result.id)
     await load()
-  } catch (e) { error.value = e.message; emit('notice',e.message) }
+  } catch (e) {
+    if (selectedTask.value) taskError.value = e.message
+    else error.value = e.message
+    emit('notice', e.message)
+  }
   finally { busy.value = false }
 }
 
@@ -308,11 +329,11 @@ function resultText(r) {
         <option value="WAITING">待执行</option><option v-for="(name,k) in runStates" :key="k" :value="k">{{ name }}</option></select></label>
       <label class="filter-field">采集方式<select v-model="filters.mode"><option value="">全部方式</option>
         <option v-for="(name,k) in modes" :key="k" :value="k">{{ name }}</option></select></label>
-      <label class="filter-field">创建时间<input v-model="filters.from" aria-label="创建开始日期" type="date" :max="filters.until" /></label>
-      <span>至</span><input v-model="filters.until" aria-label="创建结束日期" type="date" :min="filters.from" />
+      <span class="date-range"><label class="filter-field">创建时间<input v-model="filters.from" aria-label="创建开始日期" type="date" :max="filters.until" /></label>
+      <span>至</span><input v-model="filters.until" aria-label="创建结束日期" type="date" :min="filters.from" /></span>
       <button class="button primary" :disabled="loading">查询</button>
       <button type="button" class="button secondary" @click="filters = initialFilters(); searchTasks()">重置</button>
-      <details class="extra-filters"><summary>更多筛选</summary><div class="actions">
+      <details class="extra-filters" :open="!!(filters.sourceId || filters.enabled)"><summary>更多筛选</summary><div class="actions">
         <select v-model="filters.sourceId" aria-label="资料来源" @focus="loadSources"><option value="">全部资料来源</option>
           <option v-for="s in sources" :key="s.id" :value="s.id">{{ s.name }}</option></select>
         <select v-model="filters.enabled" aria-label="计划状态"><option value="">全部计划状态</option><option value="true">已启用</option><option value="false">已暂停</option></select>
@@ -384,6 +405,7 @@ function resultText(r) {
       </li></ul>
     </section>
     <details class="raw-text"><summary>操作记录</summary><Events :events="selectedTask.events" /></details>
+    <p v-if="taskError" class="message error" role="alert">{{ taskError }}</p>
     <template #footer>
       <button class="button secondary" :disabled="busy" @click="selectedTask = null">关闭</button>
       <button v-if="session.admin && detailActions.edit" class="button secondary" :disabled="busy" @click="edit(selectedTask.task)">编辑任务</button>
@@ -422,18 +444,18 @@ function resultText(r) {
       </div>
       <label v-if="editing.mode === 'EUROPE_PMC' || editing.mode === 'WEB'">检索关键词<input v-model.trim="editing.queryText" required maxlength="1000" placeholder="例如 hypertension guideline" /></label>
       <details v-if="['URL','WEB'].includes(editing.mode)" class="raw-text"><summary>资料类型 · {{ editing.materialTypeIds.length ? editing.materialTypeIds.map(id=>directory.find(n=>n.id===id)?.name).filter(Boolean).join('、') : '不限' }}</summary>
-        <div class="choice-row"><label v-for="n in directory.filter(n=>n.groupCode==='MATERIAL' && n.enabled)" :key="n.id" class="check"><input v-model="editing.materialTypeIds" type="checkbox" :value="n.id"/>{{ n.name }}</label></div></details>
+        <div class="choice-row inset"><label v-for="n in directory.filter(n=>n.groupCode==='MATERIAL' && n.enabled)" :key="n.id" class="check"><input v-model="editing.materialTypeIds" type="checkbox" :value="n.id"/>{{ n.name }}</label></div></details>
       <div v-if="editing.mode === 'URL'" class="choice-row">
         <label class="check"><input v-model="editing.captureMode" type="radio" value="SINGLE" /> 单一网页或文件</label>
         <label class="check"><input v-model="editing.captureMode" type="radio" value="LINKS" /> 栏目内链接</label>
       </div>
       <label v-if="editing.mode === 'WEB'" class="check"><input v-model="editing.selectResults" type="checkbox" /> 先搜索，再人工选择结果采集</label>
       <div v-if="editing.mode !== 'UPLOAD'" class="form-grid">
-        <label>执行计划<select v-model="editing.scheduleMode">
+        <label>执行计划<select v-model="editing.scheduleMode" @change="onScheduleChange">
           <option v-for="(name, mode) in scheduleModes" :key="mode" :value="mode">{{ mode === 'MANUAL' && editing.quick ? '立即执行' : name }}</option>
         </select></label>
         <label v-if="editing.scheduleMode === 'INTERVAL'">间隔（分钟）<input v-model.number="editing.intervalMinutes" type="number" min="1" max="525600" required /></label>
-        <label v-if="editing.scheduleMode === 'ONCE'">执行时间<input v-model="editing.scheduleLocal" type="datetime-local" required /></label>
+        <label v-if="editing.scheduleMode === 'ONCE'">执行时间<input v-model="editing.scheduleLocal" type="datetime-local" :min="localDate(Date.now())" required /></label>
         <label v-if="editing.scheduleMode === 'DAILY'">每天执行时间（北京时间）<input v-model="editing.dailyTime" type="time" required /></label>
         <label>采集数量<span v-if="editing.mode==='URL'" class="check"><input v-model="editing.unlimited" type="checkbox"/>不限</span>
           <input v-if="editing.mode!=='URL' || !editing.unlimited" v-model.number="editing.resultLimit" type="number" list="capture-limits" min="1" max="100" required />
@@ -467,20 +489,27 @@ function resultText(r) {
           class="link" @click="emit('navigate','materials','run:'+selectedRun.run.id)">查看本次入库原文</button>
       </div>
       <div v-if="selectedRun.results.length" class="table-wrap">
-        <table><thead><tr><th>资料或来源</th><th>结果</th><th>说明</th></tr></thead>
+        <table><thead><tr><th><label v-if="session.admin && selectedRun.run.status !== 'RUNNING' && candidateIds.length" class="check">
+          <input type="checkbox" :checked="selectedCandidates.length === candidateIds.length"
+            :indeterminate="selectedCandidates.length > 0 && selectedCandidates.length < candidateIds.length"
+            @change="selectedCandidates = $event.target.checked ? [...candidateIds] : []" />资料或来源</label>
+          <template v-else>资料或来源</template></th><th>结果</th><th>说明</th></tr></thead>
           <tbody><tr v-for="entry in selectedRun.results" :key="entry.id">
-            <td><input v-if="session.admin && selectedRun.run.status !== 'RUNNING' && entry.status === 'CANDIDATE'" v-model="selectedCandidates" type="checkbox"
+            <td><div class="candidate-cell"><input v-if="session.admin && selectedRun.run.status !== 'RUNNING' && entry.status === 'CANDIDATE'" v-model="selectedCandidates" type="checkbox"
               :value="entry.id" :aria-label="'选择 ' + (entry.title || entry.url)" />
               <button v-if="entry.materialId" class="link" @click="emit('navigate', 'materials', entry.materialId)">{{ entry.title || '查看原文' }}</button>
               <a v-else-if="entry.url" :href="entry.url" target="_blank" rel="noopener noreferrer" class="table-url">{{ entry.title || entry.url }}</a>
-              <span v-else>{{ entry.title || '—' }}</span></td>
+              <span v-else>{{ entry.title || '—' }}</span></div></td>
             <td><StateBadge :state="resultLabel(entry)" :labels="detailResultStates" /></td><td>{{ businessText(entry.note) || '—' }}</td>
           </tr></tbody></table>
       </div>
       <p v-else class="muted">{{ selectedRun.run.status === 'RUNNING' ? '等待采集结果…' : '暂无资料明细' }}</p>
     </section>
-    <template v-if="session.admin && selectedRun.run.status !== 'RUNNING' && selectedRun.results.some(entry => entry.status === 'CANDIDATE')" #footer>
-      <button class="button primary" :disabled="busy || !selectedCandidates.length" @click="captureSelected">采集所选结果</button>
+    <p v-if="runError" class="message error" role="alert">{{ runError }}</p>
+    <template v-if="session.admin && selectedRun.run.status !== 'RUNNING' && candidateIds.length" #footer>
+      <button class="button primary" :disabled="busy || !selectedCandidates.length" @click="captureSelected">
+        采集所选结果{{ selectedCandidates.length ? '（' + selectedCandidates.length + '）' : '' }}
+      </button>
     </template>
   </Drawer>
 

@@ -434,19 +434,32 @@ class ModelService {
         OutputLimit() { super(HttpStatus.BAD_GATEWAY,"模型响应达到输出上限，请调整模型或手工整理摘要"); }
     }
 
-    private JsonNode jsonObject(String output) {
-        String text = output.strip();
-        if (text.startsWith("\u0060\u0060\u0060") && text.endsWith("\u0060\u0060\u0060")) {
-            int firstLine = text.indexOf('\n');
-            if (firstLine >= 0) text = text.substring(firstLine + 1, text.length() - 3).strip();
+    JsonNode jsonObject(String output) {
+        String text = output.replaceAll("(?is)<think>.*?</think>", "").strip();
+        JsonNode direct = parseObject(text);
+        if (direct != null) return direct;
+        var fenced = java.util.regex.Pattern.compile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```").matcher(text);
+        while (fenced.find()) {
+            JsonNode extracted = parseObject(fenced.group(1));
+            if (extracted != null) return extracted;
         }
-        try {
-            JsonNode node = json.readTree(text);
-            if (node != null && node.isObject()) return node;
-        } catch (com.fasterxml.jackson.core.JsonProcessingException ignored) {
-            // Convert malformed model content to an operator-facing error.
+        int first = text.indexOf('{');
+        int last = text.lastIndexOf('}');
+        if (first >= 0 && last > first) {
+            JsonNode sliced = parseObject(text.substring(first, last + 1));
+            if (sliced != null) return sliced;
         }
         throw upstream("模型响应不是有效的 JSON 对象");
+    }
+
+    private JsonNode parseObject(String text) {
+        if (text == null || text.isBlank()) return null;
+        try {
+            JsonNode node = json.readTree(text);
+            return node != null && node.isObject() ? node : null;
+        } catch (com.fasterxml.jackson.core.JsonProcessingException ignored) {
+            return null;
+        }
     }
 
     private String encrypt(String plaintext) {

@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { Cable, Database, Sparkles } from '@lucide/vue'
 import { api, send } from '../api'
 import { businessText } from '../labels'
@@ -7,14 +7,29 @@ import PageHeader from '../components/PageHeader.vue'
 
 const emit = defineEmits(['notice'])
 const form = ref(null)
+const saved = ref(null)
 const issue = ref('')
 const busy = ref('')
 const modelResult = ref('')
 const targetResult = ref('')
 
-async function load() {
-  const settings = await api('/settings')
+const dirty = computed(() => {
+  if (!form.value || !saved.value) return false
+  return form.value.baseUrl !== saved.value.baseUrl
+    || form.value.model !== saved.value.model
+    || Number(form.value.temperature) !== Number(saved.value.temperature)
+    || Number(form.value.timeoutSeconds) !== Number(saved.value.timeoutSeconds)
+    || Boolean(form.value.apiKey)
+    || Boolean(form.value.clearKey)
+})
+
+function apply(settings) {
+  saved.value = settings
   form.value = { ...settings, apiKey: '', clearKey: false }
+}
+
+async function load() {
+  apply(await api('/settings'))
 }
 
 async function save() {
@@ -23,7 +38,7 @@ async function save() {
   try {
     const { baseUrl, model, temperature, timeoutSeconds, apiKey, clearKey } = form.value
     const next = await send('/settings', { baseUrl, model, temperature, timeoutSeconds, apiKey, clearKey }, 'PUT')
-    form.value = { ...next, apiKey: '', clearKey: false }
+    apply(next)
     modelResult.value = ''
     emit('notice', '模型配置已保存')
   } catch (e) { issue.value = e.message }
@@ -69,9 +84,10 @@ onMounted(async () => {
         </div>
         <p v-if="modelResult" class="message success" role="status">{{ modelResult }}</p>
         <div class="actions">
-          <button class="button primary" :disabled="Boolean(busy)">保存模型配置</button>
-          <button type="button" class="button secondary" :disabled="Boolean(busy)" @click="test('model')"><Cable :size="17" />
+          <button class="button primary" :disabled="Boolean(busy) || !dirty">保存模型配置</button>
+          <button type="button" class="button secondary" :disabled="Boolean(busy) || dirty" @click="test('model')"><Cable :size="17" />
             {{ busy === 'model' ? '正在测试…' : '测试已保存配置' }}</button>
+          <small v-if="dirty" class="muted">有未保存修改，保存后可测试</small>
         </div>
       </form>
     </section>

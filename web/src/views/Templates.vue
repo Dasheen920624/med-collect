@@ -53,9 +53,30 @@ async function chooseCategory(selectedClass = '') {
     if (selected !== code.value) return
     classes.value = result
     if (result.some(c => c.code === selectedClass)) classCode.value = selectedClass
+    else if (result.length === 1 && category.value?.classRequired) classCode.value = result[0].code
     if (classCode.value || !category.value.classRequired) await loadTemplate()
   } catch (e) { if (selected === code.value) error.value = e.message }
   finally { if (selected === code.value) reading.value = false }
+}
+
+function onCategoryChange(event) {
+  const next = event.target.value
+  if (dirty.value && !window.confirm('当前生成规则有未保存修改，切换模板将放弃这些修改，是否继续？')) {
+    event.target.value = code.value
+    return
+  }
+  code.value = next
+  chooseCategory()
+}
+
+function onClassChange(event) {
+  const next = event.target.value
+  if (dirty.value && !window.confirm('当前生成规则有未保存修改，切换子类将放弃这些修改，是否继续？')) {
+    event.target.value = classCode.value
+    return
+  }
+  classCode.value = next
+  loadTemplate()
 }
 
 async function loadTemplate() {
@@ -131,15 +152,16 @@ watch(() => props.detail, detail => { if (categories.value.length) applyRoute(de
   <PageHeader title="知识生成模板" />
   <p v-if="error" class="message error" role="alert">{{ error }}</p>
   <section class="panel">
-    <div class="filters"><label class="filter-field">知识模板<select v-model="code" :disabled="busy" @change="chooseCategory()">
+    <div class="filters"><label class="filter-field">知识模板<select :value="code" :disabled="busy" @change="onCategoryChange">
       <option v-for="entry in categories" :key="entry.code" :value="entry.code">{{ entry.name }}</option></select></label>
-      <label v-if="classes.length" class="filter-field">知识子类<select v-model="classCode" :disabled="busy" @change="loadTemplate">
+      <label v-if="classes.length" class="filter-field">知识子类<select :value="classCode" :disabled="busy" @change="onClassChange">
         <option value="">{{ category?.classRequired ? '请选择知识子类' : '通用模板' }}</option>
         <option v-for="entry in classes" :key="entry.code" :value="entry.code">{{ entry.name }} · {{ entry.code }}</option>
       </select></label>
     </div>
     <div v-if="schema" class="template-content">
       <div class="toolbar"><h2>内容结构</h2><div class="actions">
+        <span v-if="props.session.admin && dirty" class="badge amber">有未保存修改</span>
         <button v-if="sections.some(s=>!expanded.includes(s.key))" class="link" @click="expanded=sections.map(s=>s.key)">全部展开</button><button v-if="expanded.length" class="link" @click="expanded=[]">全部收起</button>
         <button class="button secondary" @click="preview=true">参数预览</button>
         <button v-if="props.session.admin" class="button primary" :disabled="busy || !dirty" @click="save">保存全部</button>

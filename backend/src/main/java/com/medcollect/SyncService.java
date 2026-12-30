@@ -34,7 +34,7 @@ class SyncService {
 
     SyncService(Store store, KnowledgeWorkflow workflow, KnowledgeTemplates templates, CdssClient cdss,
                 BusinessKnowledge business, SyncReviews reviews,
-                @Qualifier("workExecutor") Executor workers, TransactionTemplate transactions, SyncOrigins origins) {
+                @Qualifier("syncExecutor") Executor workers, TransactionTemplate transactions, SyncOrigins origins) {
         this.store = store;
         this.workflow = workflow;
         this.templates = templates;

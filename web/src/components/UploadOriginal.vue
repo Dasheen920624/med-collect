@@ -1,6 +1,6 @@
 <script setup>
 import { computed, ref } from 'vue'
-import { Info, Upload } from '@lucide/vue'
+import { Info, Upload, X } from '@lucide/vue'
 import { send, uploadWithProgress } from '../api'
 import { size as formatBytes } from '../labels'
 import Drawer from './Drawer.vue'
@@ -13,24 +13,67 @@ const title = ref('')
 const materialTypeId = ref('')
 const url = ref(props.sourceUrl || '')
 const busy = ref(false)
+const dragging = ref(false)
 const error = ref('')
 const currentUpload = ref(null)
 const receipts = []
+const uploadedCount = ref(0)
 const fileLimit = computed(() => props.uploadLimits?.fileBytes ?? 3 * 1024 ** 3)
 const limitHelp = computed(() => `手工上传和业务附件同步的单份上限均为 ${formatBytes(fileLimit.value)}（${fileLimit.value.toLocaleString('zh-CN')} 字节）。每次可上传 1 至 20 份原件。`)
 const percent = computed(() => currentUpload.value ? Math.floor(currentUpload.value.loaded / currentUpload.value.size * 100) : 0)
+const validCount = computed(() => files.value.filter(file => !uploadIssue(file)).length)
 
 function uploadIssue(file) {
   if (!file.size) return '原件为空'
   return file.size > fileLimit.value ? '超过单份 ' + formatBytes(fileLimit.value) + ' 的上限' : ''
 }
 
-function selectFiles(event) {
-  files.value = Array.from(event.target.files)
-  error.value = files.value.flatMap(file => {
+function fileKey(file) { return [file.name, file.size, file.lastModified].join(':') }
+
+function syncSelectionError() {
+  const issues = files.value.flatMap(file => {
     const issue = uploadIssue(file)
     return issue ? [file.name + ' · ' + issue] : []
-  }).join('\n')
+  })
+  if (files.value.length > 20) issues.unshift('单次最多上传 20 份原件，请移除多余文件')
+  error.value = issues.join('\n')
+}
+
+function addFiles(incoming) {
+  if (!incoming.length) return
+  const seen = new Set(files.value.map(fileKey))
+  const merged = [...files.value]
+  for (const file of incoming) {
+    if (!seen.has(fileKey(file))) {
+      seen.add(fileKey(file))
+      merged.push(file)
+    }
+  }
+  files.value = merged
+  syncSelectionError()
+}
+
+function selectFiles(event) {
+  addFiles(Array.from(event.target.files || []))
+  event.target.value = ''
+}
+
+function dropFiles(event) {
+  dragging.value = false
+  if (busy.value) return
+  addFiles(Array.from(event.dataTransfer?.files || []))
+}
+
+function removeFile(index) {
+  if (busy.value) return
+  files.value = files.value.filter((_, i) => i !== index)
+  syncSelectionError()
+}
+
+function closeDrawer() {
+  if (busy.value) return
+  if (uploadedCount.value > 0 && task.value) emit('complete', { taskId: task.value, receipts })
+  else emit('close')
 }
 
 async function upload() {
@@ -69,6 +112,7 @@ async function upload() {
           (loaded, total) => { progress.loaded = Math.min(progress.size, Math.floor(loaded / total * progress.size)) },
           () => { progress.loaded = progress.size; progress.saving = true })
         receipts.push(receipt)
+        uploadedCount.value = receipts.length
       }
       catch (e) {
         failed.push(file)
@@ -85,9 +129,12 @@ async function upload() {
 }
 </script>
 <template>
-  <Drawer title="手工上传" :busy="busy" @close="emit('close')">
+  <Drawer title="手工上传" :busy="busy" @close="closeDrawer">
     <form id="upload-form" class="form-grid" @submit.prevent="upload">
-      <label class="file-picker"><Upload :size="26" /><strong>{{ files.length ? '已选择 ' + files.length + ' 份原件' : '选择原件文件' }}</strong>
+      <label class="file-picker" :class="{ 'is-dragging': dragging }" @dragover.prevent="dragging = true"
+        @dragleave.self="dragging = false" @drop.prevent="dropFiles">
+        <Upload :size="26" />
+        <strong>{{ files.length ? '已选择 ' + files.length + ' 份原件（可继续拖拽或添加）' : '拖拽文件到此处，或点击选择原件' }}</strong>
         <span>单份最多 {{ formatBytes(fileLimit) }}，支持 PDF、Word、图片、TXT、CSV、Excel 和 HTML。</span>
         <input type="file" multiple accept=".pdf,.doc,.docx,.png,.jpg,.jpeg,.gif,.bmp,.txt,.csv,.xls,.xlsx,.htm,.html" :disabled="busy" @change="selectFiles" />
       </label>
@@ -97,6 +144,15 @@ async function upload() {
         </span>
         <span id="original-upload-limit" class="upload-limit-tip" role="tooltip">{{ limitHelp }}</span>
       </div>
+      <ul v-if="files.length" class="simple-list upload-file-list" aria-label="待上传文件">
+        <li v-for="(file, index) in files" :key="fileKey(file)">
+          <div class="upload-file-info">
+            <span class="upload-file-name" :title="file.name">{{ file.name }}</span>
+            <small class="muted">{{ formatBytes(file.size) }}<template v-if="uploadIssue(file)"> · <span class="upload-file-issue">{{ uploadIssue(file) }}</span></template></small>
+          </div>
+          <button v-if="!busy" type="button" class="icon-button" :aria-label="'移除 ' + file.name" @click="removeFile(index)"><X :size="15" /></button>
+        </li>
+      </ul>
       <label v-if="files.length <= 1">资料名称<input v-model.trim="title" maxlength="400" placeholder="留空时使用文件中的标题或文件名" /></label>
       <label>资料类型<select v-model="materialTypeId"><option value="">自动识别</option>
         <option v-for="n in (directory || []).filter(n=>n.groupCode==='MATERIAL' && n.enabled)" :key="n.id" :value="n.id">{{ n.name }}</option></select></label>
@@ -111,10 +167,11 @@ async function upload() {
           <span>{{ formatBytes(currentUpload.loaded) }} / {{ formatBytes(currentUpload.size) }}</span>
         </div>
       </section>
+      <p v-if="uploadedCount && files.length" class="message success" role="status">已入库 {{ uploadedCount }} 份，关闭窗口后列表将自动刷新。</p>
       <p v-if="error" role="alert" class="message error">{{ error }}</p>
     </form>
-    <template #footer><button class="button secondary" :disabled="busy" @click="emit('close')">关闭</button>
-      <button class="button primary" form="upload-form" :disabled="busy">{{ busy ? (currentUpload?.saving ? '正在入库…' : '正在上传…') : '上传入库' }}</button></template>
+    <template #footer><button class="button secondary" :disabled="busy" @click="closeDrawer">关闭</button>
+      <button class="button primary" form="upload-form" :disabled="busy || !validCount || files.length > 20">{{ busy ? (currentUpload?.saving ? '正在入库…' : '正在上传…') : '上传入库' }}</button></template>
   </Drawer>
 </template>
 
@@ -128,4 +185,8 @@ async function upload() {
 .upload-progress { display: grid; gap: 7px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; }
 .upload-progress progress { width: 100%; height: 10px; accent-color: var(--blue); }
 .upload-file-name { min-width: 0; overflow-wrap: anywhere; }
+.upload-file-list { max-height: 168px; overflow: auto; border: 1px solid var(--line); border-radius: 7px; padding: 2px 10px; }
+.upload-file-list li { align-items: center; flex-wrap: nowrap; }
+.upload-file-info { display: grid; min-width: 0; }
+.upload-file-issue { color: #b42318; font-weight: 600; }
 </style>

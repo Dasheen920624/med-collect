@@ -18,6 +18,7 @@ import PageHeader from '../components/PageHeader.vue'
 import ProcessingMode from '../components/ProcessingMode.vue'
 import BusinessRelation from '../components/BusinessRelation.vue'
 import MaterialTools from '../components/MaterialTools.vue'
+import OptionPicker from '../components/OptionPicker.vue'
 import RelatedOriginals from '../components/RelatedOriginals.vue'
 import Knowledge from './Knowledge.vue'
 
@@ -67,6 +68,16 @@ const groups = { SUBJECT: '学科病种', DOMAIN: '知识类别', MATERIAL: '资
 const formats = ['PDF', 'DOC', 'DOCX', 'PNG', 'JPG', 'JPEG', 'GIF', 'BMP', 'HTML', 'TXT', 'CSV', 'XLS', 'XLSX', 'METADATA']
 const classifications = computed(() => props.directory || [])
 const groupNodes = key => classifications.value.filter(n => n.groupCode === key)
+const visibleSubjects = computed(() => {
+  const all = groupNodes('SUBJECT')
+  const show = n => n.enabled || n.materialCount > 0 || n.id === props.subjectId
+  return all.filter(n => show(n) || (!n.parentId && all.some(c => c.parentId === n.id && show(c))))
+})
+const activeClassName = computed(() => {
+  if (!filters.value.classId) return ''
+  if (filters.value.classId === 'unlinked') return '未关联病种'
+  return classifications.value.find(n => n.id === filters.value.classId)?.name || '当前分类'
+})
 const namesOf = (row, group) => groupNodes(group).filter(n => row.classIds.includes(n.id)).map(n => n.name).join('、')
   || (group==='MATERIAL' ? '其他资料' : '其他类别')
 const selectedRows = ref([])
@@ -167,6 +178,9 @@ const { table, loading, scrollKey, search, load, resize } = usePagedList('/mater
 })
 const busy = ref(false)
 const removalForm = ref(null)
+const unsavedReview = computed(() => Boolean(item.value && !historicalOriginal.value
+  && item.value.material.status !== 'APPROVED' && (reviewedTitle.value !== item.value.material.title
+    || summary.value !== (item.value.material.sourceAbstract || '') || notes.value.trim() !== '')))
 const category = computed(() => categories.value.find(entry => entry.code === chosen.value.typeCode))
 const currentClassOptions = computed(() => classifications.value.filter(node => node.groupCode === classificationForm.value?.groupCode
   && node.enabled && (!node.parentId || classifications.value.some(parent => parent.id === node.parentId && parent.enabled))))
@@ -191,7 +205,7 @@ async function archiveSelection() {
     const items = form.rows.map(({ id, revision }) => ({ id, revision }))
     const outcomes = await send('/materials/batch-archive', { items, reason: form.reason.trim() })
     const removed = outcomes.filter(row => row.archived)
-    if (removed.some(row => row.id === item.value?.material.id)) closeMaterial()
+    if (removed.some(row => row.id === item.value?.material.id)) closeMaterial(true)
     if (removed.length) {
       emit('directory-changed')
       emit('notice', `已移出工作台 ${removed.length} 份资料`)
@@ -293,7 +307,10 @@ async function openMaterial(id, purpose = '') {
         }
       }
     }
-  } catch (e) { error.value = e.message }
+  } catch (e) {
+    if (item.value) panelError.value = e.message
+    else error.value = e.message
+  }
 }
 
 let classRequest = 0
@@ -442,9 +459,14 @@ onMounted(async () => {
   if (!filtered && detail===props.detail) await openRoute(detail)
 })
 onUnmounted(() => { clearInterval(poll); detailRequest++; toolRequest++ })
-function closeMaterial() { detailRequest++; item.value = null; resultId.value='' }
+function closeMaterial(force = false) {
+  if (!force && unsavedReview.value && !window.confirm('原文审核意见或摘要尚未保存，确定放弃并关闭吗？')) return
+  detailRequest++
+  item.value = null
+  resultId.value = ''
+}
 watch(() => props.detail, async detail => {
-  closeMaterial()
+  closeMaterial(true)
   uploadForm.value = null
   classificationForm.value = null
   materialTool.value = null
@@ -470,7 +492,7 @@ watch(() => props.subjectId, () => {
   </PageHeader>
   <p v-if="error" class="message error" role="alert">{{ error }}</p>
   <div :class="parseOnly ? 'single-list-layout' : 'directory-layout'">
-    <DirectoryTree v-if="!parseOnly" title="学科与疾病" all-label="全部原文" :nodes="groupNodes('SUBJECT')" :selected="filters.classId==='unlinked' ? 'unlinked' : subjectId" unassigned @select="filters.classId=''; $event===subjectId ? searchMaterials() : emit('scope',$event)">
+    <DirectoryTree v-if="!parseOnly" title="学科与疾病" all-label="全部原文" :nodes="visibleSubjects" :selected="filters.classId==='unlinked' ? 'unlinked' : subjectId" unassigned @select="filters.classId=''; $event===subjectId ? searchMaterials() : emit('scope',$event)">
       <button class="link" @click="emit('navigate','classifications','from-originals')">目录维护</button>
       <template #footer><button class="tree-entry" :class="{chosen:filters.classId==='unlinked'}" @click="showUnlinked">未关联病种</button></template>
     </DirectoryTree>
@@ -479,17 +501,18 @@ watch(() => props.subjectId, () => {
         <label class="search"><Search :size="15" /><input v-model.trim="filters.query" maxlength="400" aria-label="检索原文" placeholder="搜索资料名称、来源或 DOI" /></label>
         <select v-model="filters.materialTypeId" aria-label="资料类型"><option value="">全部资料类型</option><option v-for="n in groupNodes('MATERIAL')" :key="n.id" :value="n.id">{{ n.name }}</option></select>
         <select v-model="filters.domainId" aria-label="知识类别"><option value="">全部知识类别</option><option v-for="n in groupNodes('DOMAIN')" :key="n.id" :value="n.id">{{ classPath(n) }}</option><option value="other">其他类别</option></select>
-        <select v-if="parseOnly" v-model="filters.parseState" aria-label="解析状态" @change="filters.parsed=''"><option value="">--请选择状态--</option><option v-for="(label,key) in parseStates" :key="key" :value="key">{{ label }}</option></select>
+        <select v-if="parseOnly" v-model="filters.parseState" aria-label="解析状态" @change="filters.parsed=''"><option value="">全部解析状态</option><option v-for="(label,key) in parseStates" :key="key" :value="key">{{ label }}</option></select>
         <template v-else><select v-model="filters.format" aria-label="文件格式"><option value="">全部文件格式</option><option v-for="f in formats" :key="f">{{ f }}</option></select>
           <select v-model="filters.acquireMode" aria-label="获取方式"><option value="">全部获取方式</option><option v-for="(name,k) in modes" :key="k" :value="k">{{ name }}</option></select>
-          <label class="filter-field">采集时间<input v-model="filters.from" aria-label="采集开始日期" type="date" :max="filters.until" /></label>
-          <span>至</span><input v-model="filters.until" aria-label="采集结束日期" type="date" :min="filters.from" />
+          <span class="date-range"><label class="filter-field">采集时间<input v-model="filters.from" aria-label="采集开始日期" type="date" :max="filters.until" /></label>
+          <span>至</span><input v-model="filters.until" aria-label="采集结束日期" type="date" :min="filters.from" /></span>
         </template>
         <select v-model="filters.status" aria-label="原文审核状态"><option value="">全部原文审核状态</option><option v-for="s in selection(materialStates)" :key="s.value" :value="s.value">{{ s.label }}</option></select>
         <label v-if="!parseOnly" class="check"><input v-model="filters.originalsOnly" type="checkbox" /> 仅含原件</label>
         <button class="button primary" :disabled="loading">查询</button><button type="button" class="button secondary"
           @click="filters = {...freshFilters(), runId: filters.runId}; searchMaterials()">重置</button>
-        <button v-if="filters.classId" type="button" class="link" @click="filters.classId = ''; searchMaterials()">清除分类筛选</button>
+        <button v-if="filters.classId" type="button" class="link" @click="filters.classId = ''; searchMaterials()">清除筛选 · {{ activeClassName }}</button>
+        <button v-if="filters.parsed === 'false'" type="button" class="link" @click="filters.parsed = ''; searchMaterials()">清除筛选 · 仅未解析</button>
         <template v-if="filters.runId">
           <button type="button" class="link" @click="emit('navigate','tasks','run:'+filters.runId)">返回采集批次</button>
           <button type="button" class="link" @click="emit('navigate','materials')">查看全部原文</button>
@@ -701,7 +724,7 @@ watch(() => props.subjectId, () => {
     </form>
     <template #footer>
       <button class="button secondary" :disabled="busy" @click="removalForm=null">{{ removalForm.report ? '关闭' : '取消' }}</button>
-      <button v-if="!removalForm.report" class="button primary" form="archive-originals" :disabled="busy || !removalForm.reason.trim()">确认移除</button>
+      <button v-if="!removalForm.report" class="button danger" form="archive-originals" :disabled="busy || !removalForm.reason.trim()">确认移除</button>
     </template>
   </Drawer>
   <Drawer v-if="classificationForm" :title="classificationForm.title || (classificationForm.materialIds.length > 1 ? '批量分类' : '资料分类')"
@@ -715,9 +738,12 @@ watch(() => props.subjectId, () => {
         <option value="">按其他资料归类</option>
         <option v-for="node in currentClassOptions" :key="node.id" :value="node.id">{{ classPath(node) }}</option>
       </select></label>
-      <label v-else>分类（未选择时清除此维度）<select v-model="classificationForm.classIds" multiple>
-        <option v-for="node in currentClassOptions" :key="node.id" :value="node.id">{{ classPath(node) }}</option>
-      </select></label>
+      <div v-else class="form-grid">
+        <span class="field-caption">分类（未选择时清除此维度）</span>
+        <OptionPicker v-model="classificationForm.classIds"
+          :options="currentClassOptions.map(node => ({ value: node.id, label: classPath(node), sublabel: node.businessCode }))"
+          placeholder="搜索分类名称或编码" :disabled="busy" />
+      </div>
       <p v-if="classificationError" class="message error" role="alert">{{ classificationError }}</p>
     </form>
     <template #footer>

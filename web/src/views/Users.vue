@@ -18,7 +18,7 @@ const form = ref(null)
 const busy = ref(false)
 const error = ref('')
 const formError = ref('')
-const { table, loading, scrollKey, load, search } = usePagedList('/users', 20, error)
+const { table, loading, scrollKey, load, search, resize } = usePagedList('/users', 20, error)
 
 function edit(account) {
   form.value = account ? { ...account, password: '' } : { username: '', password: '', role: 'REVIEWER' }
@@ -58,21 +58,22 @@ onMounted(() => load())
     </div>
     <form class="filters" @submit.prevent="search({query})">
       <label class="search"><Search :size="17" /><input v-model.trim="query" aria-label="搜索账号" maxlength="80" placeholder="搜索账号" /></label>
-      <button class="button secondary" :disabled="loading">搜索</button>
+      <button class="button primary" :disabled="loading">查询</button>
+      <button type="button" class="button secondary" :disabled="loading" @click="query = ''; search({ query: '' })">重置</button>
     </form>
     <ListViewport v-if="table.rows.length" label="用户列表" :reset-key="scrollKey" :busy="loading">
       <table>
-        <thead><tr><th>账号</th><th>角色</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
+        <thead><tr><th>账号</th><th>角色</th><th>状态</th><th>创建时间</th><th class="actions-cell">操作</th></tr></thead>
         <tbody><tr v-for="account in table.rows" :key="account.id">
           <td>{{ account.username }}</td><td>{{ roles[account.role] }}</td>
           <td><StateBadge :state="account.enabled ? 'ACTIVE' : 'OFF'" :labels="{ ACTIVE: '已启用', OFF: '已停用' }" /></td>
           <td>{{ date(account.createdAt) }}</td>
-          <td><button class="link" @click="edit(account)">编辑</button></td>
+          <td class="actions-cell"><button class="link" @click="edit(account)">编辑</button></td>
         </tr></tbody>
       </table>
     </ListViewport>
     <EmptyState v-else :title="loading ? '正在读取用户' : '暂无匹配的用户'" />
-    <Pagination v-bind="table" pinned :busy="loading" @change="load" />
+    <Pagination v-bind="table" pinned resizable :busy="loading" @change="load" @resize="resize" />
   </section>
 
   <Drawer v-if="form" :title="form.id ? '编辑账号' : '新建账号'" :busy="busy" @close="form = null">
